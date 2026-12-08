@@ -1,0 +1,244 @@
+import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { AppError } from './errors.mjs';
+import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
+
+// Direct inference: Magpie manages providers/catalog/usage, but chat goes
+// straight to the provider. The gateway translation path is slow and, for
+// responses-only upstreams, broken (400/hang), while a direct
+// POST {base}/responses answers in seconds.
+//
+// The direct config (endpoint, key, headers) is captured at saveProvider
+// time into a private file in the data directory: mode 0600, never echoed
+// in a DTO, never logged, never committed (.data/ is gitignored and the
+// data directory lives outside the source tree in real installs).
+
+const FILE_NAME = 'direct-providers.json';
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const TIMEOUT_MS = 120_000;
+
+const failure = (status, code, message) => new AppError(status, code, message);
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export class DirectProviderStore {
+  #directory;
+  #file;
+  #cache = null;
+
+  constructor(dataDirectory) {
+    this.#directory = dataDirectory;
+    this.#file = path.join(dataDirectory, FILE_NAME);
+  }
+
+  async #load() {
+    if (this.#cache) return this.#cache;
+    let providers = {};
+    try {
+      const parsed = JSON.parse(await readFile(this.#file, 'utf8'));
+      if (record(parsed) && record(parsed.providers)) providers = parsed.providers;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        // A corrupt store must not silently drop keys; surface it so the
+        // user re-saves the provider instead of chatting through a fallback.
+        throw failure(500, 'DIRECT_STORE_INVALID', '直连供应商配置损坏，请重新保存供应商。');
+      }
+    }
+    this.#cache = providers;
+    return providers;
+  }
+
+  async #persist(providers) {
+    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
+    const tmp = `${this.#file}.tmp-${randomBytes(6).toString('hex')}`;
+    try {
+      await writeFile(tmp, `${JSON.stringify({ providers }, null, 2)}\n`, { mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, this.#file);
+      await chmod(this.#file, 0o600);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw failure(500, 'DIRECT_STORE_WRITE_FAILED', '直连供应商配置保存失败，请重试保存供应商。');
+    }
+    this.#cache = providers;
+  }
+
+  /** Merge a saveProvider patch into the stored entry. Returns the entry. */
+  async upsert(id, patch, { from = null, models = null } = {}) {
+    const providers = structuredClone(await this.#load());
+    const previous = providers[from ?? id] ?? providers[id] ?? null;
+    // A metadata-only edit of a provider saved before direct config
+    // existed must not create an incomplete entry that blocks chat;
+    // only a save carrying endpoint/key (or an existing entry) lands here.
+    if (!previous && !patch.responses && !patch.chat && !patch.key) return null;
+    const prior = previous ?? {};
+    if (from && from !== id) delete providers[from];
+    const entry = { ...prior, id };
+    for (const key of ['name', 'responses', 'chat', 'anthropic', 'gemini']) {
+      if (typeof patch[key] === 'string') entry[key] = patch[key];
+    }
+    if (patch.key) entry.key = patch.key;
+    if (record(patch.headers)) entry.headers = { ...(prior.headers ?? {}), ...patch.headers };
+    if (Array.isArray(models)) entry.models = [...models];
+    else if (Array.isArray(patch.models)) {
+      entry.models = patch.models
+        .map((m) => (typeof m === 'string' ? m : m?.on ? m.id : null))
+        .filter(Boolean);
+    }
+    if (typeof patch.off === 'boolean') entry.off = patch.off;
+    entry.updatedAt = new Date().toISOString();
+    providers[id] = entry;
+    await this.#persist(providers);
+    return entry;
+  }
+
+  async remove(id) {
+    const providers = structuredClone(await this.#load());
+    if (!providers[id]) return;
+    delete providers[id];
+    await this.#persist(providers);
+  }
+
+  async get(id) {
+    const providers = await this.#load();
+    return providers[id] ? structuredClone(providers[id]) : null;
+  }
+
+  async list() {
+    return structuredClone(await this.#load());
+  }
+}
+
+function joinEndpoint(base, suffix) {
+  const trimmed = base.replace(/\/+$/u, '');
+  return trimmed.endsWith(suffix) ? trimmed : `${trimmed}${suffix}`;
+}
+
+// Direct JSON POST via global fetch. Node fetch honours proxy env vars
+// when NODE_USE_ENV_PROXY=1 (sandboxed VMs); on a normal machine with no
+// proxy vars it connects directly.
+async function postJson(url, headers, payload, env) {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  }).catch((error) => {
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError')
+      throw failure(504, 'DIRECT_UPSTREAM_TIMEOUT', '直连模型请求超时（120 秒）。');
+    throw error;
+  });
+  const text = await response.text();
+  if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES)
+    throw failure(502, 'DIRECT_RESPONSE_TOO_LARGE', '直连模型响应过大。');
+  return { status: response.status, text };
+}
+
+function mergedInput(messages) {
+  return messages
+    .reduce((merged, message) => {
+      const last = merged.at(-1);
+      if (last?.role === message.role) last.content += `\n${message.content}`;
+      else merged.push({ ...message });
+      return merged;
+    }, [])
+    .map((message) => ({ role: message.role, content: message.content }));
+}
+
+function upstreamError(status, parsed, key) {
+  const rawCode =
+    typeof parsed?.error?.code === 'string'
+      ? parsed.error.code
+      : typeof parsed?.code === 'string'
+        ? parsed.code
+        : null;
+  const code =
+    rawCode && /^[a-z][a-z0-9_.-]{0,63}$/u.test(rawCode) ? rawCode : 'DIRECT_UPSTREAM_FAILED';
+  let message = sanitizeUpstreamMessage(
+    typeof parsed?.error?.message === 'string'
+      ? parsed.error.message
+      : typeof parsed?.error === 'string'
+        ? parsed.error
+        : typeof parsed?.message === 'string'
+          ? parsed.message
+          : null,
+  );
+  if (message && key) message = message.split(key).join('<redacted>');
+  return failure(
+    502,
+    code,
+    `直连模型请求失败（HTTP ${status}${rawCode ? `，${rawCode}` : ''}）${message ? `：${message}` : ''}`,
+  );
+}
+
+/**
+ * Direct chat against one stored provider entry.
+ * Returns { model, content, usage } like the gateway chat path.
+ */
+export async function directChat(entry, modelName, messages, env = process.env) {
+  const useResponses = typeof entry.responses === 'string' && entry.responses;
+  const base = useResponses ? entry.responses : entry.chat;
+  if (!base || !entry.key) {
+    throw failure(
+      409,
+      'MODEL_NOT_CONFIGURED',
+      '直连配置不完整：请在路由页重新保存供应商并填写服务地址与 API Key。',
+    );
+  }
+  const url = new URL(joinEndpoint(base, useResponses ? '/responses' : '/chat/completions'));
+  const headers = { ...(record(entry.headers) ? entry.headers : {}) };
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'authorization' || name.toLowerCase() === 'content-type')
+      delete headers[name];
+  }
+  headers.Authorization = `Bearer ${entry.key}`;
+  const payload = useResponses
+    ? { model: modelName, input: mergedInput(messages) }
+    : { model: modelName, messages: mergedInput(messages), stream: false };
+  let result;
+  try {
+    result = await postJson(url, headers, payload, env);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    const detail = sanitizeUpstreamMessage(error?.message ?? String(error));
+    throw failure(502, 'DIRECT_UPSTREAM_FAILED', `直连模型请求失败${detail ? `：${detail}` : ''}`);
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(result.text);
+  } catch {
+    // handled below as invalid/empty
+  }
+  if (result.status < 200 || result.status >= 300)
+    throw upstreamError(result.status, parsed, entry.key);
+  if (!record(parsed)) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+  let content = null;
+  if (useResponses) {
+    if (typeof parsed.output_text === 'string') content = parsed.output_text;
+    else if (Array.isArray(parsed.output)) {
+      content = parsed.output
+        .filter((item) => item?.type === 'message' && Array.isArray(item.content))
+        .flatMap((item) => item.content)
+        .filter((part) => part?.type === 'output_text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('');
+    }
+  } else {
+    content = parsed.choices?.[0]?.message?.content ?? null;
+  }
+  if (typeof content !== 'string' || !content.trim())
+    throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+  const usage = record(parsed.usage) ? parsed.usage : null;
+  const number = (value) => (Number.isFinite(value) ? value : null);
+  return {
+    model: typeof parsed.model === 'string' ? parsed.model : modelName,
+    content: content.slice(0, 100_000),
+    usage: usage
+      ? {
+          promptTokens: number(usage.input_tokens ?? usage.prompt_tokens),
+          completionTokens: number(usage.output_tokens ?? usage.completion_tokens),
+          totalTokens: number(usage.total_tokens),
+        }
+      : null,
+  };
+}

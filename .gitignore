@@ -12,3 +12,6 @@ playwright-report/
 # Embedded Magpie restored source and built runtime (local only)
 vendor/
 runtime/
+
+# Direct provider config contains API keys
+direct-providers.json

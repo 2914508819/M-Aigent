@@ -11,7 +11,7 @@ import { AppError } from './errors.mjs';
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
 const DEFAULT_STOP_TIMEOUT_MS = 5_000;
-const MAX_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 300_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_CONCURRENT = 8;
@@ -51,6 +51,29 @@ const changed = () => failure(409, 'MAGPIE_START_CHANGED', '内置 Magpie 操作
 const dataBusy = () => failure(409, 'MAGPIE_DATA_BUSY', '内置 Magpie 数据目录正在使用。');
 const validTimeout = (value) =>
   Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS;
+
+// Upstream management errors are plain {error:"..."} with no code (gui fail()).
+// Surface a readable reason, but strip anything key-shaped first.
+export function sanitizeUpstreamMessage(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gu, '<redacted>')
+    .replace(/\bBearer\s+\S+/giu, 'Bearer <redacted>')
+    .replace(/https?:\/\/[^\s"'<>]+/giu, (url) => {
+      try {
+        const parsed = new URL(url);
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+      } catch {
+        return '<url>';
+      }
+    })
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/gu, '<redacted>')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 300);
+  return cleaned || null;
+}
 
 async function freePort() {
   const server = net.createServer();
@@ -196,7 +219,7 @@ function gatewayPath(requestPath, periodOverride, tzOverride) {
     requestPath.includes('#')
   )
     throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 网关路径无效。');
-  if (requestPath === '/v1/chat/completions') {
+  if (requestPath === '/v1/chat/completions' || requestPath === '/v1/responses') {
     if (periodOverride !== undefined || tzOverride !== undefined)
       throw failure(400, 'MAGPIE_INVALID_QUERY', '内置 Magpie 网关查询参数无效。');
     return requestPath;
@@ -385,6 +408,16 @@ export class EmbeddedMagpieRuntime {
         MAGPIE_NO_ACCOUNTS: '1',
         DO_NOT_TRACK: '1',
         NO_COLOR: '1',
+        // Opt-in: environments that can only reach the internet through a
+        // proxy (e.g. a sandboxed VM) set MAIGENT_MAGPIE_PROXY_FROM_ENV=1 to
+        // pass the standard proxy vars to Magpie. Off by default.
+        ...(process.env.MAIGENT_MAGPIE_PROXY_FROM_ENV === '1'
+          ? Object.fromEntries(
+              ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy']
+                .filter((name) => process.env[name])
+                .map((name) => [name, process.env[name]]),
+            )
+          : {}),
         // Windows needs these for normal process initialization; no ambient
         // provider keys, account discovery locations or proxy vars are copied.
         ...(process.platform === 'win32'
@@ -590,8 +623,10 @@ export class EmbeddedMagpieRuntime {
     const request = requestOptions(transport, true);
     const path = gatewayPath(requestPath, period, tz);
     const allowed =
-      (request.method === 'GET' && path !== '/v1/chat/completions') ||
-      (request.method === 'POST' && path === '/v1/chat/completions' && request.body !== undefined);
+      (request.method === 'GET' && path !== '/v1/chat/completions' && path !== '/v1/responses') ||
+      (request.method === 'POST' &&
+        (path === '/v1/chat/completions' || path === '/v1/responses') &&
+        request.body !== undefined);
     if (!allowed) throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 请求方法无效。');
     return this.#requestRaw(run, run.gatewayPort, path, request);
   }
@@ -673,18 +708,33 @@ export class EmbeddedMagpieRuntime {
               });
               incoming.once('end', () => {
                 let upstreamCode = null;
+                let upstreamMessage = null;
                 try {
                   const parsed = JSON.parse(Buffer.concat(errorChunks).toString('utf8'));
                   const code = parsed?.error?.code ?? parsed?.code;
                   if (typeof code === 'string' && /^[a-z0-9_.-]{1,64}$/iu.test(code))
                     upstreamCode = code;
+                  upstreamMessage = sanitizeUpstreamMessage(
+                    typeof parsed?.error === 'string'
+                      ? parsed.error
+                      : typeof parsed?.error?.message === 'string'
+                        ? parsed.error.message
+                        : typeof parsed?.message === 'string'
+                          ? parsed.message
+                          : null,
+                  );
                 } catch {}
                 const error = failure(
                   502,
                   upstreamCode ?? 'MAGPIE_MANAGEMENT_FAILED',
-                  upstreamCode ? `模型网关请求失败（${upstreamCode}）。` : '内置 Magpie 请求失败。',
+                  upstreamCode
+                    ? `模型网关请求失败（${upstreamCode}）。`
+                    : upstreamMessage
+                      ? `内置 Magpie 管理请求失败：${upstreamMessage}`
+                      : '内置 Magpie 请求失败。',
                 );
                 error.upstreamStatus = status;
+                if (upstreamMessage) error.upstreamMessage = upstreamMessage;
                 finish(error);
               });
               incoming.once('error', () =>

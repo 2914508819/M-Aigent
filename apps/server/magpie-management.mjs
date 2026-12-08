@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AppError } from './errors.mjs';
+import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
+import { DirectProviderStore, directChat } from './direct-providers.mjs';
 
 const MAX_ITEMS = 5_000;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -12,7 +14,8 @@ const invalidResponse = () =>
 const changed = () => failure(409, 'MAGPIE_CONNECTION_CHANGED', 'Magpie 私有实例已停止或更换。');
 const now = () => new Date().toISOString();
 
-// Never copy an upstream message, response body, cause, URL or filesystem path.
+// Never copy an upstream cause, URL query or filesystem path. A sanitized
+// upstream management message is surfaced so a refused save says why.
 const ERROR_MESSAGES = Object.freeze({
   MAGPIE_BINARY_MISSING: '内置 Magpie 尚未构建，请先运行 npm run build:magpie。',
   MAGPIE_DATA_INVALID: '内置 Magpie 数据目录无效。',
@@ -53,7 +56,15 @@ function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
     Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
       ? error.status
       : 502;
-  return failure(status, code, ERROR_MESSAGES[code]);
+  const upstreamMessage =
+    code === 'MAGPIE_MANAGEMENT_FAILED' ? sanitizeUpstreamMessage(error?.upstreamMessage) : null;
+  return failure(
+    status,
+    code,
+    upstreamMessage
+      ? `${ERROR_MESSAGES[code].replace(/。$/u, '')}：${upstreamMessage}`
+      : ERROR_MESSAGES[code],
+  );
 }
 
 function inputObject(value, keys) {
@@ -228,6 +239,7 @@ const PROVIDER_KEYS = [
   'modelPrefs',
   'outputs',
   'compacts',
+  'headers',
 ];
 function providerInput(value) {
   inputObject(value, PROVIDER_KEYS);
@@ -283,6 +295,20 @@ function providerInput(value) {
       case 'compacts':
         result[key] = mapOf(entry, (n) => integer(n, 0, 1_000_000_000));
         break;
+      case 'headers': {
+        inputObject(entry, Object.keys(entry ?? {}));
+        const entries = Object.entries(entry);
+        if (entries.length > 32) throw invalidInput();
+        result.headers = Object.fromEntries(
+          entries.map(([name, val]) => {
+            if (!/^[A-Za-z0-9-]+$/u.test(name)) throw invalidInput();
+            text(val, { max: 1_024, empty: true });
+            if (/[\r\n]/u.test(val)) throw invalidInput();
+            return [name, val];
+          }),
+        );
+        break;
+      }
     }
   }
   if (result.new && result.from) throw invalidInput();
@@ -588,6 +614,7 @@ function publicOrigin(value) {
 /** Private, owned Magpie instance. No browser-provided transport options. */
 export class EmbeddedMagpieManagement {
   #runtime;
+  #directStore;
   #generation = 0;
   #queue = Promise.resolve();
   #closed = false;
@@ -597,14 +624,24 @@ export class EmbeddedMagpieManagement {
   #reads = {};
 
   constructor(options) {
-    inputObject(options, ['runtime']);
+    inputObject(options, ['runtime', 'dataDirectory']);
     const runtime = options.runtime;
     if (
       !runtime ||
       ['start', 'stop', 'status', 'request'].some((name) => typeof runtime[name] !== 'function')
     )
       throw invalidInput();
+    if (
+      options.dataDirectory !== undefined &&
+      (typeof options.dataDirectory !== 'string' || !options.dataDirectory)
+    )
+      throw invalidInput();
     this.#runtime = runtime;
+    // Direct inference config lives beside the other private data. Without
+    // a data directory (unit fixtures) chat falls back to the gateway path.
+    this.#directStore = options.dataDirectory
+      ? new DirectProviderStore(options.dataDirectory)
+      : null;
     this.#reset();
   }
 
@@ -823,6 +860,24 @@ export class EmbeddedMagpieManagement {
     return this.#read('models', '/v1/models', modelsOf, { gateway: true });
   }
 
+  async #directTarget(model) {
+    if (!this.#directStore) return null;
+    const providers = await this.#directStore.list();
+    const entries = Object.values(providers);
+    if (!entries.length) return null;
+    if (model) {
+      const slash = model.indexOf('/');
+      if (slash > 0) {
+        const entry = providers[model.slice(0, slash)];
+        return entry ? { entry, modelName: model.slice(slash + 1) } : null;
+      }
+      const entry = entries.find((candidate) => candidate.models?.includes(model));
+      return entry ? { entry, modelName: model } : null;
+    }
+    const entry = entries.find((candidate) => !candidate.off && candidate.models?.length);
+    return entry ? { entry, modelName: entry.models[0] } : null;
+  }
+
   async chat(value = {}) {
     inputObject(value, ['model', 'messages']);
     const messages = array(value.messages, { max: 50 }).map((message) => {
@@ -840,6 +895,16 @@ export class EmbeddedMagpieManagement {
     });
     if (!messages.length || messages.at(-1).role !== 'user') throw invalidInput();
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
+    // Direct inference first: Magpie manages the provider, chat goes
+    // straight to it. Only providers saved since direct config existed
+    // have an entry; anything else falls back to the gateway path below.
+    const direct = await this.#directTarget(model);
+    if (direct) {
+      if (direct.entry.off)
+        throw failure(409, 'MODEL_NOT_CONFIGURED', '该供应商已停用，请在路由页启用后重试。');
+      const reply = await directChat(direct.entry, direct.modelName, messages);
+      return { ...reply, model: `${direct.entry.id}/${direct.modelName}` };
+    }
     this.#assertRunning();
     const generation = this.#generation;
     if (!model) {
@@ -853,14 +918,38 @@ export class EmbeddedMagpieManagement {
           '尚未配置可用模型：请先在路由页添加供应商和模型。',
         );
     }
+    // Responses protocol end to end: chat-completions translation into a
+    // responses-only upstream can hang; /v1/responses is the native path.
     const body = await this.#request(
       generation,
-      '/v1/chat/completions',
-      { method: 'POST', body: { model, messages, stream: false }, timeoutMs: 90_000 },
+      '/v1/responses',
+      {
+        method: 'POST',
+        body: {
+          model,
+          input: messages
+            .reduce((merged, message) => {
+              const last = merged.at(-1);
+              if (last?.role === message.role) last.content += `\n${message.content}`;
+              else merged.push({ ...message });
+              return merged;
+            }, [])
+            .map((message) => ({ role: message.role, content: message.content })),
+        },
+        timeoutMs: 240_000,
+      },
       true,
       { upstreamCode: true },
     );
-    const content = body?.choices?.[0]?.message?.content;
+    const content =
+      body?.output_text ??
+      (Array.isArray(body?.output)
+        ? body.output
+            .flatMap((item) => (Array.isArray(item?.content) ? item.content : []))
+            .filter((part) => typeof part?.text === 'string')
+            .map((part) => part.text)
+            .join('')
+        : body?.choices?.[0]?.message?.content);
     if (typeof content !== 'string' || !content.trim())
       throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
     return {
@@ -869,11 +958,13 @@ export class EmbeddedMagpieManagement {
       usage:
         body.usage && typeof body.usage === 'object'
           ? {
-              promptTokens: Number.isFinite(body.usage.prompt_tokens)
-                ? body.usage.prompt_tokens
+              promptTokens: Number.isFinite(body.usage.input_tokens ?? body.usage.prompt_tokens)
+                ? (body.usage.input_tokens ?? body.usage.prompt_tokens)
                 : null,
-              completionTokens: Number.isFinite(body.usage.completion_tokens)
-                ? body.usage.completion_tokens
+              completionTokens: Number.isFinite(
+                body.usage.output_tokens ?? body.usage.completion_tokens,
+              )
+                ? (body.usage.output_tokens ?? body.usage.completion_tokens)
                 : null,
               totalTokens: Number.isFinite(body.usage.total_tokens)
                 ? body.usage.total_tokens
@@ -891,8 +982,12 @@ export class EmbeddedMagpieManagement {
       { gateway: true },
     );
   }
-  #post(generation, path, body) {
-    return this.#request(generation, path, { method: 'POST', body });
+  #post(generation, path, body, timeoutMs) {
+    return this.#request(generation, path, {
+      method: 'POST',
+      body,
+      ...(timeoutMs ? { timeoutMs } : {}),
+    });
   }
 
   async saveProvider(value) {
@@ -937,7 +1032,11 @@ export class EmbeddedMagpieManagement {
       }
       for (const key of ['outputs', 'compacts'])
         if (own(patch, key)) body[key] = { ...(old?.[key] ?? {}), ...patch[key] };
-      await this.#post(generation, '/api/provider/save', body);
+      if (own(patch, 'headers')) body.headers = { ...(old?.headers ?? {}), ...patch.headers };
+      // Upstream save synchronously fetches the vendor model list (8s budget
+      // in gui/providers.go) plus key prefill; the 5s default would time out
+      // a slow-but-valid save and report failure for a provider it stored.
+      await this.#post(generation, '/api/provider/save', body, 30_000);
       let current = await this.#resource('providers', { raw: true, generation });
       if (own(patch, 'off')) {
         const target =
@@ -951,6 +1050,12 @@ export class EmbeddedMagpieManagement {
           current = await this.#resource('providers', { raw: true, generation });
         }
       }
+      if (this.#directStore) {
+        await this.#directStore.upsert(patch.id, patch, {
+          from: patch.from ?? null,
+          models: body.models,
+        });
+      }
       return providersOf(current);
     });
   }
@@ -962,6 +1067,7 @@ export class EmbeddedMagpieManagement {
       if (!fresh.providers.some((row) => row.id === id))
         throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 供应商已不存在。');
       await this.#post(generation, '/api/providers/delete', { ids: [id] });
+      if (this.#directStore) await this.#directStore.remove(id);
       return this.#resource('providers', { generation });
     });
   }

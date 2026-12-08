@@ -293,6 +293,7 @@ export async function createApp(options = {}) {
     modelGateway =
       options.modelGateway ??
       new EmbeddedMagpieManagement({
+        dataDirectory: adapter.dataDirectory ?? dataDirectory,
         runtime:
           options.magpieRuntime ??
           new EmbeddedMagpieRuntime({
@@ -330,7 +331,7 @@ export async function createApp(options = {}) {
   }
   const serveStatic = staticHandler(staticDirectory);
   const app = http.createServer(
-    { requestTimeout: 120_000, headersTimeout: 15_000 },
+    { requestTimeout: 300_000, headersTimeout: 15_000 },
     async (request, response) => {
       response.setHeader('X-Content-Type-Options', 'nosniff');
       response.setHeader('Referrer-Policy', 'same-origin');

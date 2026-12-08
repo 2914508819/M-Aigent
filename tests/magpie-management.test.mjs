@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, access, readFile } from 'node:fs/promises';
+import http from 'node:http';
+import { mkdtemp, rm, access, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { EmbeddedMagpieManagement } from '../apps/server/magpie-management.mjs';
@@ -318,7 +319,10 @@ function fixture(t, options = {}) {
       return usage(new URLSearchParams(requestPath.split('?')[1]).get('period'));
     },
   };
-  const management = new EmbeddedMagpieManagement({ runtime });
+  const management = new EmbeddedMagpieManagement({
+    runtime,
+    ...(options.dataDirectory ? { dataDirectory: options.dataDirectory } : {}),
+  });
   t.after(() => management.close());
   return {
     management,
@@ -671,6 +675,70 @@ test('provider routing preferences/limit maps preserve hidden entries and off us
   assert.equal(result.providers[0].enabled, true);
 });
 
+test('responses provider with Codex client headers saves and merges over hidden headers', async (t) => {
+  const f = fixture(t);
+  await f.management.initialize();
+  const result = await f.management.saveProvider({
+    id: 'relay',
+    name: 'Relay',
+    new: true,
+    off: false,
+    responses: 'https://relay.example/v1',
+    key: 'fake-relay-key',
+    models: ['gpt-6.1-sol'],
+    headers: { originator: 'codex_cli_rs', 'User-Agent': 'codex_cli_rs/0.169.1' },
+    modelPrefs: { 'gpt-6.1-sol': { api: 'responses' } },
+  });
+  assert.ok(result.providers.some((p) => p.id === 'relay' && p.protocols.includes('responses')));
+  const post = f.posts().find((c) => c.path === '/api/provider/save');
+  assert.equal(post.options.timeoutMs, 30_000);
+  assert.deepEqual(post.options.body.headers, {
+    originator: 'codex_cli_rs',
+    'User-Agent': 'codex_cli_rs/0.169.1',
+  });
+  // Editing merges into the stored headers instead of dropping hidden ones.
+  await f.management.saveProvider({ id: 'p', headers: { originator: 'codex_cli_rs' } });
+  const edit = f
+    .posts()
+    .filter((c) => c.path === '/api/provider/save')
+    .at(-1);
+  assert.deepEqual(edit.options.body.headers, {
+    Authorization: TOKEN,
+    originator: 'codex_cli_rs',
+  });
+});
+
+test('upstream management refusal surfaces a sanitized reason without the key', async (t) => {
+  const f = fixture(t, {
+    request: async (requestPath) => {
+      if (requestPath === '/api/provider/save') {
+        const error = new AppError(502, 'MAGPIE_MANAGEMENT_FAILED', '内置 Magpie 请求失败。');
+        error.upstreamMessage =
+          '"codex" is the id of the codex subscription; pick another name (key sk-fake-secret-1234567890)';
+        throw error;
+      }
+      return undefined;
+    },
+  });
+  await f.management.initialize();
+  await assert.rejects(
+    f.management.saveProvider({
+      id: 'codex',
+      name: 'Relay',
+      new: true,
+      responses: 'https://relay.example/v1',
+      key: 'fake-relay-key',
+      models: ['gpt-6.1-sol'],
+    }),
+    (error) => {
+      assert.equal(error.code, 'MAGPIE_MANAGEMENT_FAILED');
+      assert.match(error.message, /pick another name/);
+      assert.equal(error.message.includes('sk-fake-secret'), false);
+      return true;
+    },
+  );
+});
+
 test('provider creation, rename and deletion follow fixed methods; stale identities never silently recreate', async (t) => {
   const f = fixture(t);
   await f.management.initialize();
@@ -916,7 +984,9 @@ const invalidProviders = [
   [],
   {},
   { id: 'p', endpoint: ENDPOINT },
-  { id: 'p', headers: {} },
+  { id: 'p', headers: { 'Bad Header': 'x' } },
+  { id: 'p', headers: { 'X-Test': 'a\r\nb' } },
+  { id: 'p', headers: [] },
   { id: 'p', path: '/api/settings' },
   { id: 'p', url: ENDPOINT },
   { id: 'p', method: 'DELETE' },
@@ -1394,3 +1464,189 @@ test(
     assert.equal(runtime.status().pid, null);
   },
 );
+
+test(
+  'real embedded Magpie keeps a long sk- shaped key for a responses provider with Codex headers',
+  { timeout: 90_000 },
+  async (t) => {
+    const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+    const binaryPath = path.resolve(`runtime/magpie/${process.platform}-${arch}/magpie`);
+    try {
+      await access(binaryPath);
+    } catch {
+      t.skip('embedded binary is not built');
+      return;
+    }
+    // Regression: a real save reported "needs an API key" with providers
+    // empty, suspecting an sk- shaped long token was redacted on its way
+    // through management/runtime/upstream. A fake key of the same shape
+    // (sk- + 64 hex) must reach the vendor list fetch intact.
+    const fakeKey = `sk-${'0123456789abcdef'.repeat(4)}`;
+    const seen = [];
+    const upstream = http.createServer((request, response) => {
+      seen.push({
+        url: request.url,
+        authorization: request.headers.authorization ?? null,
+        originator: request.headers.originator ?? null,
+        userAgent: request.headers['user-agent'] ?? null,
+      });
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(
+        JSON.stringify({ object: 'list', data: [{ id: 'gpt-6.1-sol', object: 'model' }] }),
+      );
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    t.after(() => upstream.close());
+    const { EmbeddedMagpieRuntime } = await import('../apps/server/magpie-runtime.mjs');
+    const dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'magpie-sk-key-'));
+    const runtime = new EmbeddedMagpieRuntime({ binaryPath, dataDirectory, timeoutMs: 20_000 });
+    const management = new EmbeddedMagpieManagement({ runtime });
+    t.after(async () => {
+      await management.close();
+      await rm(dataDirectory, { recursive: true, force: true });
+    });
+    await management.connect({});
+    const saved = await management.saveProvider({
+      id: 'xingchi',
+      new: true,
+      name: '星驰API',
+      responses: `http://127.0.0.1:${upstream.address().port}/v1`,
+      key: fakeKey,
+      models: ['gpt-6.1-sol'],
+      headers: { originator: 'codex_cli_rs', 'User-Agent': 'codex_cli_rs/0.169.1' },
+      modelPrefs: { 'gpt-6.1-sol': { api: 'responses' } },
+    });
+    assert.ok(saved.providers.some((p) => p.id === 'xingchi' && p.protocols.includes('responses')));
+    assert.equal(JSON.stringify(saved).includes(fakeKey), false);
+    const modelFetches = seen.filter((entry) => entry.url.startsWith('/v1/models'));
+    assert.ok(modelFetches.length >= 1, 'vendor model list was fetched on save');
+    for (const entry of modelFetches) {
+      assert.equal(entry.authorization, `Bearer ${fakeKey}`);
+      assert.equal(entry.originator, 'codex_cli_rs');
+      assert.equal(entry.userAgent, 'codex_cli_rs/0.169.1');
+    }
+    const stored = await readFile(
+      path.join(dataDirectory, 'config', 'magpie', 'providers.json'),
+      'utf8',
+    );
+    assert.ok(stored.includes(fakeKey), 'sk- shaped key is stored, not redacted');
+    await management.close();
+  },
+);
+
+test('direct chat: saveProvider stores private direct config and chat bypasses the gateway', async (t) => {
+  const seen = [];
+  const upstream = http.createServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      seen.push({
+        url: request.url,
+        authorization: request.headers.authorization ?? null,
+        originator: request.headers.originator ?? null,
+        userAgent: request.headers['user-agent'] ?? null,
+        body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+      });
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          id: 'resp_fixture',
+          object: 'response',
+          status: 'completed',
+          model: 'gpt-fixture',
+          output: [
+            { type: 'reasoning', summary: [{ type: 'summary_text', text: 'hidden reasoning' }] },
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'direct hello' }],
+            },
+          ],
+          usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'direct-providers-'));
+  t.after(() => rm(dataDirectory, { recursive: true, force: true }));
+  const f = fixture(t, { dataDirectory });
+  await f.management.connect({});
+  const saved = await f.management.saveProvider({
+    id: 'direct',
+    new: true,
+    name: 'Direct',
+    responses: `http://127.0.0.1:${upstream.address().port}/v1`,
+    key: TOKEN,
+    models: ['gpt-fixture'],
+    headers: { originator: 'codex_cli_rs', 'User-Agent': 'codex_cli_rs/0.169.1' },
+  });
+  assert.equal(JSON.stringify(saved).includes(TOKEN), false, 'DTO never echoes the key');
+  const storeFile = path.join(dataDirectory, 'direct-providers.json');
+  assert.equal((await stat(storeFile)).mode & 0o777, 0o600);
+  const stored = JSON.parse(await readFile(storeFile, 'utf8'));
+  assert.equal(stored.providers.direct.key, TOKEN);
+  assert.deepEqual(stored.providers.direct.models, ['gpt-fixture']);
+
+  const gatewayCallsBefore = f.calls.filter((call) => call.kind === 'gateway').length;
+  const reply = await f.management.chat({
+    model: 'direct/gpt-fixture',
+    messages: [
+      { role: 'user', content: 'first' },
+      { role: 'user', content: 'hi' },
+    ],
+  });
+  assert.equal(reply.model, 'direct/gpt-fixture');
+  assert.equal(reply.content, 'direct hello');
+  assert.deepEqual(reply.usage, { promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+  assert.equal(
+    f.calls.filter((call) => call.kind === 'gateway').length,
+    gatewayCallsBefore,
+    'chat did not touch the Magpie gateway',
+  );
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, '/v1/responses');
+  assert.equal(seen[0].authorization, `Bearer ${TOKEN}`);
+  assert.equal(seen[0].originator, 'codex_cli_rs');
+  assert.equal(seen[0].userAgent, 'codex_cli_rs/0.169.1');
+  assert.deepEqual(seen[0].body, {
+    model: 'gpt-fixture',
+    input: [{ role: 'user', content: 'first\nhi' }],
+  });
+
+  // Deleting the provider removes its direct config too.
+  await f.management.deleteProvider({ id: 'direct' });
+  const afterDelete = JSON.parse(await readFile(storeFile, 'utf8'));
+  assert.equal(afterDelete.providers.direct, undefined);
+});
+
+test('direct chat: no direct config falls back to the gateway path', async (t) => {
+  const f = fixture(t, {
+    gateway: async (requestPath) => {
+      if (requestPath === '/v1/responses')
+        return {
+          model: 'p/one',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'gateway hello' }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        };
+      return undefined;
+    },
+  });
+  await f.management.connect({});
+  const reply = await f.management.chat({
+    model: 'p/one',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(reply.content, 'gateway hello');
+  assert.ok(
+    f.calls.some((call) => call.kind === 'gateway' && call.path === '/v1/responses'),
+    'gateway path was used',
+  );
+});

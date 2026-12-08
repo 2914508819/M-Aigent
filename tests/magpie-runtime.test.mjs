@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { EmbeddedMagpieRuntime } from '../apps/server/magpie-runtime.mjs';
+
+const fixtureScript = `#!/usr/bin/env node
+import http from 'node:http';
+const web = process.argv.find((arg) => arg.startsWith('--web='))?.slice(6);
+const gateway = process.env.MAGPIE_ADDR;
+const response = (res, body, status = 200, headers = {}) => { res.writeHead(status, {'content-type':'application/json', ...headers}); res.end(JSON.stringify(body)); };
+const gw = http.createServer((req,res) => {
+  if (req.url === '/') return response(res, {name:'magpie',version:'fixture-1'});
+  if (req.url.startsWith('/v1/models')) return response(res, {object:'list',data:[]});
+  if (req.url.startsWith('/v1/magpie/usage')) return response(res, {period:new URL(req.url,'http://x').searchParams.get('period'),calls:0});
+  return response(res, {error:'no'}, 404);
+});
+const ui = http.createServer((req,res) => {
+  if (req.url.startsWith('/?k=')) { const k = new URL(req.url,'http://x').searchParams.get('k'); return response(res, {ok:true}, 302, {'set-cookie':[
+    'magpie_web_'+ui.address().port+'='+k+'; Path=/; HttpOnly'
+  ]}); }
+  if (req.headers.cookie?.startsWith('magpie_web_')) return response(res, {ok:true,path:req.url});
+  return response(res, {error:'auth'}, 401);
+});
+gw.listen(Number(gateway.split(':').pop()), '127.0.0.1'); ui.listen(Number(web.split(':').pop()), '127.0.0.1');
+const close = () => { gw.close(); ui.close(); setTimeout(() => process.exit(0), Number(process.env.FIXTURE_STOP_DELAY || 0)); };
+process.on('SIGTERM', close); process.on('SIGINT', close);
+`;
+
+async function fixture(t, extra = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'magpie-runtime-'));
+  const binary = path.join(root, 'fixture-node');
+  const data = path.join(root, 'data');
+  await writeFile(binary, fixtureScript, { mode: 0o755 });
+  await chmod(binary, 0o755);
+  const runtime = new EmbeddedMagpieRuntime({ binaryPath: binary, dataDirectory: data, startupTimeoutMs: 1200, stopTimeoutMs: 500, timeoutMs: 300, ...extra });
+  t.after(async () => { await runtime.close(); await rm(root, { recursive: true, force: true }); });
+  return { runtime, root, binary, data };
+}
+
+test('starts with a fake shebang binary, sends fixed gateway paths and Cookie management requests', async (t) => {
+  const { runtime } = await fixture(t);
+  await runtime.start();
+  assert.equal(runtime.status().state, 'running');
+  assert.deepEqual(await runtime.gatewayRequest('/v1/models'), { object: 'list', data: [] });
+  assert.deepEqual(await runtime.gatewayRequest('/v1/magpie/usage?period=7d&tz=UTC'), { period: '7d', calls: 0 });
+  assert.deepEqual(await runtime.request('/api/providers'), { ok: true, path: '/api/providers' });
+  await assert.rejects(runtime.request('/api/provider/off', { method: 'GET' }), { code: 'MAGPIE_INVALID_METHOD' });
+  await assert.rejects(runtime.gatewayRequest('/v1/unknown'), { code: 'MAGPIE_INVALID_PATH' });
+  await assert.rejects(runtime.gatewayRequest('/v1/magpie/usage?period=all'), { code: 'MAGPIE_INVALID_QUERY' });
+});
+
+test('duplicate start/stop join the same lifecycle and close is awaitable', async (t) => {
+  const { runtime } = await fixture(t);
+  const [a, b] = await Promise.all([runtime.start(), runtime.start()]);
+  assert.equal(a.pid, b.pid);
+  const [s1, s2] = await Promise.all([runtime.stop(), runtime.stop()]);
+  assert.equal(s1.state, 'stopped'); assert.equal(s2.state, 'stopped');
+  const closed = runtime.close();
+  assert.ok(closed instanceof Promise);
+  assert.equal((await closed).state, 'stopped');
+  await assert.rejects(runtime.start(), { code: 'MAGPIE_RUNTIME_CLOSED' });
+});
+
+test('startup failure is bounded and does not expose binary path or environment', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'magpie-runtime-fail-'));
+  const runtime = new EmbeddedMagpieRuntime({ binaryPath: path.join(root, 'missing-binary'), dataDirectory: path.join(root, 'data'), startupTimeoutMs: 100 });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await assert.rejects(runtime.start(), (error) => {
+    assert.equal(error.code, 'MAGPIE_BINARY_MISSING');
+    assert.equal(JSON.stringify(error).includes(root), false);
+    return true;
+  });
+});
+
+test('data lock prevents a second process and is released after stop', async (t) => {
+  const { runtime, data, binary } = await fixture(t);
+  await runtime.start();
+  const other = new EmbeddedMagpieRuntime({ binaryPath: binary, dataDirectory: data, startupTimeoutMs: 300 });
+  await assert.rejects(other.start(), { code: 'MAGPIE_DATA_BUSY' });
+  await runtime.stop();
+  await other.start();
+  await other.close();
+});
+
+test('old process exit cannot replace a newer generation and request concurrency is bounded', async (t) => {
+  const { runtime } = await fixture(t);
+  await runtime.start();
+  const oldPid = runtime.status().pid;
+  await runtime.stop();
+  await runtime.start();
+  assert.notEqual(runtime.status().pid, oldPid);
+  const pending = Array.from({ length: 9 }, () => runtime.gatewayRequest('/v1/models', { timeoutMs: 200 }));
+  const results = await Promise.allSettled(pending);
+  assert.ok(results.some((result) => result.status === 'rejected' && result.reason.code === 'MAGPIE_BUSY'));
+});

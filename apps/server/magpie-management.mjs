@@ -1,0 +1,974 @@
+import { createHash } from 'node:crypto';
+import { AppError } from './errors.mjs';
+
+const MAX_ITEMS = 5_000;
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
+const own = (value, key) => Object.hasOwn(value, key);
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failure = (status, code, message) => new AppError(status, code, message);
+const invalidInput = () => failure(400, 'MAGPIE_INVALID_INPUT', 'Magpie 管理参数格式无效。');
+const invalidResponse = () =>
+  failure(502, 'MAGPIE_INVALID_RESPONSE', 'Magpie 返回的数据结构无效。');
+const changed = () => failure(409, 'MAGPIE_CONNECTION_CHANGED', 'Magpie 私有实例已停止或更换。');
+const now = () => new Date().toISOString();
+
+// Never copy an upstream message, response body, cause, URL or filesystem path.
+const ERROR_MESSAGES = Object.freeze({
+  MAGPIE_BINARY_MISSING: '内置 Magpie 尚未构建，请先运行 npm run build:magpie。',
+  MAGPIE_DATA_INVALID: '内置 Magpie 数据目录无效。',
+  MAGPIE_DATA_LOCKED: '内置 Magpie 数据目录正在使用。',
+  MAGPIE_START_FAILED: '内置 Magpie 启动失败。',
+  MAGPIE_START_TIMEOUT: '内置 Magpie 启动超时。',
+  MAGPIE_START_CHANGED: '内置 Magpie 启动已停止或更换。',
+  MAGPIE_EXITED: '内置 Magpie 进程已退出。',
+  MAGPIE_RUNTIME_CLOSED: '内置 Magpie 运行时已关闭。',
+  MAGPIE_NOT_RUNNING: '内置 Magpie 尚未运行。',
+  MAGPIE_IDENTITY_MISMATCH: '内置 Magpie 标识验证失败。',
+  MAGPIE_WEB_AUTH_FAILED: '内置 Magpie 管理登录失败。',
+  MAGPIE_UNAVAILABLE: '内置 Magpie 暂不可用。',
+  MAGPIE_BUSY: '内置 Magpie 请求已达并发上限。',
+  MAGPIE_TIMEOUT: '内置 Magpie 请求超时。',
+  MAGPIE_RESPONSE_TOO_LARGE: '内置 Magpie 响应超过大小限制。',
+  MAGPIE_RESPONSE_INTERRUPTED: '内置 Magpie 响应中断。',
+  MAGPIE_INVALID_CONTENT_TYPE: '内置 Magpie 响应格式无效。',
+  MAGPIE_INVALID_RESPONSE: 'Magpie 返回的数据结构无效。',
+  MAGPIE_MANAGEMENT_FAILED: '内置 Magpie 管理请求失败。',
+  MAGPIE_AUTH_REQUIRED: '内置 Magpie 通道凭据验证失败。',
+  MAGPIE_FORBIDDEN: '内置 Magpie 通道权限验证失败。',
+  MAGPIE_UNSUPPORTED: '内置 Magpie 当前版本未提供此通道。',
+});
+
+function safeError(error) {
+  const code = own(ERROR_MESSAGES, error?.code) ? error.code : 'MAGPIE_MANAGEMENT_FAILED';
+  const status =
+    Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
+      ? error.status
+      : 502;
+  return failure(status, code, ERROR_MESSAGES[code]);
+}
+
+function inputObject(value, keys) {
+  if (!record(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
+    throw invalidInput();
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!keys.includes(key) || !own(descriptor, 'value')) throw invalidInput();
+  }
+  return value;
+}
+
+function text(value, { max = 512, empty = false, response = false } = {}) {
+  if (typeof value !== 'string' || value.length > max || CONTROLS.test(value) || (!empty && !value))
+    throw response ? invalidResponse() : invalidInput();
+  return value;
+}
+const outText = (value, fallback = '', max = 512) =>
+  text(value === undefined || value === null ? fallback : value, {
+    max,
+    empty: true,
+    response: true,
+  });
+function array(value, { max = MAX_ITEMS, response = false, optional = false } = {}) {
+  if (optional && value == null) return [];
+  if (!Array.isArray(value) || value.length > max)
+    throw response ? invalidResponse() : invalidInput();
+  return value;
+}
+function object(value) {
+  if (!record(value)) throw invalidResponse();
+  return value;
+}
+function strings(value, { max = MAX_ITEMS, size = 512, response = false } = {}) {
+  return array(value, { max, response }).map((entry) => text(entry, { max: size, response }));
+}
+function unique(values, response = false) {
+  if (new Set(values).size !== values.length) throw response ? invalidResponse() : invalidInput();
+  return values;
+}
+function rows(value) {
+  const result = array(value, { response: true });
+  unique(
+    result.map((row) => text(object(row).id, { response: true })),
+    true,
+  );
+  return result;
+}
+function bool(value) {
+  if (typeof value !== 'boolean') throw invalidInput();
+  return value;
+}
+function integer(value, min, max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw invalidInput();
+  return value;
+}
+function choice(value, choices) {
+  if (!choices.includes(value)) throw invalidInput();
+  return value;
+}
+function idOf(value, group = false) {
+  text(value, { max: 128 });
+  if (!(group ? /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/u : /^[a-z0-9]+(?:-[a-z0-9]+)*$/u).test(value))
+    throw invalidInput();
+  return value;
+}
+function modelID(value) {
+  text(value);
+  if (/\s|#/u.test(value)) throw invalidInput();
+  return value;
+}
+function memberID(value) {
+  modelID(value);
+  if (!/^[^/]+\/.+$/u.test(value)) throw invalidInput();
+  return value;
+}
+function endpoint(value) {
+  text(value, { max: 2_048, empty: true });
+  if (!value) return value;
+  try {
+    const url = new URL(value);
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      url.hash ||
+      /\s/u.test(value)
+    )
+      throw invalidInput();
+  } catch {
+    throw invalidInput();
+  }
+  return value;
+}
+function routing(value, group = false) {
+  text(value, { max: 128, empty: true });
+  const common = [
+    '',
+    'order',
+    'rotate',
+    'usage',
+    'pace',
+    'weight',
+    'free',
+    'fast',
+    'drain',
+    'pace-drain',
+  ];
+  if (
+    !common.includes(value) &&
+    !(group && ['cheap', 'expiring', 'free-cheap', 'fit', 'manual'].includes(value)) &&
+    !/^[A-Za-z0-9._-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)
+  )
+    throw invalidInput();
+  return value;
+}
+function mapOf(value, check, max = MAX_ITEMS) {
+  inputObject(value, Object.keys(value ?? {}));
+  const entries = Object.entries(value);
+  if (entries.length > max) throw invalidInput();
+  return Object.fromEntries(entries.map(([key, entry]) => [modelID(key), check(entry)]));
+}
+function priceOf(value) {
+  inputObject(value, ['input', 'output', 'cache_read', 'cache_write', 'cache_write_1h']);
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => {
+      if (typeof entry !== 'number' || !Number.isFinite(entry) || entry < 0 || entry > 1e9)
+        throw invalidInput();
+      return [key, entry];
+    }),
+  );
+}
+function modelPref(value) {
+  const checks = {
+    name: (v) => text(v, { empty: true }),
+    efforts: (v) => unique(strings(v, { max: 32, size: 64 })),
+    override: (v) => unique(strings(v, { max: 32, size: 64 })),
+    reasonless: bool,
+    images: bool,
+    ownImages: bool,
+    ownPrice: bool,
+    fastOffered: bool,
+    api: (v) => choice(v, ['', 'chat', 'responses', 'anthropic', 'gemini']),
+    same: (v) => text(v, { empty: true }),
+    id: (v) => text(v, { empty: true }),
+    kind: (v) => choice(v, ['', 'image', 'video', 'speech', 'transcription']),
+    tier: (v) => choice(v, ['', 'priority', 'ultrafast']),
+    upstream: (v) => text(v, { empty: true }),
+    effortBy: (v) => text(v, { empty: true }),
+    price: priceOf,
+  };
+  inputObject(value, Object.keys(checks));
+  return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, checks[key](entry)]));
+}
+
+const PROVIDER_KEYS = [
+  'id',
+  'name',
+  'preset',
+  'chat',
+  'responses',
+  'anthropic',
+  'gemini',
+  'key',
+  'models',
+  'new',
+  'from',
+  'off',
+  'routing',
+  'affinity',
+  'sink',
+  'modelPrefs',
+  'outputs',
+  'compacts',
+];
+function providerInput(value) {
+  inputObject(value, PROVIDER_KEYS);
+  const result = { id: idOf(value.id) };
+  for (const [key, entry] of Object.entries(value)) {
+    switch (key) {
+      case 'id':
+        break;
+      case 'name':
+        result.name = text(entry, { empty: true });
+        break;
+      case 'preset':
+        result.preset = entry === '' ? '' : idOf(entry);
+        break;
+      case 'from':
+        result.from = idOf(entry);
+        break;
+      case 'key':
+        result.key = text(entry, { max: 4_096, empty: true });
+        break;
+      case 'chat':
+      case 'responses':
+      case 'anthropic':
+      case 'gemini':
+        result[key] = endpoint(entry);
+        break;
+      case 'new':
+      case 'off':
+      case 'sink':
+        result[key] = bool(entry);
+        break;
+      case 'affinity':
+        result.affinity = choice(entry, ['', 'session', 'turn', 'off', 'strict']);
+        break;
+      case 'routing':
+        result.routing = routing(entry);
+        break;
+      case 'models': {
+        const models = array(entry);
+        result.models = models.every((m) => typeof m === 'string')
+          ? unique(models.map(modelID))
+          : models.map((m) => {
+              inputObject(m, ['id', 'on']);
+              return { id: modelID(m.id), on: bool(m.on) };
+            });
+        unique(result.models.map((m) => (typeof m === 'string' ? m : m.id)));
+        break;
+      }
+      case 'modelPrefs':
+        result.modelPrefs = mapOf(entry, modelPref);
+        break;
+      case 'outputs':
+      case 'compacts':
+        result[key] = mapOf(entry, (n) => integer(n, 0, 1_000_000_000));
+        break;
+    }
+  }
+  if (result.new && result.from) throw invalidInput();
+  return result;
+}
+function groupInput(value) {
+  inputObject(value, ['id', 'name', 'routing', 'members', 'from', 'new']);
+  const result = { id: idOf(value.id, true) };
+  if (own(value, 'name')) result.name = text(value.name, { empty: true });
+  if (own(value, 'routing')) result.routing = routing(value.routing, true);
+  if (own(value, 'members')) result.members = unique(array(value.members).map(memberID));
+  if (own(value, 'from')) result.from = idOf(value.from, true);
+  if (own(value, 'new')) result.new = bool(value.new);
+  if (result.new && result.from) throw invalidInput();
+  return result;
+}
+
+// Verified in internal/settingsapi/settingsapi.go: Keys. Carry all the page's
+// writable settings from a fresh read: several older choices omitted from a
+// small UI patch otherwise become their zero value in Merge.
+const UPSTREAM_SETTINGS_KEYS =
+  `theme contrast accent colorblind reduceMotion noBird noSavings lang uiFont codeFont fallbackFont
+tray dock dockWindow dockNever lightweight gpuRendering keepAwake keepAwakeDisplay noWSLAgents sessionTerminal signInLinkOnly quitNoAsk restoreOnQuit name
+trayUsages trayUsage trayUsageEvery trayNoLogos trayAnthropicMark trayNoBird trayNoNumber trayPace trayNoCost trayWindows
+currency totalCurrency trayCurrency chineseUnits inUncached cardHide dayStart timeZone usageAlert balanceAlert resetReminder turnDoneAlert maskAlert
+proxy pluginProxy updateProxy updateSource redact redactPersonal redactKinds redactWords redactWordsAnyCase redactWordsWhole redactShape
+hideRequestText noStats noUsageStats otel gatewayKeepDays gatewayKeepMB codexWarmup claudeWarmup codexWarmAt claudeWarmAt codexWarmAts claudeWarmAts
+workbuddyCheckin traeCheckin minimaxCheckin qoderCheckin checkinAt replyModel conciseOutput noLoopGuard claudeLeanPrompt claudeNoExtraUsage claudeRegionHold claudeWaysOut claudePrintMode refusalRetries retryAfterCap
+vision visionEffort imageGen videoGen speechToText textToSpeech imageTimeout imageResolution classifyTimeout translate groupDraft
+groupSink groupFirstToken groupPatience fallback searcher searcherThen searcherEffort searchFirst noUpdatePill noWhatsNew noAutoUpdate updateEvery noAutoDownload autoRestart updateChannel`.split(
+    /\s+/u,
+  );
+const SETTINGS_CHECKS = {
+  theme: (v) => choice(v, ['', 'system', 'light', 'dark']),
+  lang: (v) => choice(v, ['', 'system', 'en', 'zh']),
+  redact: bool,
+  redactPersonal: bool,
+  redactShape: bool,
+  hideRequestText: bool,
+  noStats: bool,
+  noUsageStats: bool,
+  groupSink: bool,
+  groupFirstToken: (v) => integer(v, 0, 600),
+  groupPatience: (v) => integer(v, -1, 240),
+};
+function settingsInput(value) {
+  inputObject(value, Object.keys(SETTINGS_CHECKS));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, SETTINGS_CHECKS[key](entry)]),
+  );
+}
+function rulesOf(value, response = false) {
+  return array(value, { max: 32, response, optional: response }).map((value) => {
+    if (response) object(value);
+    else inputObject(value, ['kind', 'prefix', 'regex']);
+    const rule = { kind: text(value.kind, { max: 24, empty: true, response }) };
+    for (const [key, max] of [
+      ['prefix', 64],
+      ['regex', 300],
+    ])
+      if (own(value, key)) rule[key] = text(value[key], { max, empty: true, response });
+    if (
+      !response &&
+      (!(rule.prefix || rule.regex) ||
+        (rule.prefix && rule.regex) ||
+        (rule.prefix && rule.prefix.trim().length < 3))
+    )
+      throw invalidInput();
+    return rule;
+  });
+}
+
+// Entry.Spec supports npm, git and local paths upstream (plugin/store.go).
+// This public boundary intentionally accepts only bounded registry names and
+// GitHub shorthand, never local paths, userinfo, arbitrary transports or URLs.
+function allowedSpec(value) {
+  if (typeof value !== 'string' || !value || value.length > 256 || CONTROLS.test(value))
+    return false;
+  if (
+    /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*(?:@[A-Za-z0-9][A-Za-z0-9.+_-]{0,79})?$/u.test(
+      value,
+    )
+  )
+    return true;
+  return (
+    /^(?:github:)?[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*(?:#[A-Za-z0-9][A-Za-z0-9._/-]{0,127})?$/u.test(
+      value,
+    ) && !value.split(/[\/#]/u).includes('..')
+  );
+}
+function pluginID(spec) {
+  return allowedSpec(spec)
+    ? spec
+    : `restricted-${createHash('sha256').update(spec).digest('hex').slice(0, 24)}`;
+}
+function pluginInput(value) {
+  inputObject(value, ['action', 'id', 'spec', 'on']);
+  const action = choice(value.action, ['install', 'toggle', 'delete']);
+  if (action === 'install') {
+    inputObject(value, ['action', 'spec']);
+    if (!allowedSpec(value.spec)) throw invalidInput();
+    return { action, spec: value.spec };
+  }
+  inputObject(
+    value,
+    action === 'toggle' ? ['action', 'id', 'spec', 'on'] : ['action', 'id', 'spec'],
+  );
+  if ((own(value, 'id') ? 1 : 0) + (own(value, 'spec') ? 1 : 0) !== 1) throw invalidInput();
+  const result = { action };
+  if (own(value, 'id')) result.id = text(value.id, { max: 256 });
+  if (own(value, 'spec')) {
+    if (!allowedSpec(value.spec)) throw invalidInput();
+    result.spec = value.spec;
+  }
+  if (action === 'toggle') result.on = bool(value.on);
+  return result;
+}
+
+function providersOf(body) {
+  object(body);
+  if (
+    (own(body, 'fileError') && typeof body.fileError !== 'string') ||
+    (own(body, 'fetching') && typeof body.fetching !== 'boolean')
+  )
+    throw invalidResponse();
+  if (body.fileError || body.fetching === true)
+    throw failure(503, 'MAGPIE_PARTIAL_RESPONSE', 'Magpie 供应商目录尚未完整可读。');
+  return {
+    providers: rows(body.providers).map((p) => ({
+      id: text(p.id, { response: true }),
+      name: outText(p.name),
+      enabled: typeof p.off === 'boolean' ? !p.off : null,
+      protocols: ['chat', 'responses', 'anthropic', 'gemini'].filter(
+        (key) => typeof p[key] === 'string' && !!p[key],
+      ),
+      models: rows(p.models)
+        .filter((model) => model.on === true)
+        .map((model) => model.id),
+    })),
+    fetchedAt: now(),
+  };
+}
+function groupsOf(body) {
+  return {
+    groups: rows(object(body).groups).map((g) => ({
+      id: text(g.id, { response: true }),
+      name: outText(g.name),
+      routing: outText(g.routing, '', 128),
+      members: [
+        ...new Set(
+          strings(g.members, { response: true }).map((ref) =>
+            text(ref.split('#', 1)[0], { response: true }),
+          ),
+        ),
+      ],
+    })),
+    fetchedAt: now(),
+  };
+}
+function settingsOf(body) {
+  object(body);
+  const settings = {};
+  for (const [key, check] of Object.entries(SETTINGS_CHECKS)) {
+    const fallback = ['theme', 'lang'].includes(key)
+      ? ''
+      : key.startsWith('group') && key !== 'groupSink'
+        ? 0
+        : false;
+    const value = own(body, key) ? body[key] : fallback;
+    try {
+      settings[key] = check(value);
+    } catch {
+      throw invalidResponse();
+    }
+  }
+  return { settings, redactRules: rulesOf(body.redactRules, true), fetchedAt: now() };
+}
+function pluginsOf(body) {
+  object(body);
+  if (own(body, 'error') && typeof body.error !== 'string') throw invalidResponse();
+  if (body.error) throw failure(503, 'MAGPIE_PARTIAL_RESPONSE', 'Magpie 插件目录尚未完整可读。');
+  const plugins = array(body.plugins, { response: true }).map((entry) => {
+    object(entry);
+    const spec = text(entry.spec, { max: 2_048, response: true });
+    if (own(entry, 'off') && typeof entry.off !== 'boolean') throw invalidResponse();
+    if (own(entry, 'error') && typeof entry.error !== 'string') throw invalidResponse();
+    const allowed = allowedSpec(spec);
+    return {
+      id: pluginID(spec),
+      spec: allowed ? spec : '',
+      on: !entry.off,
+      error: entry.error ? '插件加载失败。' : null,
+      title: allowed ? outText(entry.ownName, spec) || spec : '受限插件',
+    };
+  });
+  unique(
+    plugins.map((p) => p.id),
+    true,
+  );
+  return { plugins, fetchedAt: now() };
+}
+
+// These four old Gateway DTO projections mirror magpie-adapter.mjs without
+// altering that class's read-only semantics or its transport boundary.
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+const amount = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+const totals = (v) => ({
+  calls: count(v.calls),
+  input: count(v.input),
+  output: count(v.output),
+  cost: amount(v.cost),
+  unpriced: count(v.unpriced),
+});
+function timeOf(v) {
+  return typeof v === 'string' &&
+    v.length <= 80 &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u.test(v) &&
+    Number.isFinite(Date.parse(v))
+    ? v
+    : null;
+}
+function modelsOf(body) {
+  object(body);
+  if (
+    body.object !== 'list' ||
+    !Array.isArray(body.data) ||
+    (own(body, 'has_more') && typeof body.has_more !== 'boolean')
+  )
+    throw invalidResponse();
+  if (body.has_more === true || body.data.length > MAX_ITEMS)
+    throw failure(502, 'MAGPIE_MODELS_TRUNCATED', 'Magpie 模型列表不完整或超过 5000 项。');
+  return {
+    models: rows(body.data).map((m) => ({
+      id: m.id,
+      name: outText(m.display_name, m.id),
+      ownedBy: outText(m.owned_by),
+      contextWindow: count(own(m, 'context_window') ? m.context_window : m.context_length),
+      inputModalities: strings(m.modalities == null ? [] : (object(m.modalities).input ?? []), {
+        response: true,
+        max: 16,
+        size: 64,
+      }),
+      outputModalities: strings(m.modalities == null ? [] : (object(m.modalities).output ?? []), {
+        response: true,
+        max: 16,
+        size: 64,
+      }),
+      toolCall: typeof m.tool_call === 'boolean' ? m.tool_call : null,
+    })),
+    fetchedAt: now(),
+  };
+}
+function usageOptions(value) {
+  inputObject(value, ['period', 'tz']);
+  const { period = 'today', tz = 'UTC' } = value;
+  choice(period, ['today', '7d', '30d']);
+  text(tz, { max: 80 });
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: tz });
+  } catch {
+    throw invalidInput();
+  }
+  return { period, tz };
+}
+function usageOf(body, period) {
+  object(body);
+  if (body.period !== period) throw invalidResponse();
+  const by = body.by === undefined ? null : object(body.by);
+  const grouped = (v) => rows(v ?? []).map((row) => ({ id: row.id, ...totals(row) }));
+  return {
+    period,
+    since: timeOf(body.since),
+    ...totals(body),
+    cacheRead: count(body.cache_read),
+    cacheWrite: count(body.cache_write),
+    series: array(body.series, { response: true, optional: true }).map((point) => ({
+      label: outText(object(point).label, '', 80),
+      time: timeOf(point.time),
+      ...totals(point),
+    })),
+    byProvider: grouped(by ? by.provider : body.providers),
+    byModel: grouped(by ? by.model : body.models),
+    fetchedAt: now(),
+    scope: 'gateway',
+  };
+}
+
+const READS = Object.freeze({
+  providers: ['/api/providers', providersOf],
+  groups: ['/api/groups', groupsOf],
+  settings: ['/api/settings', settingsOf],
+  plugins: ['/api/plugins', pluginsOf],
+});
+const emptyChannel = () => ({ state: 'not_connected', error: null });
+function publicOrigin(value) {
+  return typeof value === 'string' &&
+    /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(value) &&
+    Number(value.split(':').at(-1)) <= 65_535
+    ? value
+    : null;
+}
+
+/** Private, owned Magpie instance. No browser-provided transport options. */
+export class EmbeddedMagpieManagement {
+  #runtime;
+  #generation = 0;
+  #queue = Promise.resolve();
+  #closed = false;
+  #closePromise = null;
+  #checkedAt = null;
+  #error = null;
+  #reads = {};
+
+  constructor(options) {
+    inputObject(options, ['runtime']);
+    const runtime = options.runtime;
+    if (
+      !runtime ||
+      ['start', 'stop', 'status', 'request'].some((name) => typeof runtime[name] !== 'function')
+    )
+      throw invalidInput();
+    this.#runtime = runtime;
+    this.#reset();
+  }
+
+  #reset() {
+    this.#reads = Object.fromEntries(
+      ['models', 'usage', ...Object.keys(READS)].map((key) => [key, emptyChannel()]),
+    );
+    this.#checkedAt = null;
+    this.#error = null;
+  }
+
+  status() {
+    let runtime;
+    try {
+      runtime = object(this.#runtime.status());
+    } catch {
+      runtime = { state: 'failed', error: {} };
+    }
+    const states = ['stopped', 'starting', 'running', 'stopping', 'failed'];
+    const state = states.includes(runtime.state) ? runtime.state : 'failed';
+    const connected = !this.#closed && state === 'running' && !this.#error;
+    const error = this.#error ?? (runtime.error ? safeError(runtime.error) : null);
+    const exposeError = (e) => (e ? { code: e.code, message: e.message } : null);
+    const ready = (key) => connected && this.#reads[key].state === 'ready';
+    const management = Object.keys(READS).map((key) => this.#reads[key]);
+    const firstError = management.find((channel) => channel.error)?.error ?? null;
+    const channel = (key) => (connected ? this.#reads[key] : emptyChannel());
+    const version =
+      typeof runtime.version === 'string' &&
+      runtime.version.length <= 128 &&
+      !CONTROLS.test(runtime.version)
+        ? runtime.version
+        : null;
+    return structuredClone({
+      mode: 'embedded',
+      state,
+      pid: Number.isSafeInteger(runtime.pid) && runtime.pid > 0 ? runtime.pid : null,
+      connected,
+      address: publicOrigin(runtime.address),
+      webAddress: publicOrigin(runtime.webAddress),
+      version,
+      error: exposeError(error),
+      checkedAt: this.#checkedAt,
+      inference: 'not_tested',
+      channels: {
+        models: channel('models'),
+        usage: channel('usage'),
+        management: connected
+          ? {
+              state: management.some((c) => c.state === 'ready')
+                ? 'ready'
+                : firstError
+                  ? 'unavailable'
+                  : 'not_connected',
+              error: firstError,
+            }
+          : emptyChannel(),
+      },
+      capabilities: {
+        modelsRead: ready('models'),
+        usageRead: ready('usage'),
+        providersRead: ready('providers'),
+        groupsRead: ready('groups'),
+        redactionRead: ready('settings'),
+        pluginsRead: ready('plugins'),
+        write: Object.keys(READS).every(ready),
+      },
+    });
+  }
+
+  #assertOpen() {
+    if (this.#closed) throw failure(503, 'MAGPIE_MANAGEMENT_CLOSED', 'Magpie 管理实例已关闭。');
+  }
+  #assertGeneration(generation) {
+    if (this.#closed || generation !== this.#generation) throw changed();
+  }
+  #assertRunning() {
+    this.#assertOpen();
+    if (!this.status().connected)
+      throw failure(409, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
+  }
+  #serialize(task, { running = true } = {}) {
+    this.#assertOpen();
+    const generation = this.#generation;
+    const next = this.#queue.then(() => {
+      this.#assertGeneration(generation);
+      if (running) this.#assertRunning();
+      return task(generation);
+    });
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  async #start(generation) {
+    this.#reset();
+    try {
+      await this.#runtime.start();
+      this.#assertGeneration(generation);
+      this.#checkedAt = now();
+      await Promise.allSettled([
+        this.models(),
+        this.usage(),
+        ...Object.keys(READS).map((key) => this[key]()),
+      ]);
+      this.#assertGeneration(generation);
+      return this.status();
+    } catch (error) {
+      this.#assertGeneration(generation);
+      this.#error = safeError(error);
+      throw this.#error;
+    }
+  }
+  async initialize() {
+    try {
+      return await this.connect({});
+    } catch {
+      return this.status();
+    }
+  }
+  async connect(value = {}) {
+    inputObject(value, []);
+    return this.#serialize((generation) => this.#start(generation), { running: false });
+  }
+  async disconnect() {
+    this.#assertOpen();
+    ++this.#generation;
+    this.#reset();
+    const stopping = Promise.resolve().then(() => this.#runtime.stop());
+    // Stop immediately, invalidating outstanding work, but make a subsequent
+    // connect wait until both the old queue and this stop have settled.
+    this.#queue = Promise.allSettled([this.#queue, stopping]).then(() => {});
+    try {
+      await stopping;
+    } catch (error) {
+      this.#error = safeError(error);
+      throw this.#error;
+    }
+    return this.status();
+  }
+  close() {
+    if (this.#closePromise) return this.#closePromise;
+    this.#closed = true;
+    ++this.#generation;
+    this.#reset();
+    this.#closePromise = (async () => {
+      try {
+        if (typeof this.#runtime.close === 'function') await this.#runtime.close();
+        else await this.#runtime.stop();
+        await this.#queue;
+      } catch (error) {
+        this.#error = safeError(error);
+        throw this.#error;
+      }
+    })();
+    return this.#closePromise;
+  }
+
+  async #request(generation, requestPath, options = { method: 'GET' }, gateway = false) {
+    this.#assertGeneration(generation);
+    try {
+      const result = gateway
+        ? await this.#runtime.gatewayRequest(requestPath, { method: 'GET' })
+        : await this.#runtime.request(requestPath, options);
+      this.#assertGeneration(generation);
+      return result;
+    } catch (error) {
+      this.#assertGeneration(generation);
+      throw safeError(error);
+    }
+  }
+  async #read(
+    key,
+    path,
+    project,
+    { raw = false, gateway = false, generation = this.#generation } = {},
+  ) {
+    this.#assertRunning();
+    try {
+      const body = await this.#request(generation, path, { method: 'GET' }, gateway);
+      const dto = project(body);
+      this.#reads[key] = { state: 'ready', error: null };
+      return raw ? body : dto;
+    } catch (error) {
+      this.#assertGeneration(generation);
+      const safe = error instanceof AppError ? error : invalidResponse();
+      this.#reads[key] = {
+        state: 'unavailable',
+        error: { code: safe.code, message: safe.message },
+      };
+      throw safe;
+    }
+  }
+  #resource(key, options) {
+    const [path, project] = READS[key];
+    return this.#read(key, path, project, options);
+  }
+  providers() {
+    return this.#resource('providers');
+  }
+  groups() {
+    return this.#resource('groups');
+  }
+  settings() {
+    return this.#resource('settings');
+  }
+  plugins() {
+    return this.#resource('plugins');
+  }
+  models() {
+    return this.#read('models', '/v1/models', modelsOf, { gateway: true });
+  }
+  async usage(value = {}) {
+    const { period, tz } = usageOptions(value);
+    return this.#read(
+      'usage',
+      `/v1/magpie/usage?${new URLSearchParams({ period, tz })}`,
+      (body) => usageOf(body, period),
+      { gateway: true },
+    );
+  }
+  #post(generation, path, body) {
+    return this.#request(generation, path, { method: 'POST', body });
+  }
+
+  async saveProvider(value) {
+    const patch = providerInput(value);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('providers', { raw: true, generation });
+      const before = fresh.providers;
+      const old = before.find((row) => row.id === (patch.from ?? patch.id));
+      if (patch.from && !old) throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 供应商已不存在。');
+      if ((patch.new && old) || before.some((row) => row.id === patch.id && row !== old))
+        throw failure(409, 'MAGPIE_CONFLICT', 'Magpie 供应商标识已存在。');
+      const body = { ...(old ? structuredClone(old) : {}), ...patch };
+      // GUI key/balanceToken are metadata objects, not Provider's string
+      // credentials. Omit them: upstream keeps its actual saved credentials.
+      delete body.key;
+      delete body.balanceToken;
+      delete body.vertex;
+      if (patch.key) body.key = patch.key;
+      const catalog = old?.models ?? [];
+      if (own(patch, 'models')) {
+        const entries = patch.models;
+        const selected = entries.every((m) => typeof m === 'string')
+          ? entries
+          : entries.filter((m) => m.on).map((m) => m.id);
+        const full = catalog.map((model) => ({ ...model, on: selected.includes(model.id) }));
+        for (const id of selected)
+          if (!full.some((model) => model.id === id)) full.push({ id, on: true });
+        // The read contract is modelJSON[] with on, but save's Provider.Models
+        // is string[]. Never POST the GUI's model objects as Models.
+        body.models = full.filter((model) => model.on).map((model) => model.id);
+        body.noModels = body.models.length === 0;
+      } else {
+        body.models =
+          old && Array.isArray(old.chosen)
+            ? strings(old.chosen, { response: true })
+            : catalog.filter((m) => m.on).map((m) => m.id);
+      }
+      if (patch.modelPrefs) {
+        body.modelPrefs = Object.assign(Object.create(null), old?.modelPrefs ?? {});
+        for (const [id, prefs] of Object.entries(patch.modelPrefs))
+          body.modelPrefs[id] = { ...(body.modelPrefs[id] ?? {}), ...prefs };
+      }
+      for (const key of ['outputs', 'compacts'])
+        if (own(patch, key)) body[key] = { ...(old?.[key] ?? {}), ...patch[key] };
+      await this.#post(generation, '/api/provider/save', body);
+      let current = await this.#resource('providers', { raw: true, generation });
+      if (own(patch, 'off')) {
+        const target =
+          current.providers.find((row) => row.id === patch.id) ??
+          current.providers.filter((row) => !before.some((previous) => previous.id === row.id))[0];
+        if (!target) throw invalidResponse();
+        if (target.off !== patch.off) {
+          await this.#post(generation, patch.off ? '/api/provider/off' : '/api/provider/on', {
+            id: target.id,
+          });
+          current = await this.#resource('providers', { raw: true, generation });
+        }
+      }
+      return providersOf(current);
+    });
+  }
+  async deleteProvider(value) {
+    inputObject(value, ['id']);
+    const id = idOf(value.id);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('providers', { raw: true, generation });
+      if (!fresh.providers.some((row) => row.id === id))
+        throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 供应商已不存在。');
+      await this.#post(generation, '/api/providers/delete', { ids: [id] });
+      return this.#resource('providers', { generation });
+    });
+  }
+  async saveGroup(value) {
+    const patch = groupInput(value);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('groups', { raw: true, generation });
+      const old = fresh.groups.find((row) => row.id === (patch.from ?? patch.id));
+      if (patch.from && !old) throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 路由组已不存在。');
+      if ((patch.new && old) || fresh.groups.some((row) => row.id === patch.id && row !== old))
+        throw failure(409, 'MAGPIE_CONFLICT', 'Magpie 路由组标识已存在。');
+      const body = { ...(old ? structuredClone(old) : {}), ...patch };
+      delete body.new;
+      if (patch.members) {
+        // A projected member loses its #account suffix. Restore *all* saved
+        // pins for retained references; never broaden a pinned member to all
+        // accounts because a UI saved its redacted DTO.
+        body.members = patch.members.flatMap((ref) => {
+          const pinned = old?.members.filter((member) => member.split('#', 1)[0] === ref);
+          return pinned?.length ? pinned : [ref];
+        });
+      }
+      if (!Array.isArray(body.members) || !body.members.length) throw invalidInput();
+      await this.#post(generation, '/api/groups/save', body);
+      return this.#resource('groups', { generation });
+    });
+  }
+  async deleteGroup(value) {
+    inputObject(value, ['id']);
+    const id = idOf(value.id, true);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('groups', { raw: true, generation });
+      if (!fresh.groups.some((row) => row.id === id))
+        throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 路由组已不存在。');
+      await this.#post(generation, '/api/groups/delete', { id });
+      return this.#resource('groups', { generation });
+    });
+  }
+  async saveSettings(value) {
+    const patch = settingsInput(value);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('settings', { raw: true, generation });
+      const body = Object.fromEntries(
+        UPSTREAM_SETTINGS_KEYS.filter((key) => own(fresh, key)).map((key) => [
+          key,
+          structuredClone(fresh[key]),
+        ]),
+      );
+      await this.#post(generation, '/api/settings', { ...body, ...patch });
+      return this.#resource('settings', { generation });
+    });
+  }
+  async saveRedactRules(value) {
+    inputObject(value, ['rules']);
+    const rules = rulesOf(value.rules);
+    return this.#serialize(async (generation) => {
+      await this.#resource('settings', { raw: true, generation });
+      await this.#post(generation, '/api/settings/redact-rules', { rules });
+      return this.#resource('settings', { generation });
+    });
+  }
+  async pluginAction(value) {
+    const input = pluginInput(value);
+    return this.#serialize(async (generation) => {
+      const fresh = await this.#resource('plugins', { raw: true, generation });
+      let spec = input.spec;
+      if (input.action !== 'install') {
+        const entry = fresh.plugins.find((row) =>
+          input.id ? pluginID(row.spec) === input.id : row.spec === spec,
+        );
+        if (!entry) throw failure(404, 'MAGPIE_NOT_FOUND', 'Magpie 插件已不存在。');
+        if (!allowedSpec(entry.spec)) throw invalidInput();
+        spec = entry.spec;
+      }
+      const paths = {
+        install: '/api/plugins/add',
+        toggle: '/api/plugins/off',
+        delete: '/api/plugins/remove',
+      };
+      const body = input.action === 'toggle' ? { spec, off: !input.on } : { spec };
+      await this.#post(generation, paths[input.action], body);
+      return this.#resource('plugins', { generation });
+    });
+  }
+}

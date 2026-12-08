@@ -1,0 +1,149 @@
+export const CHAT_SCHEMA_VERSION = 1;
+export const ROOT_PROJECT_ID = 'root-workspace';
+export const ROOT_CONVERSATION_ID = 'root-first-chat';
+export const DEFAULT_CONVERSATION_TITLE = '新的对话';
+export const STORAGE_RECEIPT_TEXT =
+  '消息已保存至服务端；这是一条存储回执，尚未调用 AI、读取附件或启动任务。';
+export const CHAT_LIMITS = Object.freeze({
+  id: 128,
+  title: 120,
+  text: 4000,
+  attachments: 6,
+  attachmentName: 255,
+  importConversations: 200,
+  importMessages: 2000,
+  importText: 20000,
+  importBodyBytes: 2 * 1024 * 1024,
+});
+
+/** Portable validation: no filesystem, server or Node imports. */
+export class ChatContractError extends Error {
+  constructor(code, message, status = 400) {
+    super(message);
+    this.name = 'ChatContractError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function fail(code, message, status = 400) {
+  throw new ChatContractError(code, message, status);
+}
+
+function object(value, fields, label) {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).some((key) => !fields.includes(key))
+  )
+    fail('INVALID_REQUEST', `${label}仅接受 ${fields.join('、')} 字段。`);
+}
+
+export function validateChatId(value, field = 'id') {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value))
+    fail(
+      'INVALID_CHAT_ID',
+      `${field} 请使用 1–128 位 ASCII 字母、数字或 . _ : -，并以字母或数字开头。`,
+    );
+  return value;
+}
+
+function title(value = DEFAULT_CONVERSATION_TITLE) {
+  if (typeof value !== 'string' || !value.trim() || value.length > CHAT_LIMITS.title)
+    fail('INVALID_CONVERSATION_TITLE', '会话标题请填写 1–120 个字符。');
+  return value;
+}
+
+function attachmentNames(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > CHAT_LIMITS.attachments)
+    fail('INVALID_ATTACHMENTS', '附件仅接受最多 6 个文件名称，不接收文件内容。');
+  for (const name of value) {
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.length > CHAT_LIMITS.attachmentName ||
+      name === '.' ||
+      name === '..' ||
+      /[/\\\u0000-\u001f\u007f]/.test(name)
+    )
+      fail('INVALID_ATTACHMENTS', '每个附件应为 1–255 个字符的文件名称，不含路径或控制字符。');
+  }
+  return [...value];
+}
+
+function messageContent(value, limit, allowEmpty = false) {
+  if (typeof value.text !== 'string' || value.text.length > limit)
+    fail('INVALID_MESSAGE_TEXT', `消息文本请使用 0–${limit} 个字符的字符串。`);
+  const attachments = attachmentNames(value.attachments);
+  if (!allowEmpty && !value.text.trim() && attachments.length === 0)
+    fail('EMPTY_MESSAGE', '请填写消息文本或添加至少一个附件名称。');
+  return { id: validateChatId(value.id, 'message.id'), text: value.text, attachments };
+}
+
+export function validateConversationInput(value) {
+  object(value, ['id', 'projectId', 'title'], '创建会话请求');
+  return {
+    id: validateChatId(value.id, 'conversation.id'),
+    projectId: validateChatId(value.projectId, 'projectId'),
+    title: title(value.title),
+  };
+}
+
+export function validateUserMessageInput(value) {
+  object(value, ['id', 'text', 'attachments'], '发送消息请求');
+  return messageContent(value, CHAT_LIMITS.text);
+}
+
+export function validateImportInput(value) {
+  object(value, ['migrationId', 'conversations'], '迁移请求');
+  const migrationId = validateChatId(value.migrationId, 'migrationId');
+  if (
+    !Array.isArray(value.conversations) ||
+    value.conversations.length > CHAT_LIMITS.importConversations
+  )
+    fail('IMPORT_LIMIT_EXCEEDED', '每次迁移最多接受 200 个会话。');
+  let count = 0;
+  const conversationIds = new Set();
+  const messageIds = new Set();
+  const conversations = value.conversations.map((entry) => {
+    object(entry, ['id', 'projectId', 'title', 'messages', 'source'], '迁移会话');
+    const id = validateChatId(entry.id, 'conversation.id');
+    if (conversationIds.has(id)) fail('MIGRATION_CONFLICT', '迁移内容包含重复会话 ID。', 409);
+    conversationIds.add(id);
+    if (!Array.isArray(entry.messages)) fail('INVALID_REQUEST', '迁移会话的 messages 应为数组。');
+    count += entry.messages.length;
+    if (count > CHAT_LIMITS.importMessages)
+      fail('IMPORT_LIMIT_EXCEEDED', '每次迁移的消息总数最多为 2000 条。');
+    const messages = entry.messages.map((message) => {
+      object(message, ['id', 'role', 'text', 'attachments'], '迁移消息');
+      if (message.role !== 'user' && message.role !== 'assistant')
+        fail('INVALID_MESSAGE_ROLE', '迁移消息 role 仅接受 user 或 assistant。');
+      const content = messageContent(message, CHAT_LIMITS.importText, true);
+      if (messageIds.has(content.id)) fail('MESSAGE_CONFLICT', '迁移内容包含重复消息 ID。', 409);
+      messageIds.add(content.id);
+      return {
+        id: content.id,
+        role: message.role,
+        text: content.text,
+        attachments: content.attachments,
+      };
+    });
+    const result = {
+      id,
+      projectId: validateChatId(entry.projectId, 'projectId'),
+      title: title(entry.title),
+      messages,
+    };
+    if (entry.source !== undefined) {
+      object(entry.source, ['legacyProjectId', 'legacyProjectName'], '迁移来源');
+      const { legacyProjectId, legacyProjectName } = entry.source;
+      if (typeof legacyProjectId !== 'string' || typeof legacyProjectName !== 'string')
+        fail('INVALID_IMPORT_SOURCE', '迁移来源项目 ID 和名称应为字符串。');
+      result.source = { legacyProjectId, legacyProjectName };
+    }
+    return result;
+  });
+  return { migrationId, conversations };
+}

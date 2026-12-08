@@ -1,0 +1,1404 @@
+import { JSDOM } from 'jsdom';
+import { beforeEach, afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+
+const dom = new JSDOM('<!doctype html><html><body></body></html>', {
+  url: 'http://localhost:4173/',
+  pretendToBeVisual: true,
+});
+for (const key of [
+  'window',
+  'document',
+  'HTMLElement',
+  'HTMLInputElement',
+  'HTMLTextAreaElement',
+  'Node',
+  'Event',
+  'MouseEvent',
+  'KeyboardEvent',
+  'MutationObserver',
+  'getComputedStyle',
+  'localStorage',
+  'sessionStorage',
+  'location',
+  'File',
+  'FileList',
+]) {
+  Object.defineProperty(globalThis, key, {
+    value: (dom.window as any)[key],
+    configurable: true,
+    writable: true,
+  });
+}
+Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator, configurable: true });
+Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
+  value: true,
+  configurable: true,
+  writable: true,
+});
+const media = () => ({
+  matches: false,
+  media: '',
+  onchange: null,
+  addListener() {},
+  removeListener() {},
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {
+    return true;
+  },
+});
+Object.defineProperty(dom.window, 'matchMedia', { value: media });
+Object.defineProperty(globalThis, 'matchMedia', { value: media });
+dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+
+const { render, screen, within, cleanup, waitFor, act, fireEvent } =
+  await import('@testing-library/react');
+const userEvent = (await import('@testing-library/user-event')).default;
+const { App } = await import('../apps/web/src/App');
+const { disconnectedGateway } = await import('../apps/web/src/gateway-runtime');
+const KEY = 'm-aigent.ui-preview.v1';
+const LEGACY_KEY = 'm-aigent.legacy-conversations.v1';
+const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
+function outbox(): any[] {
+  return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]');
+}
+function state() {
+  return JSON.parse(localStorage.getItem(KEY)!);
+}
+async function start() {
+  const user = userEvent.setup({ document: dom.window.document });
+  await act(async () => {
+    render(<App />);
+  });
+  return user;
+}
+async function navigate(user: ReturnType<typeof userEvent.setup>, name: string | RegExp) {
+  await user.click(
+    within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name }),
+  );
+}
+function assertSelectedTab(group: string, name: string | RegExp) {
+  const list = screen.getByRole('tablist', { name: group, exact: true });
+  const selected = within(list).getByRole('tab', { name, selected: true });
+  assert.equal(list.querySelectorAll('.tab.active').length, 1);
+  assert.equal(list.querySelectorAll('[aria-selected="true"]').length, 1);
+  assert.equal(list.querySelector('.tab.active'), selected);
+  for (const tab of within(list).getAllByRole('tab')) {
+    assert.equal(tab.getAttribute('aria-selected'), tab === selected ? 'true' : 'false');
+    assert.equal(tab.classList.contains('active'), tab === selected);
+  }
+  return selected;
+}
+const ROOT_PROJECT = 'root-workspace';
+const ROOT_CONVERSATION = 'root-first-chat';
+interface ServerMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  attachments?: string[];
+  status: 'completed';
+  kind: 'message' | 'receipt' | 'legacy';
+  createdAt: string;
+  updatedAt: string;
+}
+interface ServerConversation {
+  id: string;
+  projectId: string;
+  title: string;
+  messages: ServerMessage[];
+  source?: { legacyProjectId: string; legacyProjectName: string };
+  createdAt: string;
+  updatedAt: string;
+}
+function conversationRecord(
+  id: string,
+  projectId = ROOT_PROJECT,
+  title = '新的对话',
+): ServerConversation {
+  const now = new Date().toISOString();
+  return { id, projectId, title, messages: [], createdAt: now, updatedAt: now };
+}
+function deferResponse() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+function rootConversation() {
+  return serverConversations.get(ROOT_CONVERSATION)!;
+}
+function localConversation(id = state().activeConversationId) {
+  return state()
+    .projects.flatMap((project: any) => project.conversations)
+    .find((chat: any) => chat.id === id);
+}
+async function sendMessage(user: ReturnType<typeof userEvent.setup>, text: string) {
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), text);
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+}
+async function waitForSaved(text: string) {
+  await waitFor(() => {
+    const message = screen
+      .getByText(text, { exact: true, selector: '.message-content p' })
+      .closest('article')!;
+    assert.ok(within(message).getByText('服务端已保存', { exact: true }));
+  });
+}
+let serverProjects: any[] = [];
+let operations = new Map<string, any>();
+// This state deliberately outlives cleanup(), rerender and browser storage clearing.
+let serverConversations = new Map<string, ServerConversation>();
+let importOperations = new Map<string, string[]>();
+let conversationPosts: any[] = [];
+let messagePosts: any[] = [];
+let importPosts: any[] = [];
+let conversationInspects = 0;
+let apiOffline = false;
+let loseCreateResponse = false;
+let loseMessageResponse = false;
+let failMessageRequest = false;
+let failConversationCreate = false;
+let deferredMessageResponse: ReturnType<typeof deferResponse> | null = null;
+let postCount = 0;
+let inspectCount = 0;
+let fetchRequests: { url: string; method: string }[] = [];
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+globalThis.fetch = async (input, options) => {
+  if (apiOffline) throw new TypeError('offline');
+  const path = String(input);
+  const method = options?.method ?? 'GET';
+  fetchRequests.push({ url: path, method });
+  if (method === 'POST') assert.equal(new Headers(options?.headers).get('X-M-Aigent'), '1');
+  if (path === '/api/model-gateway' && method === 'GET') return json(disconnectedGateway());
+  if (path.startsWith('/api/model-gateway'))
+    return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
+  if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
+  if (path.startsWith('/api/projects/operations/')) {
+    inspectCount++;
+    const project = operations.get(decodeURIComponent(path.split('/').at(-1)!));
+    return project ? json({ project, replayed: true }) : json({ error: '操作未登记' }, 404);
+  }
+  if (path === '/api/projects' && method === 'POST') {
+    postCount++;
+    const { name, operationId } = JSON.parse(String(options?.body));
+    let project = operations.get(operationId);
+    const replayed = !!project;
+    if (!project) {
+      const base = `/root/${name.normalize('NFKC').trim().replace(/\s+/g, '-')}`;
+      let directory = base;
+      let suffix = 2;
+      while (
+        serverProjects.some((item) => item.directory.toLowerCase() === directory.toLowerCase())
+      )
+        directory = `${base}-${suffix++}`;
+      project = {
+        id: `project-${serverProjects.length + 1}`,
+        name,
+        directory,
+        createdAt: new Date().toISOString(),
+        directoryStatus: 'ready',
+      };
+      serverProjects.push(project);
+      operations.set(operationId, project);
+    }
+    if (loseCreateResponse) {
+      loseCreateResponse = false;
+      throw new TypeError('response lost');
+    }
+    return json({ project, replayed }, replayed ? 200 : 201);
+  }
+  if (path === '/api/conversations/import' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    importPosts.push(structuredClone(body));
+    const existing = importOperations.get(body.migrationId);
+    if (existing)
+      return json({
+        conversations: existing.map((id) => serverConversations.get(id)),
+        replayed: true,
+      });
+    const imported: ServerConversation[] = [];
+    for (const source of body.conversations) {
+      const conversation =
+        serverConversations.get(source.id) ??
+        conversationRecord(source.id, source.projectId, source.title);
+      if (!serverConversations.has(source.id)) {
+        if (source.source) conversation.source = structuredClone(source.source);
+        const now = new Date().toISOString();
+        conversation.messages = source.messages.map((message: any) => ({
+          ...message,
+          status: 'completed',
+          kind: message.role === 'assistant' ? 'legacy' : 'message',
+          createdAt: now,
+          updatedAt: now,
+        }));
+        serverConversations.set(conversation.id, conversation);
+      }
+      imported.push(conversation);
+    }
+    importOperations.set(
+      body.migrationId,
+      imported.map(({ id }) => id),
+    );
+    return json({ conversations: imported, replayed: false }, 201);
+  }
+  if (path === '/api/conversations' && method === 'GET')
+    return json({ schemaVersion: 1, conversations: [...serverConversations.values()] });
+  if (path === '/api/conversations' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    conversationPosts.push(structuredClone(body));
+    if (failConversationCreate) return json({ error: '会话服务暂时离线' }, 503);
+    const existing = serverConversations.get(body.id);
+    if (existing)
+      return existing.projectId === body.projectId
+        ? json({ conversation: existing, replayed: true })
+        : json({ error: '会话编号已用于另一项目' }, 409);
+    if (body.projectId !== ROOT_PROJECT && !serverProjects.some(({ id }) => id === body.projectId))
+      return json({ error: '项目未登记' }, 404);
+    const conversation = conversationRecord(body.id, body.projectId, body.title);
+    serverConversations.set(conversation.id, conversation);
+    return json({ conversation, replayed: false }, 201);
+  }
+  const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages$/);
+  if (messagePath && method === 'POST') {
+    const conversationId = decodeURIComponent(messagePath[1]);
+    const body = JSON.parse(String(options?.body));
+    messagePosts.push({ conversationId, ...structuredClone(body) });
+    if (failMessageRequest) {
+      failMessageRequest = false;
+      return json({ error: '消息校验失败（测试）', code: 'VALIDATION_ERROR' }, 422);
+    }
+    const conversation = serverConversations.get(conversationId);
+    if (!conversation) return json({ error: '对话未登记' }, 404);
+    const existing = conversation.messages.find(({ id }) => id === body.id);
+    if (
+      existing &&
+      (existing.role !== 'user' ||
+        existing.text !== body.text ||
+        JSON.stringify(existing.attachments ?? []) !== JSON.stringify(body.attachments ?? []))
+    )
+      return json({ error: '消息编号已用于另一内容', code: 'MESSAGE_CONFLICT' }, 409);
+    const replayed = !!existing;
+    if (!replayed) {
+      const now = new Date().toISOString();
+      if (!conversation.messages.length)
+        conversation.title = (body.text || '附件记录').slice(0, 15);
+      conversation.messages.push(
+        {
+          ...body,
+          role: 'user',
+          kind: 'message',
+          status: 'completed',
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: `receipt-${body.id}`,
+          role: 'assistant',
+          text: '消息已保存在服务端。尚未调用 AI、读取附件或启动任务。',
+          kind: 'receipt',
+          status: 'completed',
+          createdAt: now,
+          updatedAt: now,
+        },
+      );
+      conversation.updatedAt = now;
+    }
+    if (loseMessageResponse) {
+      loseMessageResponse = false;
+      throw new TypeError('message response lost');
+    }
+    if (deferredMessageResponse) await deferredMessageResponse.promise;
+    return json({ conversation, replayed }, replayed ? 200 : 201);
+  }
+  const conversationPath = path.match(/^\/api\/conversations\/([^/]+)$/);
+  if (conversationPath && method === 'GET') {
+    conversationInspects++;
+    const conversation = serverConversations.get(decodeURIComponent(conversationPath[1]));
+    return conversation ? json({ conversation }) : json({ error: '对话未登记' }, 404);
+  }
+  return json({ error: 'not found' }, 404);
+};
+
+beforeEach(() => {
+  cleanup();
+  localStorage.clear();
+  sessionStorage.clear();
+  serverProjects = [];
+  operations = new Map();
+  serverConversations = new Map([[ROOT_CONVERSATION, conversationRecord(ROOT_CONVERSATION)]]);
+  importOperations = new Map();
+  conversationPosts = [];
+  messagePosts = [];
+  importPosts = [];
+  conversationInspects = 0;
+  apiOffline = false;
+  loseCreateResponse = false;
+  loseMessageResponse = false;
+  failMessageRequest = false;
+  failConversationCreate = false;
+  deferredMessageResponse = null;
+  postCount = 0;
+  inspectCount = 0;
+  fetchRequests = [];
+  dom.window.history.replaceState({}, '', '/');
+  document.documentElement.dataset.theme = 'light';
+});
+afterEach(async () => {
+  await act(async () => deferredMessageResponse?.resolve());
+  cleanup();
+});
+
+test('初始界面展示三个四字入口和简洁状态，收起重复开发提示', async () => {
+  await start();
+  assert.equal(
+    within(screen.getByRole('navigation', { name: '主导航' })).getAllByRole('button').length,
+    5,
+  );
+  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  assert.equal(
+    document.querySelector('.welcome-visual, .welcome-description, .build-note, .eyebrow'),
+    null,
+  );
+  assert.equal(screen.queryByRole('heading', { name: '把想法，交给可能。', exact: true }), null);
+  assert.equal(screen.queryByText('从想法，到你的日常', { exact: true }), null);
+  assert.ok(screen.getByRole('button', { name: '原型说明', exact: true }));
+  assert.match(
+    document.querySelector('.welcome-footnote')?.textContent ?? '',
+    /新建会话使用\s*\/root；新建项目会创建独立目录/,
+  );
+  assert.ok(screen.getByRole('textbox', { name: '消息内容', exact: true }));
+  assert.ok(screen.getByText('会话保存在服务端', { exact: true }));
+  assert.ok(screen.getByText('未配置模型', { exact: true }));
+  assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
+  assert.equal(screen.queryByText('对话保存在服务端 · 未连接 AI 供应商'), null);
+  assert.equal(screen.queryByText(/模型待接入/), null);
+  assert.equal(document.querySelector('.migration-notice, .legacy-chat-note'), null);
+  assert.deepEqual(
+    Array.from(document.querySelectorAll('.suggestion-card strong'), (node) => node.textContent),
+    ['新建项目', '新建会话', '继续推进'],
+  );
+  assert.ok(screen.getByRole('button', { name: '新建会话', exact: true }));
+  assert.ok(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
+  assert.equal(
+    state().projects.find((project: any) => project.id === state().activeProjectId).directory,
+    '/root',
+  );
+  assert.ok(screen.getByRole('button', { name: '继续推进', exact: true }));
+  assert.equal(
+    (screen.getByRole('button', { name: '发送消息', exact: true }) as HTMLButtonElement).disabled,
+    true,
+  );
+});
+
+test('原型说明明确默认 Magpie 精简门面，区分管理写入与待接推理', async () => {
+  const user = await start();
+  const gatewayRequests = fetchRequests.filter(({ url }) => url.startsWith('/api/model-gateway'));
+  await user.click(screen.getByRole('button', { name: '原型说明', exact: true }));
+  const dialog = screen.getByRole('dialog', { name: '这是你的工作空间，正在生长。' });
+  assert.match(dialog.querySelector('.about-text')?.textContent ?? '', /默认对接 Magpie\s*网关/);
+  assert.match(dialog.textContent ?? '', /路由页提供精简管理界面/);
+  assert.ok(within(dialog).getByText('Magpie 内置状态、目录、用量与管理写入已接入；推理待接'));
+  assert.ok(within(dialog).getByText('Agent 模型循环、通用执行与设备连接尚未接入'));
+  assert.doesNotMatch(
+    dialog.textContent ?? '',
+    /模型、执行、设备连接与路由尚未接入|路由方向作为参照/,
+  );
+  await user.click(within(dialog).getByRole('button', { name: '继续探索', exact: true }));
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.deepEqual(
+    fetchRequests.filter(({ url }) => url.startsWith('/api/model-gateway')),
+    gatewayRequests,
+  );
+  assert.equal(postCount, 0);
+  assert.equal(messagePosts.length, 0);
+});
+
+test('功能页以页签工具栏或设置分区开场，保留真实状态与操作', async () => {
+  const user = await start();
+  for (const name of ['状态', '工具', '路由', '设置'] as const) {
+    await navigate(user, name);
+    const heading = screen.getByRole('heading', { name, level: 1, exact: true });
+    assert.ok(heading.classList.contains('sr-only'));
+    const page = heading.closest<HTMLElement>('.page-container')!;
+    assert.equal(page.querySelectorAll('h1').length, 1);
+    assert.equal(page.querySelector('.page-heading, .tools-banner, .eyebrow'), null);
+    assert.doesNotMatch(
+      page.textContent ?? '',
+      /每件事，都心中有数。|让能力，自然接入。|让合适的模型，有序相遇。|按你的习惯，刚刚好。/,
+    );
+    const firstContent = Array.from(page.children).find((child) => !child.matches('h1.sr-only'));
+    assert.ok(firstContent);
+    if (name === '设置') {
+      assert.ok(firstContent.matches('section.settings-section'));
+      assert.equal(page.querySelector('.settings-section-heading p'), null);
+      assert.ok(within(page).getByText('偏好保存在此浏览器', { exact: true }).closest('.badge'));
+      continue;
+    }
+    assert.ok(firstContent.classList.contains('page-toolbar'));
+    const tabs = within(page).getByRole('tablist', { name: `${name}分类`, exact: true });
+    assert.equal(tabs.closest('.page-toolbar'), firstContent);
+    if (name === '工具') {
+      const add = within(page).getByRole('button', { name: '添加MCP 服务', exact: true });
+      assert.equal(add.closest('.page-toolbar'), firstContent);
+      assert.ok(within(page).getByText('配置示例，尚未绑定后端工具目录。', { exact: true }));
+      assert.ok(
+        within(page)
+          .getAllByText('未接入', { exact: true })
+          .every((badge) => badge.closest('.badge')),
+      );
+    } else {
+      const label = name === '状态' ? '演示数据' : 'Magpie 未运行';
+      const badge = await waitFor(() => within(page).getByText(label, { exact: true }));
+      assert.ok(badge.closest('.badge'));
+      assert.equal(badge.closest('.page-toolbar'), firstContent);
+    }
+  }
+});
+
+test('新建项目弹窗校验名称，服务确认目录后才创建项目对话', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '新项目，叫什么名字？' }));
+  const input = screen.getByLabelText('项目名称', { exact: true });
+  await user.type(input, '../escape');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  assert.ok(screen.getByRole('alert').textContent?.includes('名称'));
+  assert.equal(postCount, 0);
+  await user.clear(input);
+  await user.type(input, '新的独立项目');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.ok(screen.getByRole('status').textContent?.includes('项目目录已就绪'));
+  assert.equal(state().projects.at(-1).directory, '/root/新的独立项目');
+  const project = state().projects.find((project: any) => project.id === state().activeProjectId);
+  assert.equal(project.name, '新的独立项目');
+  assert.equal(project.conversations.length, 1);
+  assert.equal(project.directoryStatus, 'ready');
+  assert.equal(sessionStorage.getItem('m-aigent.project-create.v1'), null);
+});
+
+test('同名项目采用不同路径，切换项目后消息各自保留', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  serverProjects.push({
+    id: 'existing',
+    name: '我的专属助手',
+    directory: '/root/我的专属助手',
+    directoryStatus: 'ready',
+    createdAt: new Date().toISOString(),
+  });
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '我的专属助手');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(state().projects.at(-1).directory, '/root/我的专属助手-2');
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '新项目的记录');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('新项目的记录');
+  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  assert.equal(screen.queryByText('新项目的记录', { exact: true }), null);
+  const project = state().projects.at(-1);
+  assert.equal(project.conversations[0].messages[0].text, '新项目的记录');
+  assert.equal(
+    serverConversations.get(project.conversations[0].id)?.messages[0].text,
+    '新项目的记录',
+  );
+});
+
+test('存储回执明确没有调用 AI，HTML 作为文本展示且刷新恢复', async () => {
+  const user = await start();
+  const text = '<script>alert(1)</script> 只是文本';
+  await sendMessage(user, text);
+  await waitForSaved(text);
+  assert.ok(screen.getByText(/尚未调用 AI、读取附件或启动任务/));
+  assert.ok(screen.getByText('存储回执', { exact: true }));
+  assert.equal(document.querySelectorAll('.messages script').length, 0);
+  assert.equal(rootConversation().messages.length, 2);
+  assert.equal(rootConversation().title, text.slice(0, 15));
+  assert.equal(rootConversation().messages[1].kind, 'receipt');
+  cleanup();
+  await start();
+  await waitForSaved(text);
+  assert.equal(localConversation(ROOT_CONVERSATION).storage, 'server');
+  assert.equal(messagePosts.length, 1);
+});
+
+test('清空浏览器缓存后从服务端恢复同一对话和消息，不重新发送', async () => {
+  const user = await start();
+  await sendMessage(user, '跨浏览器继续这条服务端记录');
+  await waitForSaved('跨浏览器继续这条服务端记录');
+  const saved = structuredClone(rootConversation());
+  cleanup();
+  localStorage.clear();
+  sessionStorage.clear();
+  await start();
+  await waitForSaved('跨浏览器继续这条服务端记录');
+  assert.equal(state().activeConversationId, ROOT_CONVERSATION);
+  assert.equal(localConversation().storage, 'server');
+  assert.deepEqual(rootConversation(), saved);
+  assert.equal(messagePosts.length, 1);
+  assert.equal(importPosts.length, 0);
+  assert.equal(screen.getAllByText('存储回执', { exact: true }).length, 1);
+});
+
+test('发送中只显示待发送消息，响应完成后显示服务端已保存与存储回执', async () => {
+  const user = await start();
+  const gate = deferResponse();
+  deferredMessageResponse = gate;
+  try {
+    await sendMessage(user, '等服务端确认后才显示保存');
+    await waitFor(() => assert.equal(messagePosts.length, 1));
+    assert.ok(screen.getByText('发送中…', { exact: true }));
+    assert.equal(screen.queryByText('服务端已保存', { exact: true }), null);
+    assert.equal(screen.queryByText('存储回执', { exact: true }), null);
+    assert.equal(outbox().length, 1);
+    assert.equal(outbox()[0].id, messagePosts[0].id);
+    await act(async () => gate.resolve());
+    await waitForSaved('等服务端确认后才显示保存');
+    assert.ok(screen.getByText('存储回执', { exact: true }));
+    assert.equal(screen.queryByText('发送中…', { exact: true }), null);
+    assert.equal(outbox().length, 0);
+    assert.equal(rootConversation().messages.length, 2);
+  } finally {
+    gate.resolve();
+    deferredMessageResponse = null;
+  }
+});
+
+test('发送响应丢失后刷新按 outbox 同 ID 核对，服务端不会重复保存', async () => {
+  let user = await start();
+  loseMessageResponse = true;
+  await sendMessage(user, '响应丢失但已保存');
+  await waitFor(() => assert.ok(screen.getByText('结果待核对', { exact: true })));
+  assert.equal(rootConversation().messages.length, 2);
+  assert.equal(messagePosts.length, 1);
+  const messageId = messagePosts[0].id;
+  assert.equal(outbox()[0].id, messageId);
+  assert.equal(screen.queryByText('服务端已保存', { exact: true }), null);
+  cleanup();
+  apiOffline = true;
+  user = await start();
+  await waitFor(() => assert.ok(screen.getByText('结果待核对', { exact: true })));
+  assert.equal(outbox()[0].id, messageId);
+  assert.ok(screen.getByText('响应丢失但已保存', { exact: true, selector: '.message-content p' }));
+  apiOffline = false;
+  await user.click(screen.getByRole('button', { name: '核对并重试消息', exact: true }));
+  await waitForSaved('响应丢失但已保存');
+  assert.ok(conversationInspects > 0);
+  assert.ok(messagePosts.every(({ id }) => id === messageId));
+  assert.equal(rootConversation().messages.filter(({ role }) => role === 'user').length, 1);
+  assert.equal(rootConversation().messages.filter(({ kind }) => kind === 'receipt').length, 1);
+  assert.equal(
+    screen.getAllByText('响应丢失但已保存', { exact: true, selector: '.message-content p' }).length,
+    1,
+  );
+  assert.equal(outbox().length, 0);
+});
+
+test('明确发送失败保留消息与错误提示，重试沿用同 ID 并保存一次', async () => {
+  const user = await start();
+  failMessageRequest = true;
+  await sendMessage(user, '明确失败后再次发送');
+  await waitFor(() => assert.ok(screen.getByText('发送失败', { exact: true })));
+  assert.ok(screen.getByText('消息校验失败（测试）', { exact: true }));
+  assert.equal(rootConversation().messages.length, 0);
+  assert.equal(outbox().length, 1);
+  const messageId = outbox()[0].id;
+  assert.equal(messagePosts[0].id, messageId);
+  assert.equal(screen.queryByText('存储回执', { exact: true }), null);
+  await user.click(screen.getByRole('button', { name: '核对并重试消息', exact: true }));
+  await waitForSaved('明确失败后再次发送');
+  assert.deepEqual(
+    messagePosts.map(({ id }) => id),
+    [messageId, messageId],
+  );
+  assert.equal(rootConversation().messages.length, 2);
+  assert.equal(outbox().length, 0);
+  assert.equal(screen.queryByText('发送失败', { exact: true }), null);
+});
+
+test('root 新建会话 API 失败保留原会话，未确认前不切换或假报创建成功', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  const previous = state();
+  failConversationCreate = true;
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() =>
+    assert.ok(screen.getByRole('status').textContent?.includes('会话服务暂时离线')),
+  );
+  assert.equal(conversationPosts.length, 1);
+  assert.equal(state().activeProjectId, previous.activeProjectId);
+  assert.equal(state().activeConversationId, previous.activeConversationId);
+  assert.equal(state().projects[0].conversations.length, previous.projects[0].conversations.length);
+  assert.equal(serverConversations.size, 1);
+  assert.equal(postCount, 0);
+  assert.equal(screen.queryByText('已在 root 默认目录新建会话。', { exact: true }), null);
+});
+
+test('任意项目下的新建会话与快捷键均回到 root，原项目消息不变', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() => assert.equal(state().projects[0].conversations.length, 2));
+  assert.equal(state().activeProjectId, 'root-workspace');
+  assert.equal(
+    state().projects.find((project: any) => project.id === 'daily-ideas').conversations.length,
+    1,
+  );
+  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  await act(async () => fireEvent.keyDown(window, { key: 'j', ctrlKey: true }));
+  await waitFor(() => assert.equal(state().projects[0].conversations.length, 3));
+  assert.equal(state().activeProjectId, 'root-workspace');
+  assert.equal(serverConversations.size, 3);
+  assert.ok(conversationPosts.every(({ projectId }) => projectId === ROOT_PROJECT));
+});
+
+test('首页新建会话入口直接在 root 开启空会话而不创建目录', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
+  await waitFor(() => assert.equal(state().projects[0].conversations.length, 2));
+  assert.equal(state().activeProjectId, 'root-workspace');
+  assert.equal(serverConversations.size, 2);
+  assert.equal(conversationPosts.length, 1);
+  assert.equal(localConversation().storage, 'server');
+  assert.equal(postCount, 0);
+  assert.equal(screen.queryByRole('dialog'), null);
+});
+
+test('继续推进弹窗展示目录，选择项目恢复已有对话而不另建', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '继续测试');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  const projectId = state().activeProjectId;
+  const conversationId = state().activeConversationId;
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '接上这段记录');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('接上这段记录');
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() => assert.equal(state().activeProjectId, ROOT_PROJECT));
+  await user.click(screen.getByRole('button', { name: '继续推进', exact: true }));
+  const dialog = screen.getByRole('dialog');
+  assert.ok(within(dialog).getByText('当前项目目录'));
+  assert.ok(within(dialog).getByText('/root/继续测试'));
+  assert.equal(within(dialog).getAllByRole('radio').length, 2);
+  await user.click(within(dialog).getByRole('radio', { name: /继续测试/ }));
+  await user.click(within(dialog).getByRole('button', { name: '继续对话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(state().activeProjectId, projectId);
+  assert.equal(state().activeConversationId, conversationId);
+  assert.equal(
+    state().projects.find((project: any) => project.id === projectId).conversations.length,
+    1,
+  );
+  assert.ok(screen.getByText('接上这段记录', { exact: true, selector: '.message-content p' }));
+  assert.equal(postCount, 1);
+});
+
+test('目录缺失会在继续前核对并阻止切换，不悄悄重建目录', async () => {
+  serverProjects.push({
+    id: 'missing-project',
+    name: '待检查目录',
+    directory: '/root/待检查目录',
+    createdAt: new Date().toISOString(),
+    directoryStatus: 'ready',
+  });
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '继续推进', exact: true }));
+  await user.click(screen.getByRole('radio', { name: /待检查目录/ }));
+  serverProjects[0].directoryStatus = 'missing';
+  await user.click(screen.getByRole('button', { name: '继续对话', exact: true }));
+  assert.ok(screen.getByRole('alert').textContent?.includes('已缺失'));
+  assert.equal(state().activeProjectId, 'root-workspace');
+  assert.equal(
+    (screen.getByRole('button', { name: '继续对话', exact: true }) as HTMLButtonElement).disabled,
+    true,
+  );
+  assert.equal(postCount, 0);
+});
+
+test('创建响应丢失后跨刷新按操作编号核对，只有一次创建请求', async () => {
+  let user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '结果核对');
+  loseCreateResponse = true;
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  assert.ok(screen.getByRole('alert').textContent?.includes('连接中断'));
+  assert.equal(serverProjects.length, 1);
+  assert.equal(postCount, 1);
+  const pending = sessionStorage.getItem('m-aigent.project-create.v1');
+  assert.ok(pending);
+  cleanup();
+  user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  assert.equal(
+    (screen.getByLabelText('项目名称', { exact: true }) as HTMLInputElement).value,
+    '结果核对',
+  );
+  await user.click(screen.getByRole('button', { name: '核对并继续', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(postCount, 1);
+  assert.equal(inspectCount, 1);
+  assert.equal(serverProjects.length, 1);
+  assert.equal(state().projects.filter((project: any) => project.kind === 'project').length, 1);
+  assert.equal(sessionStorage.getItem('m-aigent.project-create.v1'), null);
+});
+
+test('目录成功但默认会话失败保留项目操作，刷新后沿原编号恢复且不重复创建', async () => {
+  let user = await start();
+  const previousProjectId = state().activeProjectId;
+  const previousConversationId = state().activeConversationId;
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '目录成功会话待恢复');
+  failConversationCreate = true;
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  await waitFor(() =>
+    assert.ok(
+      within(screen.getByRole('dialog'))
+        .getByRole('alert')
+        .textContent?.includes('会话服务暂时离线'),
+    ),
+  );
+  assert.equal(serverProjects.length, 1);
+  assert.equal(postCount, 1);
+  const project = serverProjects[0];
+  const expectedConversationId = `conversation-${project.id}-first`;
+  const pending = sessionStorage.getItem('m-aigent.project-create.v1');
+  assert.ok(pending);
+  const attempt = JSON.parse(pending);
+  assert.equal(attempt.name, '目录成功会话待恢复');
+  assert.equal(operations.get(attempt.operationId)?.id, project.id);
+  const nameInput = screen.getByLabelText('项目名称', { exact: true }) as HTMLInputElement;
+  assert.equal(nameInput.value, attempt.name);
+  assert.equal(nameInput.disabled, true);
+  assert.ok(screen.getByRole('button', { name: '核对并继续', exact: true }));
+  assert.equal(state().activeProjectId, previousProjectId);
+  assert.equal(state().activeConversationId, previousConversationId);
+  assert.equal(serverConversations.has(expectedConversationId), false);
+  assert.equal(screen.queryByRole('status'), null);
+  assert.ok(conversationPosts.length > 0);
+  assert.ok(
+    conversationPosts.every(
+      ({ id, projectId }) => id === expectedConversationId && projectId === project.id,
+    ),
+  );
+  cleanup();
+  user = await start();
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  assert.equal(sessionStorage.getItem('m-aigent.project-create.v1'), pending);
+  assert.equal(
+    (screen.getByLabelText('项目名称', { exact: true }) as HTMLInputElement).value,
+    attempt.name,
+  );
+  assert.equal(state().activeProjectId, previousProjectId);
+  assert.equal(state().activeConversationId, previousConversationId);
+  failConversationCreate = false;
+  await user.click(screen.getByRole('button', { name: '核对并继续', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(postCount, 1);
+  assert.equal(inspectCount, 1);
+  assert.equal(operations.size, 1);
+  assert.equal(operations.get(attempt.operationId)?.id, project.id);
+  assert.equal(serverProjects.length, 1);
+  assert.equal(state().activeProjectId, project.id);
+  assert.equal(state().activeConversationId, expectedConversationId);
+  assert.deepEqual(
+    [...serverConversations.values()]
+      .filter(({ projectId }) => projectId === project.id)
+      .map(({ id }) => id),
+    [expectedConversationId],
+  );
+  assert.ok(
+    conversationPosts.every(
+      ({ id, projectId }) => id === expectedConversationId && projectId === project.id,
+    ),
+  );
+  const restored = state().projects.find((item: any) => item.id === project.id);
+  assert.equal(restored.conversations.length, 1);
+  assert.equal(restored.conversations[0].storage, 'server');
+  assert.equal(sessionStorage.getItem('m-aigent.project-create.v1'), null);
+  assert.ok(screen.getByRole('status').textContent?.includes('项目目录已就绪'));
+});
+
+test('服务离线既不生成成功项目，也不假报 root 新建会话成功', async () => {
+  apiOffline = true;
+  const user = await start();
+  const count = state().projects.length;
+  const conversationId = state().activeConversationId;
+  const rootCount = state().projects[0].conversations.length;
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '离线测试');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  assert.ok(screen.getByRole('alert').textContent?.includes('连接中断'));
+  assert.equal(state().projects.length, count);
+  assert.equal(postCount, 0);
+  await user.click(screen.getByRole('button', { name: '稍后再说', exact: true }));
+  await user.click(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
+  await waitFor(() => assert.ok(screen.getAllByText(/连接中断|离线|待核对/).length));
+  assert.equal(state().activeConversationId, conversationId);
+  assert.equal(state().projects[0].conversations.length, rootCount);
+  assert.equal(state().projects[0].directoryStatus, 'unverified');
+  assert.equal(serverConversations.size, 1);
+  assert.equal(screen.queryByText('已在 root 默认目录新建会话。', { exact: true }), null);
+});
+
+test('旧缓存迁移保留原会话并补 root；服务端目录跨浏览器记录恢复', async () => {
+  await start();
+  const old = state();
+  old.projects = old.projects.filter((project: any) => project.id !== 'root-workspace');
+  old.activeProjectId = 'personal-agent';
+  old.activeConversationId = 'first-chat';
+  for (const project of old.projects) for (const chat of project.conversations) delete chat.storage;
+  old.projects[0].conversations[0].messages.push({
+    id: 'old-message',
+    role: 'user',
+    text: '原有消息',
+  });
+  cleanup();
+  localStorage.setItem(KEY, JSON.stringify(old));
+  serverProjects.push({
+    id: 'persisted-project',
+    name: '已登记项目',
+    directory: '/root/已登记项目',
+    createdAt: new Date().toISOString(),
+    directoryStatus: 'ready',
+  });
+  await start();
+  assert.ok(screen.getByText('原有消息', { exact: true }));
+  assert.equal(state().activeProjectId, 'personal-agent');
+  assert.equal(state().projects[0].id, 'root-workspace');
+  assert.equal(importPosts.length, 0);
+  assert.equal(rootConversation().messages.length, 0);
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
+  assert.equal(
+    state().projects.find((project: any) => project.id === 'persisted-project').directoryStatus,
+    'ready',
+  );
+  cleanup();
+  localStorage.clear();
+  await start();
+  assert.equal(
+    state().projects.find((project: any) => project.id === 'persisted-project').directory,
+    '/root/已登记项目',
+  );
+});
+
+test('旧对话仅在明确确认后迁移，示例与未登记项目映射 root 并保留 archive', async () => {
+  await start();
+  const old = state();
+  cleanup();
+  for (const project of old.projects) for (const chat of project.conversations) delete chat.storage;
+  old.activeProjectId = 'personal-agent';
+  old.activeConversationId = 'first-chat';
+  old.projects.find((project: any) => project.id === 'personal-agent').conversations[0].messages = [
+    { id: 'legacy-user', role: 'user', text: '旧浏览器里的想法', attachments: ['旧资料.txt'] },
+    { id: 'legacy-assistant', role: 'assistant', text: '这是以前的本地原型回执' },
+  ];
+  old.projects.push(
+    {
+      id: 'unregistered-project',
+      name: '未登记的旧项目',
+      directory: '/root/从未创建的目录',
+      kind: 'project',
+      directoryStatus: 'ready',
+      color: 'amber',
+      favorite: false,
+      conversations: [
+        {
+          id: 'orphan-chat',
+          title: '待迁移的独立记录',
+          messages: [{ id: 'orphan-message', role: 'user', text: '原项目已不在登记册里' }],
+        },
+      ],
+    },
+    {
+      id: 'registered-project',
+      name: '真实登记项目',
+      directory: '/root/真实登记项目',
+      kind: 'project',
+      directoryStatus: 'ready',
+      color: 'teal',
+      favorite: false,
+      conversations: [
+        {
+          id: 'registered-legacy-chat',
+          title: '真实项目的旧消息',
+          messages: [{ id: 'registered-legacy-message', role: 'user', text: '保留真实项目归属' }],
+        },
+      ],
+    },
+  );
+  serverProjects.push({
+    id: 'registered-project',
+    name: '真实登记项目',
+    directory: '/root/真实登记项目',
+    directoryStatus: 'ready',
+    createdAt: new Date().toISOString(),
+  });
+  const original = JSON.stringify(old);
+  localStorage.setItem(KEY, original);
+  const user = await start();
+  assert.ok(screen.getByText('旧浏览器里的想法', { exact: true, selector: '.message-content p' }));
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
+  assert.equal(importPosts.length, 0);
+  assert.equal(rootConversation().messages.length, 0);
+  const archive = JSON.parse(localStorage.getItem(LEGACY_KEY)!);
+  assert.equal(archive.original, original);
+  assert.ok(archive.migrationId);
+  assert.equal(document.querySelector('.migration-notice, .legacy-chat-note'), null);
+  assert.equal(screen.queryByRole('button', { name: '查看迁移', exact: true }), null);
+  await user.click(screen.getByRole('button', { name: '在设置中管理旧会话', exact: true }));
+  assert.equal(importPosts.length, 0);
+  assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
+  await user.click(screen.getByRole('button', { name: '迁移旧对话', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '迁移旧对话到服务端？', exact: true }));
+  assert.equal(importPosts.length, 0);
+  await user.keyboard('{Escape}');
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.equal(importPosts.length, 0);
+  await user.click(screen.getByRole('button', { name: '迁移旧对话', exact: true }));
+  await user.click(screen.getByRole('button', { name: '确认迁移', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(importPosts.length, 1);
+  const payload = importPosts[0];
+  assert.equal(payload.migrationId, archive.migrationId);
+  assert.equal(payload.conversations.length, 3);
+  const byText = (text: string) =>
+    payload.conversations.find((chat: any) =>
+      chat.messages.some((message: any) => message.text === text),
+    );
+  const sample = byText('旧浏览器里的想法');
+  const orphan = byText('原项目已不在登记册里');
+  const registered = byText('保留真实项目归属');
+  assert.equal(sample.projectId, ROOT_PROJECT);
+  assert.equal(orphan.projectId, ROOT_PROJECT);
+  assert.equal(registered.projectId, 'registered-project');
+  assert.ok(JSON.stringify(sample).includes('我的专属助手'));
+  assert.ok(JSON.stringify(orphan).includes('未登记的旧项目'));
+  assert.deepEqual(sample.messages[0].attachments, ['旧资料.txt']);
+  assert.equal(serverConversations.get(sample.id)?.messages[1].kind, 'legacy');
+  assert.equal(postCount, 0);
+  assert.equal(serverProjects.length, 1);
+  assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
+  await navigate(user, /^对话/);
+  await user.click(screen.getByRole('button', { name: '默认对话', exact: true }));
+  await user.click(screen.getByRole('button', { name: sample.title, exact: true }));
+  assert.ok(screen.getByText('旧版记录', { exact: true }));
+  assert.equal(screen.queryByText('存储回执', { exact: true }), null);
+  await waitForSaved('旧浏览器里的想法');
+  assert.equal(localConversation(sample.id).storage, 'server');
+  const savedCount = serverConversations.size;
+  cleanup();
+  localStorage.setItem(KEY, original);
+  const again = await start();
+  await navigate(again, '设置');
+  await again.click(screen.getByRole('button', { name: '迁移旧对话', exact: true }));
+  await again.click(screen.getByRole('button', { name: '确认迁移', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
+  assert.equal(serverConversations.size, savedCount);
+  assert.equal(importPosts.length, 2);
+  assert.deepEqual(importPosts[1], payload);
+  assert.equal(serverConversations.get(sample.id)?.messages.length, 2);
+  assert.equal(serverConversations.get(orphan.id)?.messages.length, 1);
+});
+
+test('旧记录备份写入失败时原缓存逐字保留且不迁移，恢复写入后重新挂载可继续迁移', async (context) => {
+  await start();
+  const old = state();
+  cleanup();
+  for (const project of old.projects) for (const chat of project.conversations) delete chat.storage;
+  old.activeProjectId = 'personal-agent';
+  old.activeConversationId = 'first-chat';
+  old.projects.find((project: any) => project.id === 'personal-agent').conversations[0].messages = [
+    { id: 'backup-protected-message', role: 'user', text: '备份失败时也要保留这条原文' },
+  ];
+  const original = `${JSON.stringify(old, null, 2)}\n`;
+  localStorage.setItem(KEY, original);
+  const storagePrototype = dom.window.Storage.prototype;
+  const originalSetItem = storagePrototype.setItem;
+  const backupError = '旧对话备份写入失败（测试）';
+  let backupWrites = 0;
+  const blockedSetItem = context.mock.method(
+    storagePrototype,
+    'setItem',
+    function (this: Storage, key: string, value: string) {
+      if (this === localStorage && key === LEGACY_KEY) {
+        backupWrites++;
+        throw new dom.window.DOMException(backupError, 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, key, value);
+    },
+  );
+  const user = await start();
+  await waitFor(() =>
+    assert.ok(screen.getByText(backupError, { exact: true }).closest('[role="alert"]')),
+  );
+  assert.ok(backupWrites > 0);
+  assert.equal(localStorage.getItem(KEY), original);
+  assert.equal(localStorage.getItem(LEGACY_KEY), null);
+  assert.equal(importPosts.length, 0);
+  assert.ok(
+    screen.getByText('备份失败时也要保留这条原文', { exact: true, selector: '.message-content p' }),
+  );
+  await navigate(user, '设置');
+  const exportUrls = context.mock.method(URL, 'createObjectURL', () => 'blob:legacy-backup-test');
+  const download = context.mock.method(dom.window.HTMLAnchorElement.prototype, 'click', () => {});
+  await user.click(screen.getByRole('button', { name: '导出数据', exact: true }));
+  assert.equal(download.mock.callCount(), 1);
+  assert.equal(exportUrls.mock.callCount(), 1);
+  const exported = JSON.parse(await (exportUrls.mock.calls[0].arguments[0] as Blob).text());
+  assert.equal(exported.browserCacheOriginal, original);
+  assert.equal(exported.legacyArchive, null);
+  assert.equal(localStorage.getItem(KEY), original);
+  await user.click(screen.getByRole('button', { name: '迁移旧对话', exact: true }));
+  await user.click(screen.getByRole('button', { name: '确认迁移', exact: true }));
+  await waitFor(() => assert.ok(screen.getByRole('status').textContent?.includes('迁移未确认')));
+  assert.ok(backupWrites >= 2);
+  assert.equal(localStorage.getItem(KEY), original);
+  assert.equal(localStorage.getItem(LEGACY_KEY), null);
+  assert.equal(importPosts.length, 0);
+  assert.equal(rootConversation().messages.length, 0);
+  cleanup();
+  blockedSetItem.mock.restore();
+  const recovered = await start();
+  const archive = JSON.parse(localStorage.getItem(LEGACY_KEY)!);
+  assert.equal(archive.original, original);
+  assert.ok(archive.migrationId);
+  assert.equal(screen.queryByText(backupError, { exact: true }), null);
+  await navigate(recovered, '设置');
+  assert.ok(screen.getByText('1 段待迁移', { exact: true }));
+  assert.equal(
+    (screen.getByRole('button', { name: '迁移旧对话', exact: true }) as HTMLButtonElement).disabled,
+    false,
+  );
+  assert.equal(importPosts.length, 0);
+  assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
+});
+
+test('本地示例保持可查看但禁止发送，不会假冒已接入的服务端会话', async () => {
+  const user = await start();
+  assert.equal(importPosts.length, 0);
+  assert.equal(localStorage.getItem(LEGACY_KEY), null);
+  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '随手记下的想法', exact: true }));
+  assert.notEqual(localConversation().storage, 'server');
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
+  assert.equal(
+    (screen.getByRole('button', { name: '发送消息', exact: true }) as HTMLButtonElement).disabled,
+    true,
+  );
+  assert.equal(document.querySelector('.migration-notice, .legacy-chat-note'), null);
+  assert.equal(screen.queryByRole('button', { name: '查看迁移', exact: true }), null);
+  const manage = screen.getByRole('button', { name: '在设置中管理旧会话', exact: true });
+  assert.equal(manage.textContent, '只读记录');
+  assert.ok(manage.getAttribute('title')?.includes('迁移后继续发送'));
+  assert.equal(screen.queryByText('服务端已保存', { exact: true }), null);
+  assert.equal(messagePosts.length, 0);
+  assert.equal(conversationPosts.length, 0);
+  assert.equal(importPosts.length, 0);
+  await user.click(manage);
+  assert.ok(
+    screen
+      .getByRole('heading', { name: '设置', level: 1, exact: true })
+      .classList.contains('sr-only'),
+  );
+  assert.ok(screen.getByRole('button', { name: '迁移旧对话', exact: true }));
+  assert.equal(importPosts.length, 0);
+});
+
+test('设置根目录为服务端只读实际值，重置不删除已登记项目或服务端消息', async () => {
+  serverProjects.push({
+    id: 'persisted',
+    name: '保留项目',
+    directory: '/root/保留项目',
+    createdAt: new Date().toISOString(),
+    directoryStatus: 'ready',
+  });
+  const user = await start();
+  await sendMessage(user, '重置以后仍在服务端');
+  await waitForSaved('重置以后仍在服务端');
+  const savedMessages = structuredClone(rootConversation().messages);
+  await navigate(user, '设置');
+  const input = screen.getByRole('textbox', { name: '默认工作根目录' }) as HTMLInputElement;
+  assert.equal(input.value, '/root');
+  assert.equal(input.readOnly, true);
+  await user.click(screen.getByRole('button', { name: '重置演示', exact: true }));
+  await user.click(screen.getByRole('button', { name: '确认重置演示', exact: true }));
+  assert.equal(serverProjects.length, 1);
+  assert.ok(state().projects.find((project: any) => project.id === 'persisted'));
+  assert.deepEqual(rootConversation().messages, savedMessages);
+  await navigate(user, /^对话/);
+  await waitForSaved('重置以后仍在服务端');
+  cleanup();
+  localStorage.clear();
+  await start();
+  await waitForSaved('重置以后仍在服务端');
+  assert.equal(messagePosts.length, 1);
+});
+
+test('状态页四项顶栏，暂停与继续只改变示例，授权仅保存本地偏好', async () => {
+  const user = await start();
+  await navigate(user, '状态');
+  assert.equal(
+    within(screen.getByRole('tablist', { name: '状态分类' })).getAllByRole('tab').length,
+    4,
+  );
+  await user.click(screen.getByRole('button', { name: '暂停演示 构思我的专属助手' }));
+  assert.equal(state().tasks[0].status, 'waiting');
+  await user.click(screen.getByRole('button', { name: '继续演示 构思我的专属助手' }));
+  assert.equal(state().tasks[0].status, 'running');
+  await user.click(screen.getByRole('tab', { name: '授权', exact: true }));
+  await user.click(screen.getByRole('switch', { name: '命令执行演示授权' }));
+  assert.equal(state().permissions.shell, true);
+  assert.ok(screen.getByText('这些设置不会申请或更改 Android、Linux、Windows、macOS 的系统权限。'));
+  await user.click(screen.getByRole('tab', { name: '设备', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: 'Linux 工作节点', exact: true }));
+  assert.equal(screen.getAllByText('待接入', { exact: true }).length, 4);
+});
+
+test('状态与工具分类在浅深主题切换时始终只有一个选中按钮', async () => {
+  const user = await start();
+  for (const theme of ['明亮', '深色'] as const) {
+    await navigate(user, '设置');
+    await user.click(screen.getByRole('radio', { name: theme, exact: true }));
+    assert.equal(document.documentElement.dataset.theme, theme === '深色' ? 'dark' : 'light');
+    await navigate(user, '状态');
+    assertSelectedTab('状态分类', /^任务/);
+    for (const label of ['授权', '设备', '记忆']) {
+      await user.click(screen.getByRole('tab', { name: label, exact: true }));
+      assertSelectedTab('状态分类', label);
+    }
+    await user.click(screen.getByRole('tab', { name: /^任务/ }));
+    assertSelectedTab('状态分类', /^任务/);
+    await navigate(user, '工具');
+    assertSelectedTab('工具分类', /^MCP/);
+    for (const label of [/^HTTP API/, /^脚本/, /^内置能力/, /^MCP/]) {
+      await user.click(screen.getByRole('tab', { name: label }));
+      assertSelectedTab('工具分类', label);
+      assert.equal(document.querySelector('.tools-banner, .page-heading, .eyebrow'), null);
+      assert.ok(screen.getByText('配置示例，尚未绑定后端工具目录。', { exact: true }));
+    }
+  }
+  assert.equal(conversationPosts.length, 0);
+  assert.equal(messagePosts.length, 0);
+  assert.equal(importPosts.length, 0);
+});
+
+test('演示任务与记忆可以添加，记忆可检索和移除', async () => {
+  const user = await start();
+  await navigate(user, '状态');
+  await user.click(screen.getByRole('button', { name: '添加演示任务', exact: true }));
+  await user.type(screen.getByLabelText('任务名称', { exact: true }), '待办测试');
+  await user.click(screen.getByRole('button', { name: '保存到本地', exact: true }));
+  assert.equal(state().tasks.at(-1).title, '待办测试');
+  await user.click(screen.getByRole('tab', { name: '记忆', exact: true }));
+  await user.click(screen.getByRole('button', { name: '添加记忆', exact: true }));
+  await user.type(screen.getByLabelText('记忆标题', { exact: true }), '新的偏好');
+  await user.type(screen.getByLabelText('记忆内容', { exact: true }), '喜欢干净的界面');
+  await user.click(screen.getByRole('button', { name: '保存到本地', exact: true }));
+  await user.type(screen.getByRole('textbox', { name: '搜索记忆' }), '干净');
+  assert.ok(screen.getByRole('heading', { name: '新的偏好', exact: true }));
+  await user.click(screen.getByRole('button', { name: '移除记忆 新的偏好', exact: true }));
+  assert.equal(state().memories.length, 3);
+  assert.ok(screen.getByText('没有找到这条记忆', { exact: true }));
+});
+
+test('工具四项分类，MCP 配置不运行命令，HTTP 地址校验', async () => {
+  const user = await start();
+  await navigate(user, '工具');
+  assert.equal(
+    within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
+    4,
+  );
+  await user.click(screen.getByRole('button', { name: '添加MCP 服务', exact: true }));
+  await user.type(screen.getByLabelText('显示名称', { exact: true }), '测试MCP');
+  await user.type(screen.getByLabelText('启动命令（仅作为文本保存）'), 'node mock.mjs');
+  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
+  assert.equal(state().tools.at(-1).marked, false);
+  assert.equal(state().tools.at(-1).count, 0);
+  await user.click(screen.getByRole('button', { name: '查看配置 测试MCP', exact: true }));
+  await user.click(screen.getByRole('switch', { name: '标记演示启用 测试MCP', exact: true }));
+  assert.ok(screen.getByText('只改变界面标记，不建立实际连接。'));
+  await user.click(screen.getByRole('button', { name: '完成', exact: true }));
+  await user.click(screen.getByRole('tab', { name: /^HTTP API/ }));
+  await user.click(screen.getByRole('button', { name: '添加HTTP API', exact: true }));
+  await user.type(screen.getByLabelText('显示名称', { exact: true }), '测试API');
+  const endpoint = screen.getByLabelText('服务地址', { exact: true });
+  await user.type(endpoint, 'file:///etc/passwd');
+  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
+  assert.ok(screen.getByRole('alert').textContent?.includes('http://'));
+  await user.clear(endpoint);
+  await user.type(endpoint, 'https://example.com/api');
+  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
+  assert.equal(state().tools.at(-1).name, '测试API');
+});
+
+test('路由五页签读取同源内置未运行状态，与全局设置保持分离', async () => {
+  const user = await start();
+  await navigate(user, /^路由/);
+  const tabs = screen.getByRole('tablist', { name: '路由分类' });
+  assert.deepEqual(
+    within(tabs)
+      .getAllByRole('tab')
+      .map((tab) => tab.textContent),
+    ['供应商', '用量', '脱敏', '插件', '设置'],
+  );
+  await waitFor(() => assert.ok(screen.getByText('Magpie 未运行', { exact: true })));
+  assert.equal(screen.queryByText('状态待核对', { exact: true }), null);
+  const browserStorage = () => ({
+    local: Object.entries(localStorage).sort(([left], [right]) => left.localeCompare(right)),
+    session: Object.entries(sessionStorage).sort(([left], [right]) => left.localeCompare(right)),
+  });
+  const browserState = browserStorage();
+  const providers = screen.getByRole('tabpanel', { name: '供应商', exact: true });
+  assert.ok(within(providers).getByRole('heading', { name: '模型目录', exact: true }));
+  assert.ok(within(providers).getByText(/模型目录：未连接/));
+  assert.ok(within(providers).getAllByText('内置 Magpie', { exact: true }).length > 0);
+  assert.equal(within(providers).queryByText('网关返回空模型目录。', { exact: true }), null);
+  for (const label of ['添加供应商', '添加路由组']) {
+    assert.equal(
+      (within(providers).getByRole('button', { name: label, exact: true }) as HTMLButtonElement)
+        .disabled,
+      true,
+      `内置 Magpie 未运行时${label}应禁用`,
+    );
+  }
+  assert.equal(screen.queryByRole('button', { name: '编辑候选顺序', exact: true }), null);
+  await user.click(within(tabs).getByRole('tab', { name: '用量', exact: true }));
+  assert.ok(
+    within(screen.getByRole('tabpanel', { name: '用量', exact: true })).getByText(
+      /聚合用量：未连接/,
+    ),
+  );
+  for (const [name, title, action] of [
+    ['脱敏', '脱敏规则', '添加脱敏规则'],
+    ['插件', '网关插件', '安装插件'],
+  ] as const) {
+    await user.click(within(tabs).getByRole('tab', { name, exact: true }));
+    const panel = screen.getByRole('tabpanel', { name, exact: true });
+    assert.ok(within(panel).getByRole('heading', { name: title, exact: true }));
+    assert.equal(
+      (within(panel).getByRole('button', { name: action, exact: true }) as HTMLButtonElement)
+        .disabled,
+      true,
+      `内置 Magpie 未运行时${action}应禁用`,
+    );
+  }
+  await user.click(screen.getByRole('button', { name: '网关设置', exact: true }));
+  assert.equal(within(tabs).getByRole('tab', { name: '设置', selected: true }).textContent, '设置');
+  const settings = screen.getByRole('tabpanel', { name: '设置', exact: true });
+  assert.ok(within(settings).getByRole('heading', { name: '内置 Magpie', exact: true }));
+  assert.match(settings.textContent ?? '', /无需填写网关地址或管理密钥/);
+  assert.equal(within(settings).queryByLabelText('网关地址', { exact: true }), null);
+  assert.equal(within(settings).queryByLabelText(/密钥/), null);
+  assert.equal(
+    (
+      within(settings).getByRole('button', {
+        name: '启动内置 Magpie',
+        exact: true,
+      }) as HTMLButtonElement
+    ).disabled,
+    false,
+  );
+  assert.equal(
+    (
+      within(settings).getByRole('button', {
+        name: '停止内置 Magpie',
+        exact: true,
+      }) as HTMLButtonElement
+    ).disabled,
+    true,
+  );
+  assert.equal(screen.queryAllByRole('radio', { name: '深色', exact: true }).length, 0);
+  assert.deepEqual(browserStorage(), browserState, '路由浏览不写入浏览器配置');
+  assert.ok(
+    fetchRequests.every(({ method }) => method === 'GET'),
+    '路由浏览不提交配置写入',
+  );
+  assert.ok(
+    fetchRequests.some(({ url, method }) => url === '/api/model-gateway' && method === 'GET'),
+  );
+  assert.deepEqual(
+    fetchRequests.filter(
+      ({ url, method }) =>
+        url.startsWith('/api/model-gateway') && (url !== '/api/model-gateway' || method !== 'GET'),
+    ),
+    [],
+    '未运行时不读取目录，不提交启停、配置或管理操作',
+  );
+  assert.ok(
+    fetchRequests.every(({ url }) => url.startsWith('/api/')),
+    '浏览器只请求同源业务接口，不直连网关',
+  );
+  await navigate(user, /^设置/);
+  assert.ok(screen.getByRole('radio', { name: '深色', exact: true }));
+});
+
+test('主题与紧凑布局生效，重置需要明确确认', async () => {
+  const user = await start();
+  await navigate(user, '设置');
+  await user.click(screen.getByRole('radio', { name: '深色', exact: true }));
+  assert.equal(document.documentElement.dataset.theme, 'dark');
+  await user.click(screen.getByRole('switch', { name: '紧凑布局', exact: true }));
+  assert.ok(document.querySelector('.app-shell.is-compact'));
+  await user.click(screen.getByRole('button', { name: '重置演示', exact: true }));
+  assert.ok(screen.getByRole('dialog'));
+  await user.click(screen.getByRole('button', { name: '保留修改', exact: true }));
+  assert.equal(state().settings.theme, 'dark');
+  await user.click(screen.getByRole('button', { name: '重置演示', exact: true }));
+  await user.click(screen.getByRole('button', { name: '确认重置演示', exact: true }));
+  assert.equal(state().settings.theme, 'light');
+  assert.equal(state().settings.compact, false);
+});
+
+test('弹窗 Escape 关闭且焦点回到触发按钮', async () => {
+  const user = await start();
+  const trigger = screen.getByRole('button', { name: '新建项目', exact: true });
+  await user.click(trigger);
+  assert.ok(screen.getByRole('dialog'));
+  await user.keyboard('{Escape}');
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.equal(document.activeElement, trigger);
+});
+
+test('项目概览可直接进入设备状态', async () => {
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '查看设备状态', exact: true }));
+  assert.equal(
+    screen.getByRole('tab', { name: '设备', exact: true }).getAttribute('aria-selected'),
+    'true',
+  );
+  assert.ok(screen.getByRole('heading', { name: 'Android 设备', exact: true }));
+});
+
+test('字段损坏但 JSON 有效的缓存也能恢复默认', async () => {
+  await start();
+  const saved = state();
+  cleanup();
+  saved.projects[0].conversations[0].messages = [{ id: 'bad', role: 'user', text: 123 }];
+  localStorage.setItem(KEY, JSON.stringify(saved));
+  await start();
+  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  await waitFor(() => assert.deepEqual(state().projects[0].conversations[0].messages, []));
+});
+
+test('损坏本地缓存恢复默认，页面不白屏', async () => {
+  localStorage.setItem(KEY, '{broken');
+  await start();
+  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  await waitFor(() => assert.equal(state().schemaVersion, 1));
+});

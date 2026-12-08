@@ -1,0 +1,321 @@
+import { useState } from 'react';
+import {
+  Check,
+  Download,
+  Folder,
+  Laptop,
+  Moon,
+  Monitor,
+  Palette,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+} from 'lucide-react';
+import { Badge, Modal, Switch } from '../components';
+import type { Settings, Theme, UpdateWorkspace, WorkspaceState } from '../domain/types';
+import { LEGACY_KEY, STORAGE_KEY } from '../store';
+import { OUTBOX_KEY } from '../useConversations';
+
+export function SettingsPage({
+  state,
+  update,
+  notify,
+  rootDirectory,
+  connected,
+  onReset,
+  legacyCount,
+  migrationComplete,
+  migrationBusy,
+  onMigrate,
+}: {
+  state: WorkspaceState;
+  update: UpdateWorkspace;
+  notify: (text: string) => void;
+  rootDirectory: string;
+  connected: boolean;
+  onReset: () => void;
+  legacyCount: number;
+  migrationComplete: boolean;
+  migrationBusy: boolean;
+  onMigrate: () => Promise<boolean>;
+}) {
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
+  function setSetting<K extends keyof Settings>(key: K, value: Settings[K]) {
+    update((current) => ({ ...current, settings: { ...current.settings, [key]: value } }));
+  }
+  function exportData() {
+    try {
+      const bundle = {
+        ...state,
+        exportedAt: new Date().toISOString(),
+        // Retain the exact cache too, including an old record whose backup write failed.
+        browserCacheOriginal: localStorage.getItem(STORAGE_KEY),
+        legacyArchive: localStorage.getItem(LEGACY_KEY),
+        messageOutbox: localStorage.getItem(OUTBOX_KEY),
+      };
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'm-aigent-ui-preview.json';
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify('已导出当前会话快照、浏览器缓存原文、旧版备份与待发送记录。');
+    } catch (error) {
+      notify(
+        `导出未完成：${error instanceof Error ? error.message : '请检查浏览器存储访问权限。'}`,
+      );
+    }
+  }
+  return (
+    <div className="page-container settings-page">
+      <h1 className="sr-only">设置</h1>
+      <section className="settings-section">
+        <div className="settings-section-heading">
+          <span>
+            <Palette size={19} />
+          </span>
+          <div>
+            <h2>外观与体验</h2>
+          </div>
+          <Badge>偏好保存在此浏览器</Badge>
+        </div>
+        <div className="settings-card">
+          <div className="theme-section">
+            <div className="setting-description">
+              <h3>界面主题</h3>
+              <p>选择喜欢的明暗，或随设备一起变化。</p>
+            </div>
+            <div className="theme-grid" role="radiogroup" aria-label="界面主题">
+              {[
+                { id: 'light' as Theme, label: '明亮', icon: Sun },
+                { id: 'dark' as Theme, label: '深色', icon: Moon },
+                { id: 'system' as Theme, label: '跟随系统', icon: Laptop },
+              ].map(({ id, label, icon: Icon }) => (
+                <button
+                  type="button"
+                  key={id}
+                  className={`theme-option ${state.settings.theme === id ? 'selected' : ''}`}
+                  role="radio"
+                  aria-checked={state.settings.theme === id}
+                  onClick={() => setSetting('theme', id)}
+                >
+                  <span className={`theme-preview theme-preview-${id}`}>
+                    <i className="theme-preview-sidebar" />
+                    <i className="theme-preview-line one" />
+                    <i className="theme-preview-line two" />
+                    <i className="theme-preview-bubble" />
+                  </span>
+                  <span className="theme-option-label">
+                    <Icon size={15} />
+                    {label}
+                    {state.settings.theme === id && <Check size={14} />}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>紧凑布局</h3>
+              <p>减少一些间距，让同一个窗口容纳更多内容。</p>
+            </div>
+            <Switch
+              checked={state.settings.compact}
+              label="紧凑布局"
+              onChange={() => setSetting('compact', !state.settings.compact)}
+            />
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>显示辅助说明</h3>
+              <p>在开始建议与工具卡片中显示更多提示。</p>
+            </div>
+            <Switch
+              checked={state.settings.hints}
+              label="显示辅助说明"
+              onChange={() => setSetting('hints', !state.settings.hints)}
+            />
+          </div>
+        </div>
+      </section>
+      <section className="settings-section">
+        <div className="settings-section-heading">
+          <span>
+            <Folder size={19} />
+          </span>
+          <div>
+            <h2>项目与工作空间</h2>
+          </div>
+        </div>
+        <div className="settings-card">
+          <div className="setting-row workspace-setting">
+            <div className="setting-description">
+              <h3>
+                默认工作根目录<Badge>{connected ? '服务端实际值' : '待核对'}</Badge>
+              </h3>
+              <p>
+                新建会话默认使用此目录；新项目在其下创建独立文件夹。由 Node.js
+                服务配置，不移动已有目录。
+              </p>
+            </div>
+            <div className="directory-setting-form">
+              <input
+                className="text-input monospace"
+                aria-label="默认工作根目录"
+                readOnly
+                value={rootDirectory}
+              />
+            </div>
+          </div>
+          <div className="platform-note">
+            <Monitor size={16} />
+            <span>
+              同一套 Web 界面，面向 Android、Linux、Windows 与
+              macOS；各平台实际运行与设备适配将在后续验证。
+            </span>
+          </div>
+        </div>
+      </section>
+      <section className="settings-section">
+        <div className="settings-section-heading">
+          <span>
+            <SlidersHorizontal size={19} />
+          </span>
+          <div>
+            <h2>数据与原型</h2>
+          </div>
+        </div>
+        <div className="settings-card">
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>
+                旧浏览器对话迁移{' '}
+                <Badge>{migrationComplete ? '迁移已确认' : `${legacyCount} 段待迁移`}</Badge>
+              </h3>
+              <p>
+                确认后上传旧对话；非登记项目归入 root 并标记来源。原始备份保留，不创建或接管目录。
+              </p>
+            </div>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              disabled={!legacyCount || !connected || migrationBusy}
+              onClick={() => setMigrationOpen(true)}
+            >
+              迁移旧对话
+            </button>
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>导出当前记录</h3>
+              <p>导出当前已加载的会话快照、配置示例、偏好，以及保留的旧版备份和待发送记录。</p>
+            </div>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              onClick={exportData}
+            >
+              <Download size={14} />
+              导出数据
+            </button>
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>重置本地演示</h3>
+              <p>仅恢复浏览器偏好与演示配置；服务端会话、项目目录、旧版备份和待发送记录均保留。</p>
+            </div>
+            <button
+              type="button"
+              className="button button-quiet button-small"
+              onClick={() => setResetOpen(true)}
+            >
+              <RotateCcw size={14} />
+              重置演示
+            </button>
+          </div>
+        </div>
+      </section>
+      <div className="settings-footer">
+        <span className="footer-wordmark">
+          M·Aigent <Badge>UI 0.1</Badge>
+        </span>
+        <span>
+          <ShieldCheck size={13} />
+          已接入目录与会话存储，不操作现有 DSHA
+        </span>
+      </div>
+      {migrationOpen && (
+        <Modal
+          title="迁移旧对话到服务端？"
+          subtitle="原始浏览器备份会继续保留。"
+          onClose={() => {
+            if (!migrationBusy) setMigrationOpen(false);
+          }}
+        >
+          <p className="detail-text">
+            将 {legacyCount} 段旧对话保存到当前 Node
+            主脑。真实登记项目保持关联；旧示例与未登记项目归入 root
+            并标记原项目名称。此操作不创建目录，也不调用模型。沿用同一迁移编号核对，重复确认不会重复导入。
+          </p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              disabled={migrationBusy}
+              onClick={() => setMigrationOpen(false)}
+            >
+              暂不迁移
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              disabled={migrationBusy}
+              onClick={() => {
+                void onMigrate().then((success) => {
+                  if (success) setMigrationOpen(false);
+                });
+              }}
+            >
+              {migrationBusy ? '正在核对迁移…' : '确认迁移'}
+            </button>
+          </div>
+        </Modal>
+      )}
+      {resetOpen && (
+        <Modal
+          title="重新从初始示例开始？"
+          subtitle="只影响这个原型在当前浏览器中保存的数据。"
+          onClose={() => setResetOpen(false)}
+        >
+          <p className="detail-text">
+            浏览器中的工具示例、记忆示例和偏好会恢复初始状态；服务端会话、真实项目目录、旧版备份与待发送记录会保留。系统文件、真实设备与
+            DSHA 数据都不会改变。
+          </p>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => setResetOpen(false)}
+            >
+              保留修改
+            </button>
+            <button
+              type="button"
+              className="button button-danger"
+              onClick={() => {
+                onReset();
+                setResetOpen(false);
+                notify('本地演示已恢复为初始状态。');
+              }}
+            >
+              确认重置演示
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

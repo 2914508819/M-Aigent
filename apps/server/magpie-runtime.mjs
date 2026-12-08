@@ -1,0 +1,510 @@
+import http from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { mkdir, lstat, realpath, open, unlink, readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import os from 'node:os';
+import { AppError } from './errors.mjs';
+
+const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
+const DEFAULT_STOP_TIMEOUT_MS = 5_000;
+const MAX_TIMEOUT_MS = 120_000;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 1024 * 1024;
+const MAX_CONCURRENT = 8;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
+const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const PLATFORM = process.platform === 'win32' ? 'windows' : process.platform;
+const ARCH = process.arch === 'x64' ? 'amd64' : process.arch;
+const DEFAULT_BINARY_PATH = path.join(
+  PROJECT_ROOT, 'runtime', 'magpie', `${PLATFORM}-${ARCH}`,
+  process.platform === 'win32' ? 'magpie.exe' : 'magpie',
+);
+// These are the web API's real methods, not the gateway's admin API. Keep this
+// list deliberately narrower than Magpie's web server (no arbitrary proxy).
+const MANAGEMENT_ROUTES = new Map([
+  ['/api/providers', ['GET']], ['/api/groups', ['GET']],
+  ['/api/settings', ['GET', 'POST']], ['/api/plugins', ['GET']],
+  ['/api/provider/save', ['POST']], ['/api/providers/delete', ['POST']],
+  ['/api/provider/off', ['POST']], ['/api/provider/on', ['POST']],
+  ['/api/groups/save', ['POST']], ['/api/groups/delete', ['POST']],
+  ['/api/settings/redact-rules', ['POST']], ['/api/plugins/add', ['POST']],
+  ['/api/plugins/off', ['POST']], ['/api/plugins/remove', ['POST']],
+]);
+const lockedDirectories = new Set();
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failure = (status, code, message) => new AppError(status, code, message);
+const changed = () => failure(409, 'MAGPIE_START_CHANGED', '内置 Magpie 操作已取消。');
+const dataBusy = () => failure(409, 'MAGPIE_DATA_BUSY', '内置 Magpie 数据目录正在使用。');
+const validTimeout = (value) => Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS;
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ host: '127.0.0.1', port: 0 }, resolve);
+  });
+  const port = server.address().port;
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
+async function privateDirectory(directory) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const stat = await lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    throw failure(500, 'MAGPIE_DATA_INVALID', '内置 Magpie 数据目录不是普通目录。');
+  return realpath(directory);
+}
+
+function processAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return true;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error?.code !== 'ESRCH'; }
+}
+
+async function lockOwner(filename) {
+  const stat = await lstat(filename);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw dataBusy();
+  try {
+    const owner = JSON.parse(await readFile(filename, 'utf8'));
+    if (!record(owner) || typeof owner.token !== 'string' || !Number.isSafeInteger(owner.pid)) throw dataBusy();
+    return owner;
+  } catch { throw dataBusy(); }
+}
+
+// wx is the cross-process gate; the canonical-path set also covers multiple
+// instances in one server. A separate wx gate serializes stale-owner recovery.
+async function lockDirectory(directory) {
+  if (lockedDirectories.has(directory)) throw dataBusy();
+  lockedDirectories.add(directory);
+  const filename = path.join(directory, '.magpie-runtime.lock');
+  const token = randomBytes(24).toString('hex');
+  let handle;
+  try {
+    try { handle = await open(filename, 'wx', 0o600); }
+    catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      const reclaimName = `${filename}.reclaim`;
+      let reclaim;
+      try {
+        reclaim = await open(reclaimName, 'wx', 0o600);
+        const owner = await lockOwner(filename);
+        if (processAlive(owner.pid) || (owner.childPid && processAlive(owner.childPid))) throw dataBusy();
+        await unlink(filename);
+        handle = await open(filename, 'wx', 0o600);
+      } catch (caught) {
+        if (caught?.code === 'EEXIST' || caught?.code === 'ENOENT') throw dataBusy();
+        throw caught;
+      } finally {
+        if (reclaim) { await reclaim.close(); await unlink(reclaimName).catch(() => {}); }
+      }
+    }
+    const owner = { pid: process.pid, token, childPid: null };
+    const update = async (childPid) => {
+      owner.childPid = childPid;
+      const bytes = Buffer.from(`${JSON.stringify(owner)}\n`);
+      await handle.write(bytes, 0, bytes.length, 0);
+      await handle.truncate(bytes.length);
+    };
+    await update(null);
+    let released = false;
+    return {
+      update,
+      async release() {
+        if (released) return;
+        released = true;
+        try {
+          await handle.close();
+          if ((await lockOwner(filename)).token === token) await unlink(filename);
+        } finally { lockedDirectories.delete(directory); }
+      },
+    };
+  } catch (error) {
+    if (handle) { await handle.close().catch(() => {}); await unlink(filename).catch(() => {}); }
+    lockedDirectories.delete(directory);
+    throw error;
+  }
+}
+
+function requestOptions(options, gateway = false) {
+  if (!record(options) || Object.keys(options).some((key) => !['method', 'body', 'timeoutMs'].includes(key)))
+    throw failure(400, 'MAGPIE_INVALID_REQUEST', '内置 Magpie 请求参数无效。');
+  const method = options.method ?? 'GET';
+  if (!['GET', 'POST'].includes(method) || (gateway && method !== 'GET'))
+    throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 请求方法无效。');
+  if (options.timeoutMs !== undefined && !validTimeout(options.timeoutMs))
+    throw failure(400, 'MAGPIE_INVALID_TIMEOUT', '内置 Magpie 请求时限无效。');
+  let body;
+  if (options.body !== undefined) {
+    if (method !== 'POST' || !record(options.body))
+      throw failure(400, 'MAGPIE_INVALID_BODY', '内置 Magpie 请求正文无效。');
+    try { body = JSON.stringify(options.body); }
+    catch { throw failure(400, 'MAGPIE_INVALID_BODY', '内置 Magpie 请求正文无效。'); }
+    if (typeof body !== 'string') throw failure(400, 'MAGPIE_INVALID_BODY', '内置 Magpie 请求正文无效。');
+    if (Buffer.byteLength(body) > MAX_REQUEST_BYTES)
+      throw failure(413, 'MAGPIE_REQUEST_TOO_LARGE', '内置 Magpie 请求超过大小限制。');
+  }
+  return { method, body, timeoutMs: options.timeoutMs };
+}
+
+function gatewayPath(requestPath, periodOverride, tzOverride) {
+  if (typeof requestPath !== 'string' || requestPath.length > 1024 || CONTROL.test(requestPath) || requestPath.includes('#'))
+    throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 网关路径无效。');
+  if (requestPath === '/v1/models') {
+    if (periodOverride !== undefined || tzOverride !== undefined) throw failure(400, 'MAGPIE_INVALID_QUERY', '内置 Magpie 网关查询参数无效。');
+    return requestPath;
+  }
+  const [pathname, rawQuery = '', extra] = requestPath.split('?');
+  if (pathname !== '/v1/magpie/usage' || extra !== undefined)
+    throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 网关路径无效。');
+  const query = new URLSearchParams(rawQuery);
+  if ([...query.keys()].some((key) => !['period', 'tz'].includes(key)) ||
+      query.getAll('period').length > 1 || query.getAll('tz').length > 1)
+    throw failure(400, 'MAGPIE_INVALID_QUERY', '内置 Magpie 用量查询参数无效。');
+  const period = periodOverride ?? query.get('period') ?? 'today';
+  const tz = tzOverride ?? query.get('tz') ?? 'UTC';
+  if ((periodOverride !== undefined && query.has('period') && query.get('period') !== periodOverride) ||
+      (tzOverride !== undefined && query.has('tz') && query.get('tz') !== tzOverride) ||
+      !['today', '7d', '30d'].includes(period) || tz.length < 1 || tz.length > 80 || CONTROL.test(tz))
+    throw failure(400, 'MAGPIE_INVALID_QUERY', '内置 Magpie 用量查询参数无效。');
+  try { new Intl.DateTimeFormat('en', { timeZone: tz }); }
+  catch { throw failure(400, 'MAGPIE_INVALID_QUERY', '内置 Magpie 用量查询参数无效。'); }
+  return `${pathname}?${new URLSearchParams({ period, tz })}`;
+}
+
+export class EmbeddedMagpieRuntime {
+  #binaryPath;
+  #dataDirectory;
+  #startupTimeoutMs;
+  #stopTimeoutMs;
+  #timeoutMs;
+  #run = null;
+  #state = 'stopped';
+  #error = null;
+  #closed = false;
+  #tail = Promise.resolve();
+  #latestIntent = null;
+  #startPromise = null;
+  #stopPromise = null;
+  #closePromise = null;
+  #starts = new Set();
+
+  constructor(options = {}) {
+    if (!record(options)) throw failure(500, 'MAGPIE_INVALID_RUNTIME_OPTIONS', '内置 Magpie 运行参数无效。');
+    const {
+      binaryPath = DEFAULT_BINARY_PATH,
+      dataDirectory = path.join(PROJECT_ROOT, '.data', 'magpie'),
+      startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
+      stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS,
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+    } = options;
+    if ([startupTimeoutMs, stopTimeoutMs, timeoutMs].some((value) => !validTimeout(value)) ||
+        typeof binaryPath !== 'string' || !binaryPath || CONTROL.test(binaryPath) ||
+        typeof dataDirectory !== 'string' || !dataDirectory || CONTROL.test(dataDirectory))
+      throw failure(500, 'MAGPIE_INVALID_RUNTIME_OPTIONS', '内置 Magpie 运行参数无效。');
+    this.#binaryPath = path.resolve(binaryPath);
+    this.#dataDirectory = path.resolve(dataDirectory);
+    this.#startupTimeoutMs = startupTimeoutMs;
+    this.#stopTimeoutMs = stopTimeoutMs;
+    this.#timeoutMs = timeoutMs;
+  }
+
+  status() {
+    const run = this.#run;
+    const visible = run && !run.exited && ['starting', 'running', 'stopping'].includes(this.#state);
+    return {
+      mode: 'embedded', state: this.#state,
+      pid: visible ? run.child?.pid ?? null : null,
+      address: visible && run.gatewayPort ? `http://127.0.0.1:${run.gatewayPort}` : null,
+      webAddress: visible && run.webPort ? `http://127.0.0.1:${run.webPort}` : null,
+      version: visible ? run.version : null,
+      error: this.#error ? { ...this.#error } : null,
+    };
+  }
+
+  initialize() { return this.start(); }
+
+  // Every generation has its own child, lock and cancellation set. A stop
+  // cancels immediately, then joins startup cleanup before a later start runs.
+  start() {
+    if (this.#closed) return Promise.reject(failure(503, 'MAGPIE_RUNTIME_CLOSED', '内置 Magpie 运行时已关闭。'));
+    if (this.#latestIntent === 'start' && this.#startPromise) return this.#startPromise;
+    if (this.#state === 'running' && this.#latestIntent !== 'stop') return Promise.resolve(this.status());
+    const token = { cancelled: false };
+    this.#starts.add(token);
+    const promise = this.#tail.then(() => this.#start(token)).finally(() => {
+      this.#starts.delete(token);
+      if (this.#startPromise === promise) this.#startPromise = null;
+    });
+    this.#latestIntent = 'start';
+    this.#startPromise = promise;
+    this.#tail = promise.catch(() => {});
+    return promise;
+  }
+
+  #assertCurrent(run) {
+    if (this.#closed || run.token.cancelled || run !== this.#run) throw changed();
+    if (run.exited || run.spawnError) throw failure(503, 'MAGPIE_EXITED', '内置 Magpie 进程已退出。');
+  }
+
+  async #start(token) {
+    if (token.cancelled || this.#closed) throw changed();
+    if (this.#run) await this.#dispose(this.#run);
+    if (token.cancelled || this.#closed) throw changed();
+    const run = {
+      token, child: null, lock: null, cookie: null, version: null, gatewayPort: null, webPort: null,
+      pending: new Set(), exited: false, spawnError: false, stopping: false, disposal: null,
+    };
+    this.#run = run;
+    this.#state = 'starting';
+    this.#error = null;
+    try {
+      const data = await privateDirectory(this.#dataDirectory);
+      this.#assertCurrent(run);
+      run.lock = await lockDirectory(data);
+      this.#assertCurrent(run);
+      const stat = await lstat(this.#binaryPath).catch(() => null);
+      if (!stat?.isFile() || stat.isSymbolicLink())
+        throw failure(503, 'MAGPIE_BINARY_MISSING', '内置 Magpie 尚未构建，请先运行 npm run build:magpie。');
+      run.gatewayPort = await freePort();
+      do { run.webPort = await freePort(); } while (run.webPort === run.gatewayPort);
+      const config = await privateDirectory(path.join(data, 'config'));
+      const cache = await privateDirectory(path.join(data, 'cache'));
+      const state = await privateDirectory(path.join(data, 'state'));
+      const runtime = await privateDirectory(path.join(data, 'runtime'));
+      const tmp = await privateDirectory(path.join(data, 'tmp'));
+      this.#assertCurrent(run);
+      const webKey = randomBytes(24).toString('hex');
+      const env = {
+        PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: data, USERPROFILE: data,
+        XDG_CONFIG_HOME: config, XDG_CACHE_HOME: cache, XDG_STATE_HOME: state,
+        XDG_RUNTIME_DIR: runtime, TMPDIR: tmp,
+        MAGPIE_ADDR: `127.0.0.1:${run.gatewayPort}`, MAGPIE_WEB_KEY: webKey,
+        MAGPIE_NO_ACCOUNTS: '1', DO_NOT_TRACK: '1', NO_COLOR: '1',
+        // Windows needs these for normal process initialization; no ambient
+        // provider keys, account discovery locations or proxy vars are copied.
+        ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR } : {}),
+      };
+      const child = spawn(this.#binaryPath, ['serve', `--web=127.0.0.1:${run.webPort}`], {
+        cwd: data, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+      });
+      run.child = child;
+      child.stdout?.resume(); child.stderr?.resume();
+      run.exitPromise = new Promise((resolve) => {
+        child.once('error', () => { run.spawnError = true; });
+        child.once('exit', () => { run.exited = true; });
+        child.once('close', () => {
+          run.exited = true;
+          resolve();
+          if (this.#run === run && !run.stopping) {
+            this.#state = 'failed';
+            this.#error = { code: 'MAGPIE_EXITED', message: '内置 Magpie 进程已退出。' };
+            this.#cancel(run);
+            void this.#dispose(run).catch(() => {});
+          }
+        });
+      });
+      if (child.pid) await run.lock.update(child.pid);
+      await this.#waitUntilReady(run, webKey);
+      this.#assertCurrent(run);
+      this.#state = 'running';
+      return this.status();
+    } catch (error) {
+      // Only our own fixed-message AppErrors leave this class. Native spawn/fs
+      // errors contain absolute paths and must never become status or details.
+      const safe = token.cancelled || this.#closed ? changed() : error instanceof AppError ? error :
+        failure(503, 'MAGPIE_START_FAILED', '内置 Magpie 启动失败。');
+      if (this.#run === run) {
+        this.#state = token.cancelled || this.#closed ? 'stopping' : 'failed';
+        this.#error = token.cancelled || this.#closed ? null : { code: safe.code, message: safe.message };
+      }
+      await this.#dispose(run);
+      throw safe;
+    }
+  }
+
+  async #waitUntilReady(run, webKey) {
+    const deadline = performance.now() + this.#startupTimeoutMs;
+    while (performance.now() < deadline) {
+      this.#assertCurrent(run);
+      try {
+        const remaining = () => Math.max(1, Math.min(1000, Math.ceil(deadline - performance.now())));
+        const root = await this.#requestRaw(run, run.gatewayPort, '/', { timeoutMs: remaining() });
+        if (!record(root) || root.name !== 'magpie' || typeof root.version !== 'string' ||
+            root.version.length < 1 || root.version.length > 128 || CONTROL.test(root.version))
+          throw failure(502, 'MAGPIE_IDENTITY_MISMATCH', '内置地址未返回有效的 Magpie 标识。');
+        this.#assertCurrent(run);
+        const signIn = await this.#requestRaw(run, run.webPort, `/?k=${encodeURIComponent(webKey)}`, {
+          timeoutMs: remaining(), raw: true,
+        });
+        const expected = `magpie_web_${run.webPort}=${webKey}`;
+        const cookies = signIn.headers['set-cookie'] ?? [];
+        if (![200, 302, 303].includes(signIn.status) || !cookies.some((cookie) => cookie.split(';', 1)[0] === expected))
+          throw failure(502, 'MAGPIE_WEB_AUTH_FAILED', '内置 Magpie 管理页面未返回有效登录 Cookie。');
+        this.#assertCurrent(run);
+        run.cookie = expected;
+        run.version = root.version;
+        return;
+      } catch (error) {
+        this.#assertCurrent(run);
+        if (['MAGPIE_IDENTITY_MISMATCH', 'MAGPIE_WEB_AUTH_FAILED'].includes(error?.code)) throw error;
+        const delay = Math.min(50, deadline - performance.now());
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw failure(504, 'MAGPIE_START_TIMEOUT', '内置 Magpie 启动超时。');
+  }
+
+  #cancel(run) { for (const cancel of [...run.pending]) cancel(); }
+
+  stop() {
+    if (this.#latestIntent === 'stop' && this.#stopPromise) return this.#stopPromise;
+    for (const token of this.#starts) token.cancelled = true;
+    if (this.#run) {
+      this.#run.token.cancelled = true;
+      this.#cancel(this.#run);
+      this.#state = 'stopping';
+    }
+    const promise = this.#tail.then(async () => {
+      if (this.#run) await this.#dispose(this.#run);
+      this.#state = 'stopped'; this.#error = null;
+      return this.status();
+    }).finally(() => { if (this.#stopPromise === promise) this.#stopPromise = null; });
+    this.#latestIntent = 'stop';
+    this.#stopPromise = promise;
+    this.#tail = promise.catch(() => {});
+    return promise;
+  }
+
+  #dispose(run) {
+    if (run.disposal) return run.disposal;
+    run.stopping = true;
+    run.cookie = null;
+    this.#cancel(run);
+    run.disposal = (async () => {
+      try {
+        const child = run.child;
+        if (child && !run.exited) {
+          // Wait for close, not just a kill() return or an exit code. That joins
+          // stdio shutdown and reaping before releasing the directory lock.
+          const timer = setTimeout(() => {
+            if (!run.exited) child.kill('SIGKILL');
+          }, this.#stopTimeoutMs);
+          try { child.kill('SIGTERM'); await run.exitPromise; }
+          finally { clearTimeout(timer); }
+        } else if (run.exitPromise) await run.exitPromise;
+        await run.lock?.release();
+      } catch {
+        throw failure(503, 'MAGPIE_STOP_FAILED', '内置 Magpie 进程收尾失败。');
+      } finally { if (this.#run === run) this.#run = null; }
+    })();
+    return run.disposal;
+  }
+
+  close() {
+    if (this.#closePromise) return this.#closePromise;
+    this.#closed = true;
+    this.#closePromise = this.stop();
+    return this.#closePromise;
+  }
+
+  #running() {
+    if (this.#closed) throw failure(503, 'MAGPIE_RUNTIME_CLOSED', '内置 Magpie 运行时已关闭。');
+    const run = this.#run;
+    if (this.#state !== 'running' || !run || run.exited || run.token.cancelled || !run.cookie)
+      throw failure(409, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
+    return run;
+  }
+
+  async request(requestPath, options = {}) {
+    const run = this.#running();
+    const request = requestOptions(options);
+    if (typeof requestPath !== 'string' || !MANAGEMENT_ROUTES.has(requestPath))
+      throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 管理路径无效。');
+    if (!MANAGEMENT_ROUTES.get(requestPath).includes(request.method))
+      throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 管理方法无效。');
+    return this.#requestRaw(run, run.webPort, requestPath, { ...request, headers: { Cookie: run.cookie } });
+  }
+
+  async gatewayRequest(requestPath, options = {}) {
+    const run = this.#running();
+    if (!record(options)) throw failure(400, 'MAGPIE_INVALID_REQUEST', '内置 Magpie 请求参数无效。');
+    const { period, tz, ...transport } = options;
+    const request = requestOptions(transport, true);
+    return this.#requestRaw(run, run.gatewayPort, gatewayPath(requestPath, period, tz), request);
+  }
+
+  #requestRaw(run, port, requestPath, options = {}) {
+    if (run.pending.size >= MAX_CONCURRENT)
+      return Promise.reject(failure(503, 'MAGPIE_BUSY', '内置 Magpie 请求已达并发上限。'));
+    const { method = 'GET', body, timeoutMs = this.#timeoutMs, raw = false, headers = {} } = options;
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let request;
+      let response;
+      let timer;
+      let chunks = [];
+      const finish = (error, value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        run.pending.delete(cancel);
+        chunks = [];
+        if (error) { reject(error); response?.destroy(); request?.destroy(); }
+        else resolve(value);
+      };
+      const cancel = () => finish(changed());
+      run.pending.add(cancel);
+      timer = setTimeout(() => finish(failure(504, 'MAGPIE_TIMEOUT', '内置 Magpie 请求超时。')), timeoutMs);
+      try {
+        request = http.request({ hostname: '127.0.0.1', port, path: requestPath, method,
+          agent: false, maxHeaderSize: 16 * 1024,
+          headers: { Accept: 'application/json',
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }),
+            ...headers,
+          },
+        }, (incoming) => {
+          response = incoming;
+          if (done) { incoming.destroy(); return; }
+          const status = incoming.statusCode ?? 0;
+          if ((!raw && (status < 200 || status >= 300)) || (raw && ![200, 302, 303].includes(status))) {
+            finish(failure(502, 'MAGPIE_MANAGEMENT_FAILED', '内置 Magpie 请求失败。')); return;
+          }
+          if (!raw && !/^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/iu.test(incoming.headers['content-type'] ?? '')) {
+            finish(failure(502, 'MAGPIE_INVALID_RESPONSE', '内置 Magpie 返回了无效 JSON。')); return;
+          }
+          let bytes = 0;
+          incoming.on('data', (chunk) => {
+            if (done) return;
+            bytes += chunk.length;
+            if (bytes > MAX_RESPONSE_BYTES) finish(failure(502, 'MAGPIE_RESPONSE_TOO_LARGE', '内置 Magpie 响应超过大小限制。'));
+            else if (!raw) chunks.push(chunk);
+          });
+          incoming.once('end', () => {
+            if (done) return;
+            if (raw) { finish(null, { status, headers: incoming.headers }); return; }
+            try {
+              const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+              finish(null, JSON.parse(text));
+            } catch { finish(failure(502, 'MAGPIE_INVALID_RESPONSE', '内置 Magpie 返回了无效 JSON。')); }
+          });
+          incoming.once('aborted', () => finish(failure(502, 'MAGPIE_RESPONSE_INTERRUPTED', '内置 Magpie 响应中断。')));
+          incoming.once('error', () => finish(failure(502, 'MAGPIE_RESPONSE_INTERRUPTED', '内置 Magpie 响应中断。')));
+        });
+        request.once('error', () => finish(failure(503, 'MAGPIE_UNAVAILABLE', '内置 Magpie 暂不可用。')));
+        request.end(body);
+      } catch { finish(failure(503, 'MAGPIE_UNAVAILABLE', '内置 Magpie 暂不可用。')); }
+    });
+  }
+}
+
+export function defaultEmbeddedMagpieOptions(dataDirectory = path.join(PROJECT_ROOT, '.data')) {
+  return { binaryPath: DEFAULT_BINARY_PATH, dataDirectory: path.join(dataDirectory, 'magpie') };
+}
+
+export const embeddedMagpiePlatform = `${PLATFORM}-${ARCH}`;
+export const embeddedMagpieHome = os.homedir;

@@ -1,0 +1,10 @@
+node_modules/
+apps/web/dist/
+test-results/
+playwright-report/
+*.log
+.cache/
+.data/
+.env
+.env.*
+!.env.example

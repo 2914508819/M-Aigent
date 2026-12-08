@@ -1,0 +1,425 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Project, Conversation, UpdateWorkspace, WorkspaceState } from './domain/types';
+import { ROOT_PROJECT_ID, uid } from './domain/project';
+import { ApiError, type WorkspaceSnapshot } from './runtime';
+import {
+  appendMessage,
+  buildLegacyImport,
+  createConversation,
+  getConversation,
+  importConversations,
+  legacyEntries,
+  loadConversations,
+  mergeConversations,
+  pendingMatches,
+  type LegacyArchive,
+  type PendingMessage,
+  type ServerConversation,
+} from './conversation-runtime';
+
+export const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
+const CREATE_KEY = 'm-aigent.conversation-create.v1';
+function initialOutbox(): { items: PendingMessage[]; error: string } {
+  try {
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    const items: unknown = raw ? JSON.parse(raw) : [];
+    if (
+      !Array.isArray(items) ||
+      items.length > 200 ||
+      !items.every(
+        (item) =>
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.conversationId === 'string' &&
+          typeof item.projectId === 'string' &&
+          typeof item.text === 'string' &&
+          typeof item.createdAt === 'string' &&
+          ['sending', 'failed'].includes(item.status) &&
+          (item.attachments === undefined ||
+            (Array.isArray(item.attachments) &&
+              item.attachments.every((value: unknown) => typeof value === 'string'))),
+      )
+    )
+      throw new Error('待发送记录格式异常，原记录已保留；请先导出数据再处理。');
+    return {
+      items: (items as PendingMessage[]).map((item) => ({
+        ...item,
+        status: 'failed' as const,
+        outcomeUnknown: item.status === 'sending' || item.outcomeUnknown,
+        error: item.error || '上次发送结果待核对，请连接服务后核对并重试。',
+      })),
+      error: '',
+    };
+  } catch (error) {
+    return { items: [], error: error instanceof Error ? error.message : '待发送记录读取失败。' };
+  }
+}
+
+export function useConversations({
+  state,
+  update,
+  runtime,
+  notify,
+  legacyArchive,
+  saveLegacyArchive,
+}: {
+  state: WorkspaceState;
+  update: UpdateWorkspace;
+  runtime: WorkspaceSnapshot | null;
+  notify: (text: string) => void;
+  legacyArchive: LegacyArchive | null;
+  saveLegacyArchive: (archive: LegacyArchive) => void;
+}) {
+  const [initial] = useState(initialOutbox);
+  const [outbox, setOutbox] = useState(initial.items);
+  const outboxRef = useRef(initial.items);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(initial.error);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const inflight = useRef(new Set<string>());
+  const creating = useRef(false);
+  const migrating = useRef(false);
+  const alive = useRef(true);
+  const context = useRef({ state, runtime, notify, legacyArchive, saveLegacyArchive, ready });
+  context.current = { state, runtime, notify, legacyArchive, saveLegacyArchive, ready };
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const remember = useCallback(
+    (items: PendingMessage[]) => {
+      if (initial.error) throw new Error(initial.error);
+      if (items.length) localStorage.setItem(OUTBOX_KEY, JSON.stringify(items));
+      else localStorage.removeItem(OUTBOX_KEY);
+      outboxRef.current = items;
+      if (alive.current) setOutbox(items);
+    },
+    [initial.error],
+  );
+
+  const apply = useCallback(
+    (conversations: ServerConversation[]) => {
+      const remaining = outboxRef.current.filter(
+        (pending) =>
+          !conversations.some(
+            (conversation) =>
+              conversation.id === pending.conversationId &&
+              conversation.messages.some((message) => pendingMatches(message, pending)),
+          ),
+      );
+      try {
+        if (remaining.length !== outboxRef.current.length) remember(remaining);
+      } catch (failure) {
+        if (alive.current)
+          setError(`服务端已保存，但本地待发送记录清理失败：${(failure as Error).message}`);
+      }
+      if (alive.current)
+        update((current) => mergeConversations(current, conversations, outboxRef.current));
+    },
+    [remember, update],
+  );
+
+  const refresh = useCallback(
+    async (workspace?: WorkspaceSnapshot) => {
+      const snapshot = workspace ?? context.current.runtime;
+      if (!snapshot) throw new Error('请先连接 Node.js 服务，再加载服务端会话。');
+      if (alive.current) setLoading(true);
+      try {
+        const result = await loadConversations();
+        const records = [...result.conversations];
+        for (const projectId of [
+          ROOT_PROJECT_ID,
+          ...snapshot.projects.map((project) => project.id),
+        ]) {
+          if (!records.some((conversation) => conversation.projectId === projectId))
+            records.push(
+              await createConversation(
+                projectId === ROOT_PROJECT_ID
+                  ? 'root-first-chat'
+                  : `conversation-${projectId}-first`,
+                projectId,
+              ),
+            );
+        }
+        apply(records);
+        if (alive.current) {
+          setReady(true);
+          setError(initial.error);
+        }
+        return records;
+      } catch (failure) {
+        if (alive.current) {
+          setReady(false);
+          setError((failure as Error).message);
+        }
+        throw failure;
+      } finally {
+        if (alive.current) setLoading(false);
+      }
+    },
+    [apply, initial.error],
+  );
+
+  const projectKey =
+    runtime?.projects
+      .map((project) => project.id)
+      .sort()
+      .join('|') ?? '';
+  useEffect(() => {
+    if (!runtime) {
+      setReady(false);
+      return;
+    }
+    void refresh(runtime).catch(() => {});
+  }, [runtime?.rootDirectory, projectKey, refresh]);
+
+  const ensureProject = useCallback(async (projectId: string) => {
+    const records = await loadConversations();
+    const existing = records.conversations.find(
+      (conversation) => conversation.projectId === projectId,
+    );
+    const conversation =
+      existing ??
+      (await createConversation(
+        projectId === ROOT_PROJECT_ID ? 'root-first-chat' : `conversation-${projectId}-first`,
+        projectId,
+      ));
+    return conversation;
+  }, []);
+
+  const createRoot = useCallback(async () => {
+    if (creating.current) return;
+    if (!context.current.runtime || !context.current.ready) {
+      context.current.notify('会话服务尚未连接，新建会话未创建；请先重新连接。');
+      return;
+    }
+    creating.current = true;
+    setCreateBusy(true);
+    try {
+      let attempt: { id: string; projectId: string; rootDirectory: string };
+      const raw = sessionStorage.getItem(CREATE_KEY);
+      if (raw) {
+        attempt = JSON.parse(raw);
+        if (
+          attempt.rootDirectory !== context.current.runtime.rootDirectory ||
+          typeof attempt.id !== 'string' ||
+          attempt.projectId !== ROOT_PROJECT_ID
+        )
+          throw new Error('上次新建会话操作属于另一工作根目录，请核对后再继续。');
+      } else {
+        attempt = {
+          id: uid('conversation'),
+          projectId: ROOT_PROJECT_ID,
+          rootDirectory: context.current.runtime.rootDirectory,
+        };
+        sessionStorage.setItem(CREATE_KEY, JSON.stringify(attempt));
+      }
+      let conversation: ServerConversation;
+      try {
+        conversation = await getConversation(attempt.id);
+      } catch (failure) {
+        if (!(failure instanceof ApiError) || failure.status !== 404) throw failure;
+        conversation = await createConversation(attempt.id, attempt.projectId);
+      }
+      apply([conversation]);
+      update((current) => ({
+        ...current,
+        activeProjectId: ROOT_PROJECT_ID,
+        activeConversationId: conversation.id,
+        projects: current.projects.map((project) =>
+          project.id === ROOT_PROJECT_ID
+            ? { ...project, lastConversationId: conversation.id }
+            : project,
+        ),
+      }));
+      sessionStorage.removeItem(CREATE_KEY);
+      context.current.notify('已在 root 默认目录新建会话。');
+    } catch (failure) {
+      if (failure instanceof ApiError && [400, 409, 422].includes(failure.status))
+        sessionStorage.removeItem(CREATE_KEY);
+      context.current.notify(
+        `新建会话未确认：${(failure as Error).message} 再点新建会话会沿用原编号核对。`,
+      );
+    } finally {
+      creating.current = false;
+      if (alive.current) setCreateBusy(false);
+    }
+  }, [apply, update]);
+
+  const deliver = useCallback(
+    async (pending: PendingMessage) => {
+      if (inflight.current.has(pending.id)) return;
+      inflight.current.add(pending.id);
+      try {
+        // A timeout/connection loss is not evidence of a failed write. Inspect first.
+        const observed = await getConversation(pending.conversationId);
+        const found = observed.messages.find((message) => message.id === pending.id);
+        if (found) {
+          if (!pendingMatches(found, pending))
+            throw new ApiError(
+              '该消息编号已被不同内容占用，原草稿已保留，请导出后核对。',
+              409,
+              'MESSAGE_CONFLICT',
+            );
+          apply([observed]);
+          return;
+        }
+        const conversation = await appendMessage(pending.conversationId, {
+          id: pending.id,
+          text: pending.text,
+          ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
+        });
+        apply([conversation]);
+      } catch (failure) {
+        const unknown =
+          !(failure instanceof ApiError) || failure.status === 0 || failure.status >= 500;
+        const items = outboxRef.current.map((item) =>
+          item.id === pending.id
+            ? {
+                ...item,
+                status: 'failed' as const,
+                error: (failure as Error).message,
+                outcomeUnknown: unknown,
+              }
+            : item,
+        );
+        try {
+          remember(items);
+        } catch (storageFailure) {
+          if (alive.current) setError(`待发送记录写入失败：${(storageFailure as Error).message}`);
+        }
+        if (alive.current) {
+          update((current) => mergeConversations(current, [], items));
+          context.current.notify(
+            unknown
+              ? '发送结果待核对，原消息已保留；请使用核对并重试。'
+              : '发送失败，原消息已保留，可核对并重试。',
+          );
+        }
+      } finally {
+        inflight.current.delete(pending.id);
+      }
+    },
+    [apply, remember, update],
+  );
+
+  const send = useCallback(
+    async (project: Project, conversation: Conversation, text: string, attachments: string[]) => {
+      if (!context.current.ready || conversation.storage !== 'server' || !project.kind) {
+        context.current.notify('请连接会话服务后发送；旧版浏览器对话可先迁移。');
+        return false;
+      }
+      if (outboxRef.current.some((item) => item.conversationId === conversation.id)) {
+        context.current.notify('请先核对这段对话的待发送消息，再发送下一条。');
+        return false;
+      }
+      const pending: PendingMessage = {
+        id: uid('message'),
+        projectId: project.id,
+        conversationId: conversation.id,
+        text,
+        attachments,
+        createdAt: new Date().toISOString(),
+        status: 'sending',
+      };
+      try {
+        remember([...outboxRef.current, pending]);
+      } catch (failure) {
+        context.current.notify(`草稿尚未备份，未发送：${(failure as Error).message}`);
+        return false;
+      }
+      update((current) => mergeConversations(current, [], outboxRef.current));
+      void deliver(pending);
+      return true;
+    },
+    [deliver, remember, update],
+  );
+
+  const retry = useCallback(
+    (id: string) => {
+      const pending = outboxRef.current.find((item) => item.id === id);
+      if (!pending || inflight.current.has(id)) return;
+      const next = { ...pending, status: 'sending' as const, error: undefined };
+      try {
+        remember(outboxRef.current.map((item) => (item.id === id ? next : item)));
+      } catch (failure) {
+        context.current.notify((failure as Error).message);
+        return;
+      }
+      update((current) => mergeConversations(current, [], outboxRef.current));
+      void deliver(next);
+    },
+    [deliver, remember, update],
+  );
+
+  const migrate = useCallback(async () => {
+    if (migrating.current) return false;
+    const { legacyArchive: archive, runtime: snapshot } = context.current;
+    if (!archive || !snapshot) {
+      context.current.notify('请先连接服务，再迁移旧对话。');
+      return false;
+    }
+    migrating.current = true;
+    setMigrationBusy(true);
+    try {
+      if (archive.attempt && archive.attempt.rootDirectory !== snapshot.rootDirectory)
+        throw new Error('已有迁移操作属于另一工作根目录，原记录已保留，请核对根目录。');
+      const attempt = archive.attempt ?? {
+        rootDirectory: snapshot.rootDirectory,
+        payload: buildLegacyImport(archive, snapshot),
+      };
+      const saved = { ...archive, attempt };
+      // Freeze IDs and project mapping before the request; a lost response reuses this payload.
+      context.current.saveLegacyArchive(saved);
+      const conversations = await importConversations(attempt.payload);
+      apply(conversations);
+      context.current.saveLegacyArchive({ ...saved, completedRoot: snapshot.rootDirectory });
+      const current = context.current.state;
+      const target =
+        conversations.find(
+          (conversation) => conversation.source?.legacyProjectId === current.activeProjectId,
+        ) ?? conversations[0];
+      if (target)
+        update((state) => ({
+          ...state,
+          activeProjectId: target.projectId,
+          activeConversationId: target.id,
+        }));
+      context.current.notify(
+        `已迁移 ${conversations.length} 段旧对话；原始浏览器备份保留，未创建目录。`,
+      );
+      return true;
+    } catch (failure) {
+      context.current.notify(
+        `迁移未确认：${(failure as Error).message} 原始备份与迁移编号已保留。`,
+      );
+      return false;
+    } finally {
+      migrating.current = false;
+      if (alive.current) setMigrationBusy(false);
+    }
+  }, [apply, update]);
+
+  const legacyCount = legacyArchive ? legacyEntries(JSON.parse(legacyArchive.original)).length : 0;
+  return {
+    ready,
+    loading,
+    error,
+    outbox,
+    createBusy,
+    migrationBusy,
+    refresh,
+    ensureProject,
+    createRoot,
+    send,
+    retry,
+    migrate,
+    legacyCount,
+    migrationComplete: !!runtime && legacyArchive?.completedRoot === runtime.rootDirectory,
+  };
+}

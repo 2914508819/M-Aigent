@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "name": "magpie",
+  "version": "0.1.4989-maigent.1",
+  "platform": "linux",
+  "arch": "arm64",
+  "binary": "magpie",
+  "binarySha256": "9d2c7f23f150e4e674b865f520f1909b88b7f6825fe3d2b766dcc6bc3904176c",
+  "binaryBytes": 101515426,
+  "source": {
+    "module": "github.com/yetone/magpie",
+    "commit": "3964cda07f0c29973e19d9f7984f4ce0d996222f",
+    "archiveSha256": "dfc5b3ffba118da3d8ee3ed9397126e3055d4c8cfbe7d08250df94fc57d68af7"
+  },
+  "goVersion": "go1.26.8",
+  "build": {
+    "tags": [
+      "nogui",
+      "grpcnotrace"
+    ],
+    "cgoEnabled": 0,
+    "gomaxprocs": 2,
+    "parallelism": 2,
+    "trimpath": true,
+    "buildvcs": false,
+    "packedAssets": false
+  },
+  "files": {
+    "license": "LICENSE",
+    "thirdPartyNotices": "THIRD_PARTY_NOTICES"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "source": {
+    "module": "github.com/yetone/magpie",
+    "directory": "vendor/magpie",
+    "commit": "3964cda07f0c29973e19d9f7984f4ce0d996222f",
+    "archive": ".cache/downloads/magpie-3964cda07f0c29973e19d9f7984f4ce0d996222f.tar.gz",
+    "archiveSha256": "dfc5b3ffba118da3d8ee3ed9397126e3055d4c8cfbe7d08250df94fc57d68af7",
+    "goVersion": "go1.26.8"
+  },
+  "version": "0.1.4989-maigent.1",
+  "build": {
+    "tags": ["nogui", "grpcnotrace"],
+    "cgoEnabled": 0,
+    "gomaxprocs": 2,
+    "parallelism": 2,
+    "trimpath": true,
+    "buildvcs": false,
+    "packedAssets": false
+  },
+  "targets": [
+    { "platform": "linux", "arch": "arm64" },
+    { "platform": "linux", "arch": "amd64" },
+    { "platform": "darwin", "arch": "arm64" },
+    { "platform": "darwin", "arch": "amd64" },
+    { "platform": "windows", "arch": "arm64" },
+    { "platform": "windows", "arch": "amd64" }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "name": "m-aigent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "UI-first, portable personal agent workspace",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node apps/server/server.mjs",
+    "dev": "vite --config apps/web/vite.config.ts",
+    "dev:server": "node --watch apps/server/server.mjs",
+    "typecheck": "npm run typecheck:web && npm run typecheck:core",
+    "typecheck:web": "tsc -p apps/web/tsconfig.json --noEmit",
+    "typecheck:core": "tsc -p apps/core/tsconfig.json",
+    "build": "npm run typecheck && vite build --config apps/web/vite.config.ts",
+    "build:magpie": "node scripts/build-magpie.mjs",
+    "preview": "npm start",
+    "test:e2e": "playwright test",
+    "format": "prettier --write apps tests playwright.config.ts package.json .prettierrc.json",
+    "format:check": "prettier --check apps tests playwright.config.ts package.json .prettierrc.json",
+    "test": "tsx --tsconfig apps/web/tsconfig.json --test tests/*.test.mjs tests/*.test.tsx"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "@playwright/test": "^1.65.2",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.0.1",
+    "prettier": "^3.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

@@ -1,0 +1,600 @@
+import http from 'node:http';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { pipeline } from 'node:stream/promises';
+import { LocalDirectoryAdapter } from './local-directory-adapter.mjs';
+import { EmbeddedMagpieRuntime, defaultEmbeddedMagpieOptions } from './magpie-runtime.mjs';
+import { EmbeddedMagpieManagement } from './magpie-management.mjs';
+import { MagpieAdapter } from './magpie-adapter.mjs';
+import { AppError } from './errors.mjs';
+import { ChatStore } from './chat-store.mjs';
+import { CHAT_LIMITS, ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
+import { createCapabilityService } from '../core/capability-service.mjs';
+import { fields } from '../core/validation.mjs';
+
+const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
+const DEFAULT_BODY_LIMIT = 64 * 1024;
+const MIME = new Map([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.map', 'application/json; charset=utf-8'],
+  ['.txt', 'text/plain; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+  ['.ico', 'image/x-icon'],
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+  ['.avif', 'image/avif'],
+  ['.woff', 'font/woff'],
+  ['.woff2', 'font/woff2'],
+  ['.ttf', 'font/ttf'],
+  ['.otf', 'font/otf'],
+  ['.wasm', 'application/wasm'],
+]);
+const inside = (root, target) => target === root || target.startsWith(`${root}${path.sep}`);
+const statIdentity = (value) => `${value.dev}:${value.ino}`;
+const GATEWAY_MUTATIONS = new Map([
+  ['/api/model-gateway/providers/save', 'saveProvider'],
+  ['/api/model-gateway/providers/delete', 'deleteProvider'],
+  ['/api/model-gateway/groups/save', 'saveGroup'],
+  ['/api/model-gateway/groups/delete', 'deleteGroup'],
+  ['/api/model-gateway/redact-rules', 'saveRedactRules'],
+]);
+
+function sendJson(response, status, value) {
+  if (response.destroyed || response.writableEnded) return;
+  const body = JSON.stringify(value);
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  response.end(body);
+}
+
+function allowMethod(request, response, methods) {
+  if (!methods.includes(request.method)) {
+    response.setHeader('Allow', methods.join(', '));
+    throw new AppError(405, 'METHOD_NOT_ALLOWED', `此接口仅接受 ${methods.join('、')} 请求。`);
+  }
+}
+
+function requestLocation(request) {
+  const host = request.headers.host;
+  if (typeof host !== 'string' || !host || /[\s/\\@?#]/.test(host))
+    throw new AppError(400, 'INVALID_HOST', '请求 Host 格式错误。');
+  const protocol = request.socket.encrypted ? 'https:' : 'http:';
+  let base;
+  try {
+    base = new URL(`${protocol}//${host}`);
+  } catch {
+    throw new AppError(400, 'INVALID_HOST', '请求 Host 格式错误。');
+  }
+  if (request.headers.origin !== undefined) {
+    let origin;
+    try {
+      origin = new URL(request.headers.origin);
+    } catch {
+      /* handled below */
+    }
+    if (
+      !origin ||
+      origin.origin === 'null' ||
+      origin.origin !== base.origin ||
+      origin.username ||
+      origin.password ||
+      origin.pathname !== '/' ||
+      origin.search ||
+      origin.hash
+    )
+      throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
+  }
+  const target = request.url ?? '/';
+  if (!target.startsWith('/') || target.startsWith('//'))
+    throw new AppError(400, 'INVALID_PATH', '请求路径格式错误。');
+  let pathname;
+  try {
+    pathname = decodeURIComponent(target.split('?')[0]);
+  } catch {
+    throw new AppError(400, 'INVALID_PATH', '请求路径包含错误的编码。');
+  }
+  if (pathname.includes('\0') || pathname.includes('\\'))
+    throw new AppError(400, 'INVALID_PATH', '请求路径包含受限字符。');
+  if (pathname.split('/').some((segment) => segment === '..' || segment === '.'))
+    throw new AppError(403, 'PATH_OUTSIDE_STATIC_ROOT', '请求路径超出静态资源目录。');
+  return { pathname, origin: base.origin };
+}
+
+function requireMutationHeaders(request) {
+  if (request.headers['x-m-aigent'] !== '1')
+    throw new AppError(403, 'CLIENT_HEADER_REQUIRED', '变更请求请携带 X-M-Aigent: 1。');
+  const contentType = request.headers['content-type'];
+  if (
+    typeof contentType !== 'string' ||
+    contentType.split(';')[0].trim().toLowerCase() !== 'application/json'
+  )
+    throw new AppError(415, 'JSON_CONTENT_TYPE_REQUIRED', '变更请求请使用 application/json。');
+  const charset = /;\s*charset\s*=\s*"?([^;"\s]+)/i.exec(contentType)?.[1];
+  if (charset && !/^utf-?8$/i.test(charset))
+    throw new AppError(415, 'UTF8_REQUIRED', 'JSON 请求体请使用 UTF-8 编码。');
+}
+
+function gatewayQuery(request, origin, allowed = []) {
+  const parameters = new URL(request.url, origin).searchParams;
+  for (const name of parameters.keys()) {
+    if (!allowed.includes(name) || parameters.getAll(name).length !== 1)
+      throw new AppError(400, 'INVALID_GATEWAY_QUERY', '网关接口仅接受指定的单值业务查询参数。');
+  }
+  return parameters;
+}
+
+function readJson(request, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let failed = false;
+    const chunks = [];
+    const fail = (error) => {
+      if (failed) return;
+      failed = true;
+      chunks.length = 0;
+      reject(error);
+    };
+    const length = request.headers['content-length'];
+    if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > limit)) {
+      fail(new AppError(413, 'BODY_TOO_LARGE', `JSON 请求体请控制在 ${limit} 字节以内。`));
+      request.resume();
+      return;
+    }
+    request.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > limit)
+        fail(new AppError(413, 'BODY_TOO_LARGE', `JSON 请求体请控制在 ${limit} 字节以内。`));
+      else chunks.push(chunk);
+    });
+    request.on('end', () => {
+      if (failed) return;
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        resolve(JSON.parse(text));
+      } catch {
+        fail(new AppError(400, 'INVALID_JSON', '请求体应为有效的 UTF-8 JSON。'));
+      }
+    });
+    request.on('aborted', () => fail(new AppError(400, 'REQUEST_ABORTED', '请求体传输已中断。')));
+    request.on('error', (error) =>
+      fail(new AppError(400, 'REQUEST_READ_FAILED', '请求体读取失败。', {}, { cause: error })),
+    );
+  });
+}
+
+function staticHandler(directory) {
+  let canonicalRoot;
+  let rootIdentity;
+  async function root() {
+    try {
+      const currentRoot = await realpath(directory);
+      const stat = await lstat(currentRoot, { bigint: true });
+      if (!stat.isDirectory() || stat.isSymbolicLink())
+        throw new Error('static root is not a directory');
+      if (canonicalRoot && (currentRoot !== canonicalRoot || statIdentity(stat) !== rootIdentity))
+        throw new AppError(503, 'STATIC_ROOT_CHANGED', '静态资源目录已变更，请重启服务后重试。');
+      canonicalRoot = currentRoot;
+      rootIdentity = statIdentity(stat);
+      return canonicalRoot;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        503,
+        'STATIC_UNAVAILABLE',
+        '前端静态资源尚未就绪，请先构建 apps/web/dist。',
+        {},
+        { cause: error },
+      );
+    }
+  }
+  async function openFile(rootDirectory, filename) {
+    const candidate = path.resolve(rootDirectory, `.${filename}`);
+    if (!inside(rootDirectory, candidate))
+      throw new AppError(403, 'PATH_OUTSIDE_STATIC_ROOT', '请求路径超出静态资源目录。');
+    let handle;
+    try {
+      const actualPath = await realpath(candidate);
+      if (!inside(rootDirectory, actualPath))
+        throw new AppError(403, 'PATH_OUTSIDE_STATIC_ROOT', '静态资源链接指向目录外部。');
+      handle = await open(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat({ bigint: true });
+      if (!stat.isFile()) {
+        await handle.close();
+        return null;
+      }
+      const openedPath =
+        process.platform === 'linux'
+          ? await realpath(`/proc/self/fd/${handle.fd}`)
+          : await realpath(candidate);
+      if (!inside(rootDirectory, openedPath))
+        throw new AppError(403, 'PATH_OUTSIDE_STATIC_ROOT', '静态资源在读取时发生目录外替换。');
+      const currentRoot = await root();
+      if (currentRoot !== rootDirectory)
+        throw new AppError(503, 'STATIC_ROOT_CHANGED', '静态资源目录已变更。');
+      return { handle, stat, filename: actualPath };
+    } catch (error) {
+      await handle?.close();
+      if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) return null;
+      if (error.code === 'ELOOP')
+        throw new AppError(403, 'STATIC_SYMLINK', '静态资源符号链接未通过目录核对。');
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        500,
+        'STATIC_READ_FAILED',
+        '静态资源读取失败，请检查文件权限。',
+        {},
+        { cause: error },
+      );
+    }
+  }
+  return async (request, response, pathname) => {
+    allowMethod(request, response, ['GET', 'HEAD']);
+    const rootDirectory = await root();
+    let opened = await openFile(rootDirectory, pathname === '/' ? '/index.html' : pathname);
+    const assetPath = pathname === '/assets' || pathname.startsWith('/assets/');
+    const acceptsHtml =
+      !request.headers.accept || /(?:text\/html|\*\/\*)/i.test(request.headers.accept);
+    if (!opened && !assetPath && !path.extname(pathname) && acceptsHtml)
+      opened = await openFile(rootDirectory, '/index.html');
+    if (!opened) throw new AppError(404, 'STATIC_NOT_FOUND', '未找到所请求的静态资源。');
+    response.writeHead(200, {
+      'Content-Type':
+        MIME.get(path.extname(opened.filename).toLowerCase()) ?? 'application/octet-stream',
+      'Content-Length': String(opened.stat.size),
+      'Cache-Control': 'no-cache',
+    });
+    if (request.method === 'HEAD') {
+      await opened.handle.close();
+      response.end();
+      return;
+    }
+    await pipeline(opened.handle.createReadStream(), response);
+  };
+}
+
+/** Returns an initialized, not-yet-listening http.Server. No long-running service starts on import. */
+export async function createApp(options = {}) {
+  const rootDirectory = options.rootDirectory ?? process.env.MAIGENT_ROOT ?? os.homedir();
+  const dataDirectory =
+    options.dataDirectory ??
+    process.env.MAIGENT_DATA_DIR ??
+    path.join(repositoryDirectory, '.data');
+  const staticDirectory = path.resolve(
+    options.staticDirectory ?? path.join(repositoryDirectory, 'apps/web/dist'),
+  );
+  const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT;
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1)
+    throw new AppError(500, 'INVALID_BODY_LIMIT', 'bodyLimit 应为正整数字节数。');
+  const autoStartEmbedded =
+    options.autoStartEmbedded === undefined ? true : options.autoStartEmbedded;
+  if (typeof autoStartEmbedded !== 'boolean')
+    throw new AppError(500, 'INVALID_AUTO_START_EMBEDDED', 'autoStartEmbedded 应为布尔值。');
+  const adapter = options.adapter ?? new LocalDirectoryAdapter({ rootDirectory, dataDirectory });
+  let chatStore;
+  let capabilities;
+  let modelGateway;
+  try {
+    await adapter.initialize();
+    // Own a private runtime; never discover or connect to an existing user gateway.
+    modelGateway =
+      options.modelGateway ??
+      new EmbeddedMagpieManagement({
+        runtime:
+          options.magpieRuntime ??
+          new EmbeddedMagpieRuntime({
+            ...defaultEmbeddedMagpieOptions(adapter.dataDirectory ?? dataDirectory),
+            ...options.magpieOptions,
+          }),
+      });
+    chatStore =
+      options.chatStore ??
+      new ChatStore({
+        rootDirectory: adapter.rootDirectory,
+        dataDirectory: adapter.dataDirectory ?? dataDirectory,
+        adapter,
+      });
+    await chatStore.initialize();
+    capabilities = await createCapabilityService({
+      ...options.capabilityOptions,
+      adapter,
+      chatStore,
+      dataDirectory: adapter.dataDirectory ?? dataDirectory,
+    });
+    // Fixtures may keep the owned runtime stopped; injected gateways retain their own lifecycle.
+    if (options.modelGateway != null || autoStartEmbedded) await modelGateway.initialize?.();
+  } catch (error) {
+    // Initialization may have acquired descriptors before a later subsystem fails.
+    await Promise.allSettled([
+      Promise.resolve().then(() => capabilities?.close()),
+      Promise.resolve().then(() => modelGateway?.close()),
+    ]);
+    await Promise.allSettled([
+      Promise.resolve().then(() => chatStore?.close()),
+      Promise.resolve().then(() => adapter.close()),
+    ]);
+    throw error;
+  }
+  const serveStatic = staticHandler(staticDirectory);
+  const app = http.createServer(
+    { requestTimeout: 30_000, headersTimeout: 15_000 },
+    async (request, response) => {
+      response.setHeader('X-Content-Type-Options', 'nosniff');
+      response.setHeader('Referrer-Policy', 'same-origin');
+      try {
+        const { pathname, origin } = requestLocation(request);
+        const conversationId = () =>
+          new URL(request.url, origin).searchParams.get('conversationId') ?? ROOT_CONVERSATION_ID;
+        if (pathname === '/api/health') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, {
+            status: 'ok',
+            service: 'm-aigent',
+            rootDirectory: adapter.rootDirectory,
+            version: '0.1.0',
+          });
+        } else if (pathname === '/api/model-gateway') {
+          allowMethod(request, response, ['GET']);
+          gatewayQuery(request, origin);
+          sendJson(response, 200, modelGateway.status());
+        } else if (pathname === '/api/model-gateway/connect') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          gatewayQuery(request, origin);
+          const payload = await readJson(request, bodyLimit);
+          fields(
+            payload,
+            modelGateway instanceof MagpieAdapter ? ['address', 'apiKey', 'adminKey'] : [],
+            '网关启动请求',
+          );
+          sendJson(response, 200, await modelGateway.connect(payload));
+        } else if (pathname === '/api/model-gateway/disconnect') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          gatewayQuery(request, origin);
+          fields(await readJson(request, bodyLimit), [], '网关断开请求');
+          sendJson(response, 200, await modelGateway.disconnect());
+        } else if (pathname === '/api/model-gateway/models') {
+          allowMethod(request, response, ['GET']);
+          gatewayQuery(request, origin);
+          sendJson(response, 200, await modelGateway.models());
+        } else if (pathname === '/api/model-gateway/providers') {
+          allowMethod(request, response, ['GET']);
+          gatewayQuery(request, origin);
+          sendJson(response, 200, await modelGateway.providers());
+        } else if (pathname === '/api/model-gateway/groups') {
+          allowMethod(request, response, ['GET']);
+          gatewayQuery(request, origin);
+          sendJson(response, 200, await modelGateway.groups());
+        } else if (GATEWAY_MUTATIONS.has(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          gatewayQuery(request, origin);
+          const payload = await readJson(request, bodyLimit);
+          sendJson(response, 200, await modelGateway[GATEWAY_MUTATIONS.get(pathname)](payload));
+        } else if (pathname === '/api/model-gateway/settings') {
+          allowMethod(request, response, ['GET', 'POST']);
+          gatewayQuery(request, origin);
+          if (request.method === 'GET') sendJson(response, 200, await modelGateway.settings());
+          else {
+            requireMutationHeaders(request);
+            sendJson(
+              response,
+              200,
+              await modelGateway.saveSettings(await readJson(request, bodyLimit)),
+            );
+          }
+        } else if (pathname === '/api/model-gateway/plugins') {
+          allowMethod(request, response, ['GET', 'POST']);
+          gatewayQuery(request, origin);
+          if (request.method === 'GET') sendJson(response, 200, await modelGateway.plugins());
+          else {
+            requireMutationHeaders(request);
+            sendJson(
+              response,
+              200,
+              await modelGateway.pluginAction(await readJson(request, bodyLimit)),
+            );
+          }
+        } else if (pathname === '/api/model-gateway/usage') {
+          allowMethod(request, response, ['GET']);
+          const parameters = gatewayQuery(request, origin, ['period', 'tz']);
+          sendJson(
+            response,
+            200,
+            await modelGateway.usage({
+              period: parameters.get('period') ?? 'today',
+              tz: parameters.get('tz') ?? 'UTC',
+            }),
+          );
+        } else if (pathname === '/api/capabilities') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, await capabilities.catalog(conversationId()));
+        } else if (pathname === '/api/bridges') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, { schemaVersion: 1, bridges: capabilities.bridges.list() });
+        } else if (pathname === '/api/skills') {
+          allowMethod(request, response, ['GET']);
+          const context = await capabilities.resolveContext(conversationId());
+          sendJson(response, 200, await capabilities.skills.list(context));
+        } else if (pathname === '/api/mcp/connections') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, { connections: capabilities.mcp.listConnections() });
+        } else if (pathname === '/api/tool-calls') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          sendJson(
+            response,
+            200,
+            await capabilities.runtime.invoke(await readJson(request, bodyLimit)),
+          );
+        } else if (/^\/api\/tool-calls\/[^/]+\/cancel$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['conversationId'], '取消调用请求');
+          sendJson(
+            response,
+            200,
+            await capabilities.runtime.cancel(pathname.split('/')[3], payload.conversationId),
+          );
+        } else if (/^\/api\/tool-calls\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['GET']);
+          sendJson(
+            response,
+            200,
+            await capabilities.runtime.getCall(pathname.split('/')[3], conversationId()),
+          );
+        } else if (pathname === '/api/workspace') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, await capabilities.systemCommand('workspace.inspect', {}));
+        } else if (pathname === '/api/projects') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          const result = await capabilities.systemCommand('project.create', payload);
+          sendJson(response, result.replayed ? 200 : 201, result);
+        } else if (pathname.startsWith('/api/projects/operations/')) {
+          allowMethod(request, response, ['GET']);
+          const operationId = pathname.slice('/api/projects/operations/'.length);
+          sendJson(
+            response,
+            200,
+            await capabilities.systemCommand('project.inspect', { operationId }),
+          );
+        } else if (pathname === '/api/conversations') {
+          allowMethod(request, response, ['GET', 'POST']);
+          if (request.method === 'GET')
+            sendJson(response, 200, await chatStore.listConversations());
+          else {
+            requireMutationHeaders(request);
+            const result = await chatStore.createConversation(await readJson(request, bodyLimit));
+            sendJson(response, result.replayed ? 200 : 201, result);
+          }
+        } else if (pathname === '/api/conversations/import') {
+          // "import" remains a valid conversation ID: GET reads it, POST migrates.
+          allowMethod(request, response, ['GET', 'POST']);
+          if (request.method === 'GET')
+            sendJson(response, 200, await chatStore.getConversation('import'));
+          else {
+            requireMutationHeaders(request);
+            const result = await chatStore.importConversations(
+              await readJson(request, CHAT_LIMITS.importBodyBytes),
+            );
+            sendJson(response, result.replayed ? 200 : 201, result);
+          }
+        } else if (/^\/api\/conversations\/[^/]+\/messages$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const id = pathname.split('/')[3];
+          const result = await chatStore.appendMessage(id, await readJson(request, bodyLimit));
+          sendJson(response, result.replayed ? 200 : 201, result);
+        } else if (/^\/api\/conversations\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, await chatStore.getConversation(pathname.split('/')[3]));
+        } else if (pathname === '/api' || pathname.startsWith('/api/')) {
+          throw new AppError(404, 'API_NOT_FOUND', '未找到所请求的 API。');
+        } else {
+          await serveStatic(request, response, pathname);
+        }
+      } catch (error) {
+        if (response.headersSent) {
+          if (!response.destroyed) response.destroy();
+          return;
+        }
+        const failure =
+          error instanceof AppError
+            ? error
+            : new AppError(500, 'INTERNAL_ERROR', '服务处理请求时发生错误，请检查服务日志。');
+        if (!(error instanceof AppError)) (options.onError ?? console.error)(error);
+        if (!request.complete) {
+          response.setHeader('Connection', 'close');
+          request.resume();
+        }
+        sendJson(response, failure.status, {
+          error: failure.message,
+          code: failure.code,
+          ...failure.details,
+        });
+      }
+    },
+  );
+  let shuttingDown;
+  let closingStores;
+  let closingGateway;
+  const closeGateway = () => {
+    closingGateway ??= Promise.resolve().then(() => modelGateway.close());
+    return closingGateway;
+  };
+  const closeStores = () => {
+    closingStores ??= (async () => {
+      const results = await Promise.allSettled([
+        Promise.resolve().then(() => capabilities.close()),
+        closeGateway(),
+      ]);
+      results.push(
+        ...(await Promise.allSettled([
+          Promise.resolve().then(() => chatStore.close()),
+          Promise.resolve().then(() => adapter.close()),
+        ])),
+      );
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    })();
+    return closingStores;
+  };
+  Object.defineProperties(app, {
+    directoryAdapter: { value: adapter },
+    chatStore: { value: chatStore },
+    capabilityService: { value: capabilities },
+    modelGateway: { value: modelGateway },
+    config: {
+      value: Object.freeze({
+        rootDirectory: adapter.rootDirectory,
+        dataDirectory: adapter.dataDirectory ?? dataDirectory,
+        staticDirectory,
+        bodyLimit,
+        autoStartEmbedded,
+        importBodyLimit: CHAT_LIMITS.importBodyBytes,
+      }),
+    },
+    shutdown: {
+      value: () => {
+        shuttingDown ??= (async () => {
+          // Abort gateway requests before waiting for HTTP clients to drain.
+          void closeGateway().catch(() => {});
+          try {
+            if (app.listening) {
+              await new Promise((resolve, reject) => {
+                app.close((error) => (error ? reject(error) : resolve()));
+                app.closeIdleConnections();
+              });
+            }
+          } finally {
+            await closeStores();
+          }
+        })();
+        return shuttingDown;
+      },
+    },
+    [Symbol.asyncDispose]: { value: () => app.shutdown() },
+  });
+  // Standard server.close() starts cleanup once; shutdown()/async disposal also await it.
+  app.on('close', () => {
+    closeStores().catch((error) => (options.onError ?? console.error)(error));
+  });
+  return app;
+}

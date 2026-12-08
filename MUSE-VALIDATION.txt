@@ -1,0 +1,48 @@
+M-Aigent Muse handoff snapshot diagnostics
+UTC: 2026-12-08T17:08:34.174001+00:00
+Only type and syntax diagnostics were rerun; no full tests or builds were run for packaging.
+
+$ npm run typecheck
+
+> m-aigent@0.1.0 typecheck
+> npm run typecheck:web && npm run typecheck:core
+
+
+> m-aigent@0.1.0 typecheck:web
+> tsc -p apps/web/tsconfig.json --noEmit
+
+apps/web/src/pages/Routing.tsx(15,3): error TS2305: Module '"./routing/Connected"' has no exported member 'GatewayConnectionPanel'.
+apps/web/src/pages/Routing.tsx(19,3): error TS2305: Module '"./routing/Connected"' has no exported member 'liveAddressError'.
+apps/web/src/pages/routing/Connected.tsx(7,3): error TS6196: 'GatewayConnection' is declared but never used.
+apps/web/src/pages/routing/Connected.tsx(227,14): error TS2304: Cannot find name 'openProvider'.
+apps/web/src/pages/routing/Connected.tsx(227,110): error TS2304: Cannot find name 'onMutate'.
+apps/web/src/pages/routing/Connected.tsx(227,135): error TS2304: Cannot find name 'openProvider'.
+[exit code: 1]
+
+$ npm run typecheck:core
+
+> m-aigent@0.1.0 typecheck:core
+> tsc -p apps/core/tsconfig.json
+
+[exit code: 0]
+
+$ node --check apps/server/app.mjs
+[exit code: 0]
+
+$ node --check apps/server/server.mjs
+[exit code: 0]
+
+$ node --check apps/server/magpie-runtime.mjs
+[exit code: 0]
+
+$ node --check apps/server/magpie-management.mjs
+[exit code: 0]
+
+$ node --check scripts/build-magpie.mjs
+[exit code: 0]
+
+TCP observations (not service identity verification):
+127.0.0.1:4173: not listening
+127.0.0.1:3425: listening
+
+Known diagnostic failures are preserved in this snapshot; no feature changes were made.

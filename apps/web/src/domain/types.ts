@@ -1,0 +1,78 @@
+export type Page = 'chat' | 'status' | 'tools' | 'routing' | 'settings';
+export type Theme = 'light' | 'dark' | 'system';
+export type StatusTab = 'tasks' | 'permissions' | 'devices' | 'memory';
+export type ToolCategory = 'mcp' | 'http' | 'script' | 'builtin';
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  attachments?: string[];
+  status?: 'sending' | 'completed' | 'failed';
+  kind?: 'message' | 'receipt' | 'legacy';
+  createdAt?: string;
+  updatedAt?: string;
+  error?: string;
+  outcomeUnknown?: boolean;
+}
+export interface Conversation {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  storage?: 'server' | 'local';
+  createdAt?: string;
+  updatedAt?: string;
+  source?: { legacyProjectId: string; legacyProjectName: string };
+}
+export interface Project {
+  id: string;
+  name: string;
+  directory: string;
+  color: string;
+  favorite: boolean;
+  conversations: Conversation[];
+  kind?: 'root' | 'project';
+  directoryStatus?: 'ready' | 'missing' | 'unavailable' | 'unverified';
+  lastConversationId?: string;
+}
+export interface DemoTask {
+  id: string;
+  title: string;
+  project: string;
+  description: string;
+  status: 'running' | 'waiting' | 'completed';
+  progress: number;
+}
+export interface DemoTool {
+  id: string;
+  name: string;
+  category: ToolCategory;
+  description: string;
+  detail: string;
+  icon: string;
+  marked: boolean;
+  count: number;
+}
+export interface Memory {
+  id: string;
+  title: string;
+  content: string;
+  category: '偏好' | '项目' | '习惯';
+}
+export interface Settings {
+  theme: Theme;
+  compact: boolean;
+  hints: boolean;
+  projectRoot: string;
+}
+export interface WorkspaceState {
+  schemaVersion: 1;
+  projects: Project[];
+  activeProjectId: string;
+  activeConversationId: string;
+  tasks: DemoTask[];
+  tools: DemoTool[];
+  memories: Memory[];
+  permissions: Record<string, boolean>;
+  settings: Settings;
+}
+export type UpdateWorkspace = (updater: (state: WorkspaceState) => WorkspaceState) => void;

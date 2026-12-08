@@ -1,0 +1,93 @@
+export const CHAT_SCHEMA_VERSION: 1;
+export const ROOT_PROJECT_ID: 'root-workspace';
+export const ROOT_CONVERSATION_ID: 'root-first-chat';
+export const DEFAULT_CONVERSATION_TITLE: '新的对话';
+export const STORAGE_RECEIPT_TEXT: string;
+export const CHAT_LIMITS: Readonly<{
+  id: 128;
+  title: 120;
+  text: 4000;
+  attachments: 6;
+  attachmentName: 255;
+  importConversations: 200;
+  importMessages: 2000;
+  importText: 20000;
+  importBodyBytes: 2097152;
+}>;
+
+export type MessageRole = 'user' | 'assistant';
+export type MessageStatus = 'completed' | 'failed' | 'sending';
+export type MessageKind = 'message' | 'receipt' | 'legacy';
+export interface ConversationSource {
+  legacyProjectId: string;
+  legacyProjectName: string;
+}
+export interface ServerMessage {
+  id: string;
+  role: MessageRole;
+  text: string;
+  attachments?: string[];
+  status: MessageStatus;
+  kind: MessageKind;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface ServerConversation {
+  id: string;
+  projectId: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ServerMessage[];
+  source?: ConversationSource;
+}
+export interface ConversationInput {
+  id: string;
+  projectId: string;
+  title?: string;
+}
+export interface UserMessageInput {
+  id: string;
+  text: string;
+  attachments?: string[];
+}
+export interface ImportMessageInput extends UserMessageInput {
+  role: MessageRole;
+}
+export interface ImportConversationInput extends ConversationInput {
+  messages: ImportMessageInput[];
+  source?: ConversationSource;
+}
+export interface ImportInput {
+  migrationId: string;
+  conversations: ImportConversationInput[];
+}
+export interface ConversationSnapshot {
+  schemaVersion: 1;
+  conversations: ServerConversation[];
+}
+export interface ConversationResult {
+  conversation: ServerConversation;
+  replayed: boolean;
+}
+export interface ImportResult {
+  conversations: ServerConversation[];
+  replayed: boolean;
+}
+export class ChatContractError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status?: number);
+}
+export function validateChatId(value: unknown, field?: string): string;
+export function validateConversationInput(value: unknown): Required<ConversationInput>;
+export function validateUserMessageInput(value: unknown): Required<UserMessageInput>;
+export function validateImportInput(value: unknown): {
+  migrationId: string;
+  conversations: Array<
+    Required<ConversationInput> & {
+      messages: Array<Required<UserMessageInput> & { role: MessageRole }>;
+      source?: ConversationSource;
+    }
+  >;
+};

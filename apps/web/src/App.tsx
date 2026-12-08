@@ -41,7 +41,6 @@ import { ChatPage } from './pages/Chat';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
 import { RoutingPage } from './pages/Routing';
-import { modelGatewayClient } from './gateway-runtime';
 import { SettingsPage } from './pages/Settings';
 
 const navigation = [
@@ -552,7 +551,10 @@ export function App() {
             </button>
           </div>
         )}
-        <main className={`main-content ${page === 'chat' ? 'chat-main' : ''}`} id="main-content">
+        <main
+          className={`main-content ${page === 'chat' ? 'chat-main' : ''} ${page === 'routing' ? 'routing-main' : ''}`}
+          id="main-content"
+        >
           {page === 'chat' && (
             <ChatPage
               project={activeProject}
@@ -595,7 +597,7 @@ export function App() {
               notify={setToast}
             />
           )}
-          {page === 'routing' && <RoutingPage modelGatewayClient={modelGatewayClient} />}
+          {page === 'routing' && <RoutingPage />}
           {page === 'settings' && (
             <SettingsPage
               state={state}

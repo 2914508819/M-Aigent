@@ -173,6 +173,8 @@ globalThis.fetch = async (input, options) => {
   const method = options?.method ?? 'GET';
   fetchRequests.push({ url: path, method });
   if (method === 'POST') assert.equal(new Headers(options?.headers).get('X-M-Aigent'), '1');
+  if (path === '/magpie/' && method === 'GET')
+    return new Response('<html><body>Magpie</body></html>', { status: 200 });
   if (path === '/api/model-gateway' && method === 'GET') return json(disconnectedGateway());
   if (path === '/api/model-gateway/models' && method === 'GET')
     return json({
@@ -449,6 +451,14 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
     await navigate(user, name);
     const heading = screen.getByRole('heading', { name, level: 1, exact: true });
     assert.ok(heading.classList.contains('sr-only'));
+    if (name === '路由') {
+      // 路由页直接全幅内嵌 Magpie 原生界面，没有页签工具栏和容器包裹。
+      const frame = document.querySelector('iframe.routing-magpie-frame');
+      assert.ok(frame);
+      assert.equal(frame.getAttribute('src'), '/magpie/');
+      assert.equal(screen.queryByRole('tablist', { name: '路由分类' }), null);
+      continue;
+    }
     const page = heading.closest<HTMLElement>('.page-container')!;
     assert.equal(page.querySelectorAll('h1').length, 1);
     assert.equal(page.querySelector('.page-heading, .tools-banner, .eyebrow'), null);
@@ -477,7 +487,7 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
           .every((badge) => badge.closest('.badge')),
       );
     } else {
-      const label = name === '状态' ? '演示数据' : 'Magpie 未运行';
+      const label = '演示数据';
       const badge = await waitFor(() => within(page).getByText(label, { exact: true }));
       assert.ok(badge.closest('.badge'));
       assert.equal(badge.closest('.page-toolbar'), firstContent);
@@ -1273,116 +1283,16 @@ test('工具四项分类，MCP 配置不运行命令，HTTP 地址校验', async
   assert.equal(state().tools.at(-1).name, '测试API');
 });
 
-test('路由六页签读取同源内置未运行状态，与全局设置保持分离', async () => {
+test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏', async () => {
   const user = await start();
   await navigate(user, /^路由/);
-  const tabs = screen.getByRole('tablist', { name: '路由分类' });
-  assert.deepEqual(
-    within(tabs)
-      .getAllByRole('tab')
-      .map((tab) => tab.textContent),
-    ['供应商', '用量', '脱敏', '插件', '设置', '完整 Magpie'],
-  );
-  await waitFor(() => assert.ok(screen.getByText('Magpie 未运行', { exact: true })));
-  assert.equal(screen.queryByText('状态待核对', { exact: true }), null);
-  const browserStorage = () => ({
-    local: Object.entries(localStorage).sort(([left], [right]) => left.localeCompare(right)),
-    session: Object.entries(sessionStorage).sort(([left], [right]) => left.localeCompare(right)),
-  });
-  const browserState = browserStorage();
-  const providers = screen.getByRole('tabpanel', { name: '供应商', exact: true });
-  assert.ok(within(providers).getByRole('heading', { name: '模型目录', exact: true }));
-  assert.ok(within(providers).getByText(/模型目录：未连接/));
-  assert.ok(within(providers).getAllByText('内置 Magpie', { exact: true }).length > 0);
-  assert.equal(within(providers).queryByText('网关返回空模型目录。', { exact: true }), null);
-  for (const label of ['添加供应商', '添加路由组']) {
-    assert.equal(
-      (within(providers).getByRole('button', { name: label, exact: true }) as HTMLButtonElement)
-        .disabled,
-      true,
-      `内置 Magpie 未运行时${label}应禁用`,
-    );
+  const frame = document.querySelector('iframe.routing-magpie-frame');
+  assert.ok(frame, '路由页应直接渲染 Magpie iframe');
+  assert.equal(frame.getAttribute('src'), '/magpie/');
+  assert.equal(screen.queryByRole('tablist', { name: '路由分类' }), null);
+  for (const label of ['供应商', '用量', '脱敏', '插件', '完整 Magpie', '新标签打开']) {
+    assert.equal(screen.queryByRole('tab', { name: label, exact: true }), null, label);
   }
-  assert.equal(screen.queryByRole('button', { name: '编辑候选顺序', exact: true }), null);
-  await user.click(within(tabs).getByRole('tab', { name: '用量', exact: true }));
-  assert.ok(
-    within(screen.getByRole('tabpanel', { name: '用量', exact: true })).getByText(
-      /聚合用量：未连接/,
-    ),
-  );
-  for (const [name, title, action] of [
-    ['脱敏', '脱敏规则', '添加脱敏规则'],
-    ['插件', '网关插件', '安装插件'],
-  ] as const) {
-    await user.click(within(tabs).getByRole('tab', { name, exact: true }));
-    const panel = screen.getByRole('tabpanel', { name, exact: true });
-    assert.ok(within(panel).getByRole('heading', { name: title, exact: true }));
-    assert.equal(
-      (within(panel).getByRole('button', { name: action, exact: true }) as HTMLButtonElement)
-        .disabled,
-      true,
-      `内置 Magpie 未运行时${action}应禁用`,
-    );
-  }
-  await user.click(screen.getByRole('button', { name: '网关设置', exact: true }));
-  assert.equal(within(tabs).getByRole('tab', { name: '设置', selected: true }).textContent, '设置');
-  const settings = screen.getByRole('tabpanel', { name: '设置', exact: true });
-  assert.ok(within(settings).getByRole('heading', { name: '内置 Magpie', exact: true }));
-  assert.match(settings.textContent ?? '', /无需填写网关地址或管理密钥/);
-  assert.equal(within(settings).queryByLabelText('网关地址', { exact: true }), null);
-  assert.equal(within(settings).queryByLabelText(/密钥/), null);
-  assert.equal(
-    (
-      within(settings).getByRole('button', {
-        name: '启动内置 Magpie',
-        exact: true,
-      }) as HTMLButtonElement
-    ).disabled,
-    false,
-  );
-  assert.equal(
-    (
-      within(settings).getByRole('button', {
-        name: '停止内置 Magpie',
-        exact: true,
-      }) as HTMLButtonElement
-    ).disabled,
-    true,
-  );
-  assert.equal(screen.queryAllByRole('radio', { name: '深色', exact: true }).length, 0);
-  assert.deepEqual(browserStorage(), browserState, '路由浏览不写入浏览器配置');
-  assert.ok(
-    fetchRequests.every(({ method }) => method === 'GET'),
-    '路由浏览不提交配置写入',
-  );
-  assert.ok(
-    fetchRequests.some(({ url, method }) => url === '/api/model-gateway' && method === 'GET'),
-  );
-  assert.deepEqual(
-    fetchRequests.filter(
-      ({ url, method }) =>
-        url.startsWith('/api/model-gateway') &&
-        method !== 'GET' &&
-        url !== '/api/model-gateway/models',
-    ),
-    [],
-    '未运行时不提交启停、配置或管理操作（对话页只读模型目录除外）',
-  );
-  assert.ok(
-    fetchRequests
-      .filter(({ url }) => url.startsWith('/api/model-gateway'))
-      .every(
-        ({ url, method }) =>
-          method === 'GET' && ['/api/model-gateway', '/api/model-gateway/models'].includes(url),
-      ),
-    '网关侧只读状态与模型目录',
-  );
-  assert.ok(
-    fetchRequests.every(({ url }) => url.startsWith('/api/')),
-    '浏览器只请求同源业务接口，不直连网关',
-  );
-  await navigate(user, /^设置/);
-  assert.ok(screen.getByRole('radio', { name: '深色', exact: true }));
 });
 
 test('主题与紧凑布局生效，重置需要明确确认', async () => {

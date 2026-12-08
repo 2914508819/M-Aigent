@@ -57,7 +57,7 @@ const { RoutingPage } = await import('../apps/web/src/pages/Routing');
 const { disconnectedGateway } = await import('../apps/web/src/gateway-runtime');
 
 type User = ReturnType<typeof userEvent.setup>;
-const TAB_NAMES = ['供应商', '用量', '脱敏', '插件', '设置'] as const;
+const TAB_NAMES = ['供应商', '用量', '脱敏', '插件', '设置', '完整 Magpie'] as const;
 type TabName = (typeof TAB_NAMES)[number];
 const originalFetch = globalThis.fetch;
 let requests: { url: string; method: string }[] = [];
@@ -146,7 +146,7 @@ function assertToolsAreSeparate(panel: HTMLElement) {
   );
 }
 
-test('路由无参渲染精确展示五个页签，默认供应商且面板同名', async () => {
+test('路由无参渲染精确展示六个页签，默认供应商且面板同名', async () => {
   await start();
   const list = screen.getByRole('tablist');
   const tabs = within(list).getAllByRole('tab');
@@ -164,7 +164,7 @@ test('路由无参渲染精确展示五个页签，默认供应商且面板同�
   assertNotConnected();
 });
 
-test('五页签可切换，当前选中项与可访问面板名称一致且始终明确未接入', async () => {
+test('六页签可切换，当前选中项与可访问面板名称一致且始终明确未接入', async () => {
   const user = await start();
   for (const name of [...TAB_NAMES.slice(1), '供应商'] as TabName[]) {
     await switchTab(user, name);
@@ -172,7 +172,7 @@ test('五页签可切换，当前选中项与可访问面板名称一致且始�
   }
 });
 
-test('五面板移除标语和简介，目录卡工具栏保留添加、候选与时间范围操作', async () => {
+test('六面板移除标语和简介，目录卡工具栏保留添加、候选与时间范围操作', async () => {
   const user = await start();
   const removedCopy: Record<TabName, [string, string]> = {
     供应商: ['模型连接，都在这里。', '供应商与模型交给网关管理，保持一个清楚的入口。'],
@@ -180,6 +180,7 @@ test('五面板移除标语和简介，目录卡工具栏保留添加、候选�
     脱敏: ['发出去之前，留一点分寸。', '在网关侧处理需要隐藏的内容，规则与效果清楚可见。'],
     插件: ['为网关，接入更多可能。', '管理 Magpie 的模型供应商与网关扩展。'],
     设置: ['连接清楚，使用从容。', '这里管理模型网关，不改变 M·Aigent 的全局偏好。'],
+    '完整 Magpie': ['完整版 Magpie 原生界面', '账号池、供应商全部字段'],
   };
   const actions: Partial<Record<TabName, string[]>> = {
     供应商: ['添加供应商', '编辑候选顺序'],
@@ -191,7 +192,14 @@ test('五面板移除标语和简介，目录卡工具栏保留添加、候选�
     const view = within(panel);
     assert.equal(panel.querySelector('.gateway-section-heading'), null);
     for (const text of removedCopy[name]) {
-      assert.equal(view.queryByText(text, { exact: true }), null);
+      if (name === '完整 Magpie')
+        assert.ok(panel.textContent?.includes(text), `完整 Magpie 面板应说明${text}`);
+      else assert.equal(view.queryByText(text, { exact: true }), null);
+    }
+    if (name === '完整 Magpie') {
+      const frame = panel.querySelector('iframe.full-magpie-frame');
+      assert.equal(frame?.getAttribute('src'), '/magpie/');
+      assert.equal(frame?.getAttribute('title'), '完整 Magpie 界面');
     }
     for (const label of actions[name] ?? []) {
       const button = view.getByRole('button', { name: label, exact: true });

@@ -114,3 +114,97 @@ test('最小对话：网关无 chat 能力时保持存储回执', async (t) => {
   assert.equal(result.status, 201);
   assert.equal(result.body.conversation.messages.at(-1).kind, 'receipt');
 });
+
+test('所选模型随消息传给后端 chat，直连层按模型找供应商', async (t) => {
+  const calls = [];
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-model-pick-'));
+  const rootDirectory = path.join(temporary, 'root');
+  await mkdir(rootDirectory);
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory: path.join(temporary, 'data'),
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: gateway(async (value) => {
+      calls.push(value);
+      return { model: value.model, content: '好' };
+    }),
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const response = await fetch(`${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'msg-pick', text: 'hi', model: 'fake/fake-model-2' }),
+  });
+  assert.equal(response.status, 201);
+  const body = await response.json();
+  assert.equal(body.model, 'fake/fake-model-2');
+  assert.equal(calls[0].model, 'fake/fake-model-2');
+  // model is not stored on the message itself
+  assert.equal('model' in body.conversation.messages[0], false);
+});
+
+test('完整 Magpie 界面同源代理：/magpie/ 与未知 /api/* 转发，写请求要同源', async (t) => {
+  const proxied = [];
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-magpie-proxy-'));
+  const rootDirectory = path.join(temporary, 'root');
+  await mkdir(rootDirectory);
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory: path.join(temporary, 'data'),
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      webProxyAvailable: true,
+      proxyWeb(request, response, upstreamPath, options) {
+        proxied.push({ method: request.method, upstreamPath, prefix: options?.prefix ?? '' });
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        response.end('<title>magpie</title>');
+      },
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const page = await fetch(`${url}/magpie/`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /magpie/);
+  const asset = await fetch(`${url}/magpie/app.js?v=1`);
+  assert.equal(asset.status, 200);
+  const api = await fetch(`${url}/api/state`);
+  assert.equal(api.status, 200);
+  assert.deepEqual(proxied, [
+    { method: 'GET', upstreamPath: '/', prefix: '/magpie' },
+    { method: 'GET', upstreamPath: '/app.js?v=1', prefix: '/magpie' },
+    { method: 'GET', upstreamPath: '/api/state', prefix: '' },
+  ]);
+  // M-Aigent's own namespaces never proxy, even when unknown below them.
+  const own = await fetch(`${url}/api/conversations/nope/extra`);
+  assert.equal(own.status, 404);
+  assert.equal((await own.json()).code, 'API_NOT_FOUND');
+  // Cross-origin write through the proxy is refused before forwarding.
+  const write = await fetch(`${url}/api/provider/save`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://evil.example' },
+    body: '{}',
+  });
+  assert.equal(write.status, 403);
+  assert.equal(proxied.length, 3);
+  // Same-origin write forwards.
+  const okWrite = await fetch(`${url}/api/provider/save`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: url },
+    body: '{}',
+  });
+  assert.equal(okWrite.status, 200);
+  assert.equal(proxied.at(-1).upstreamPath, '/api/provider/save');
+});

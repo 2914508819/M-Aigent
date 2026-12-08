@@ -339,7 +339,26 @@ export async function createApp(options = {}) {
         const { pathname, origin } = requestLocation(request);
         const conversationId = () =>
           new URL(request.url, origin).searchParams.get('conversationId') ?? ROOT_CONVERSATION_ID;
-        if (pathname === '/api/health') {
+        // Full native Magpie web UI, same-origin under /magpie/. Its page
+        // calls absolute /api/* paths, so unknown /api/* (not M-Aigent's
+        // own namespaces below) also proxies to the embedded web port.
+        const magpieProxy =
+          typeof modelGateway.proxyWeb === 'function' && modelGateway.webProxyAvailable;
+        const proxyWriteAllowed = () =>
+          ['GET', 'HEAD', 'OPTIONS'].includes(request.method) ||
+          request.headers.origin === origin ||
+          request.headers['sec-fetch-site'] === 'same-origin';
+        if (pathname === '/magpie') {
+          response.writeHead(302, { Location: '/magpie/' });
+          response.end();
+        } else if (pathname.startsWith('/magpie/')) {
+          if (!magpieProxy) throw new AppError(503, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
+          if (!proxyWriteAllowed())
+            throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
+          modelGateway.proxyWeb(request, response, request.url.slice('/magpie'.length), {
+            prefix: '/magpie',
+          });
+        } else if (pathname === '/api/health') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, {
             status: 'ok',
@@ -532,8 +551,12 @@ export async function createApp(options = {}) {
                       : message.text,
                 }));
               try {
+                const selectedModel =
+                  typeof payload.model === 'string' && payload.model
+                    ? payload.model
+                    : process.env.MAIGENT_MODEL;
                 const reply = await modelGateway.chat({
-                  ...(process.env.MAIGENT_MODEL ? { model: process.env.MAIGENT_MODEL } : {}),
+                  ...(selectedModel ? { model: selectedModel } : {}),
                   messages: history,
                 });
                 const result = await chatStore.appendAssistantMessage(id, {
@@ -568,7 +591,20 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await chatStore.getConversation(pathname.split('/')[3]));
         } else if (pathname === '/api' || pathname.startsWith('/api/')) {
-          throw new AppError(404, 'API_NOT_FOUND', '未找到所请求的 API。');
+          // M-Aigent's own namespaces are handled above; anything else
+          // under /api/ belongs to the full Magpie web UI when it runs.
+          const ownNamespace =
+            pathname === '/api' ||
+            /^\/api\/(conversations|projects|tool-calls|mcp|model-gateway|health|capabilities|bridges|skills|workspace)(\/|$)/.test(
+              pathname,
+            );
+          if (!ownNamespace && magpieProxy) {
+            if (!proxyWriteAllowed())
+              throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
+            modelGateway.proxyWeb(request, response, request.url);
+          } else {
+            throw new AppError(404, 'API_NOT_FOUND', '未找到所请求的 API。');
+          }
         } else {
           await serveStatic(request, response, pathname);
         }
@@ -594,6 +630,24 @@ export async function createApp(options = {}) {
       }
     },
   );
+  // WebSocket upgrades for the full Magpie UI / its plugin pages.
+  app.on('upgrade', (request, socket, head) => {
+    try {
+      const { pathname, origin } = requestLocation(request);
+      const sameOrigin = request.headers.origin === undefined || request.headers.origin === origin;
+      if (!sameOrigin || typeof modelGateway.proxyUpgrade !== 'function') {
+        socket.destroy();
+        return;
+      }
+      if (pathname.startsWith('/magpie/'))
+        modelGateway.proxyUpgrade(request, socket, head, request.url.slice('/magpie'.length));
+      else if (pathname.startsWith('/api/'))
+        modelGateway.proxyUpgrade(request, socket, head, request.url);
+      else socket.destroy();
+    } catch {
+      socket.destroy();
+    }
+  });
   let shuttingDown;
   let closingStores;
   let closingGateway;

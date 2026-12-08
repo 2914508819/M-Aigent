@@ -273,6 +273,7 @@ export function useConversations({
           id: pending.id,
           text: pending.text,
           ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
+          ...(pending.model ? { model: pending.model } : {}),
         });
         apply([conversation]);
       } catch (failure) {
@@ -309,7 +310,13 @@ export function useConversations({
   );
 
   const send = useCallback(
-    async (project: Project, conversation: Conversation, text: string, attachments: string[]) => {
+    async (
+      project: Project,
+      conversation: Conversation,
+      text: string,
+      attachments: string[],
+      model?: string,
+    ) => {
       if (!context.current.ready || conversation.storage !== 'server' || !project.kind) {
         context.current.notify('请连接会话服务后发送；旧版浏览器对话可先迁移。');
         return false;
@@ -324,6 +331,7 @@ export function useConversations({
         conversationId: conversation.id,
         text,
         attachments,
+        ...(model ? { model } : {}),
         createdAt: new Date().toISOString(),
         status: 'sending',
       };

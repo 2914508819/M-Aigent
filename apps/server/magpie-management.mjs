@@ -857,7 +857,25 @@ export class EmbeddedMagpieManagement {
     return this.#resource('plugins');
   }
   models() {
+    // Model selection reads Magpie's own service interface: the gateway
+    // /v1/models catalog of configured provider/model pairs.
     return this.#read('models', '/v1/models', modelsOf, { gateway: true });
+  }
+
+  // Full native Magpie web UI through the app server, same-origin.
+  get webProxyAvailable() {
+    return typeof this.#runtime.proxyWeb === 'function' && this.status().connected;
+  }
+  proxyWeb(request, response, upstreamPath, options) {
+    this.#assertRunning();
+    return this.#runtime.proxyWeb(request, response, upstreamPath, options);
+  }
+  proxyUpgrade(request, socket, head, upstreamPath) {
+    if (typeof this.#runtime.proxyUpgrade !== 'function') {
+      socket.destroy();
+      return;
+    }
+    return this.#runtime.proxyUpgrade(request, socket, head, upstreamPath);
   }
 
   async #directTarget(model) {

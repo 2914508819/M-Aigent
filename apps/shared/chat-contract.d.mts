@@ -50,6 +50,8 @@ export interface UserMessageInput {
   id: string;
   text: string;
   attachments?: string[];
+  /** Magpie provider/model id for this call; not stored with the message. */
+  model?: string;
 }
 export interface ImportMessageInput extends UserMessageInput {
   role: MessageRole;
@@ -81,7 +83,7 @@ export class ChatContractError extends Error {
 }
 export function validateChatId(value: unknown, field?: string): string;
 export function validateConversationInput(value: unknown): Required<ConversationInput>;
-export function validateUserMessageInput(value: unknown): Required<UserMessageInput>;
+export function validateUserMessageInput(value: unknown): Required<Omit<UserMessageInput, 'model'>>;
 export function validateImportInput(value: unknown): {
   migrationId: string;
   conversations: Array<

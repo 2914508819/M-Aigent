@@ -405,7 +405,10 @@ export class EmbeddedMagpieRuntime {
         TMPDIR: tmp,
         MAGPIE_ADDR: `127.0.0.1:${run.gatewayPort}`,
         MAGPIE_WEB_KEY: webKey,
-        MAGPIE_NO_ACCOUNTS: '1',
+        // Full Magpie: account discovery stays on. Isolation comes from the
+        // private HOME/XDG dirs above, so discovery only ever sees sign-ins
+        // created inside this data directory, never the user's external
+        // Magpie configuration.
         DO_NOT_TRACK: '1',
         NO_COLOR: '1',
         // Opt-in: environments that can only reach the internet through a
@@ -413,7 +416,16 @@ export class EmbeddedMagpieRuntime {
         // pass the standard proxy vars to Magpie. Off by default.
         ...(process.env.MAIGENT_MAGPIE_PROXY_FROM_ENV === '1'
           ? Object.fromEntries(
-              ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy']
+              [
+                'HTTPS_PROXY',
+                'HTTP_PROXY',
+                'ALL_PROXY',
+                'NO_PROXY',
+                'https_proxy',
+                'http_proxy',
+                'all_proxy',
+                'no_proxy',
+              ]
                 .filter((name) => process.env[name])
                 .map((name) => [name, process.env[name]]),
             )
@@ -629,6 +641,123 @@ export class EmbeddedMagpieRuntime {
         request.body !== undefined);
     if (!allowed) throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 请求方法无效。');
     return this.#requestRaw(run, run.gatewayPort, path, request);
+  }
+
+  // Full native Magpie web UI, proxied same-origin by the app server.
+  // Only ever targets this run's random web port; the in-memory web key
+  // cookie is injected here and never handed to the browser. `prefix` is
+  // the public mount (e.g. /magpie) used to rewrite redirect locations.
+  proxyWeb(request, response, upstreamPath, { prefix = '' } = {}) {
+    const run = this.#running();
+    if (
+      typeof upstreamPath !== 'string' ||
+      !upstreamPath.startsWith('/') ||
+      upstreamPath.startsWith('//') ||
+      upstreamPath.includes('\\') ||
+      CONTROL.test(upstreamPath)
+    )
+      throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 页面路径无效。');
+    const headers = { ...request.headers };
+    for (const name of [
+      'host',
+      'cookie',
+      'connection',
+      'keep-alive',
+      'proxy-authorization',
+      'te',
+      'trailer',
+      'transfer-encoding',
+      'upgrade',
+      'x-m-aigent',
+    ])
+      delete headers[name];
+    headers.host = `127.0.0.1:${run.webPort}`;
+    headers.cookie = run.cookie;
+    // Magpie's own-page guard compares Origin/Referer with its Host.
+    if (headers.origin) headers.origin = `http://127.0.0.1:${run.webPort}`;
+    if (headers.referer) {
+      try {
+        const referer = new URL(headers.referer);
+        headers.referer = `http://127.0.0.1:${run.webPort}${referer.pathname}${referer.search}`;
+      } catch {
+        delete headers.referer;
+      }
+    }
+    const upstream = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: run.webPort,
+        path: upstreamPath,
+        method: request.method,
+        headers,
+        agent: false,
+      },
+      (incoming) => {
+        const out = { ...incoming.headers };
+        delete out.connection;
+        delete out['keep-alive'];
+        delete out['transfer-encoding'];
+        // Never leak the web key cookie to the browser.
+        if (Array.isArray(out['set-cookie'])) {
+          out['set-cookie'] = out['set-cookie'].filter(
+            (cookie) => !cookie.startsWith('magpie_web_'),
+          );
+          if (!out['set-cookie'].length) delete out['set-cookie'];
+        }
+        if (prefix && typeof out.location === 'string' && out.location.startsWith('/'))
+          out.location = `${prefix}${out.location}`;
+        response.writeHead(incoming.statusCode ?? 502, out);
+        incoming.pipe(response);
+        incoming.once('error', () => response.destroy());
+      },
+    );
+    upstream.once('error', () => {
+      if (!response.headersSent)
+        response.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (!response.writableEnded)
+        response.end(
+          JSON.stringify({ error: '内置 Magpie 页面暂不可用。', code: 'MAGPIE_UNAVAILABLE' }),
+        );
+    });
+    request.once('aborted', () => upstream.destroy());
+    request.pipe(upstream);
+  }
+
+  // WebSocket (or other upgrade) passthrough for the native UI / plugin
+  // pages. Same target and cookie rules as proxyWeb.
+  proxyUpgrade(request, socket, head, upstreamPath) {
+    let run;
+    try {
+      run = this.#running();
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (
+      typeof upstreamPath !== 'string' ||
+      !upstreamPath.startsWith('/') ||
+      upstreamPath.startsWith('//') ||
+      CONTROL.test(upstreamPath)
+    ) {
+      socket.destroy();
+      return;
+    }
+    const upstream = net.connect(run.webPort, '127.0.0.1', () => {
+      const lines = [`${request.method} ${upstreamPath} HTTP/1.1`];
+      for (const [name, value] of Object.entries(request.headers)) {
+        if (['host', 'cookie', 'origin'].includes(name) || value === undefined) continue;
+        for (const entry of Array.isArray(value) ? value : [value]) lines.push(`${name}: ${entry}`);
+      }
+      lines.push(`host: 127.0.0.1:${run.webPort}`);
+      lines.push(`cookie: ${run.cookie}`);
+      if (request.headers.origin) lines.push(`origin: http://127.0.0.1:${run.webPort}`);
+      upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (head?.length) upstream.write(head);
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.once('error', () => socket.destroy());
+    socket.once('error', () => upstream.destroy());
   }
 
   #requestRaw(run, port, requestPath, options = {}) {

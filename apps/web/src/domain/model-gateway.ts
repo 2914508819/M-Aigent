@@ -1,6 +1,6 @@
 // UI drafts, not Magpie wire payloads. The management adapter owns translation,
 // validation against the actual gateway version, and every remote side effect.
-export type RoutingTab = 'providers' | 'usage' | 'redaction' | 'plugins' | 'settings';
+export type RoutingTab = 'providers' | 'usage' | 'redaction' | 'plugins' | 'settings' | 'magpie';
 export type ModelProtocol = 'chat' | 'responses' | 'anthropic' | 'gemini';
 export type CandidateStrategy = 'order' | 'manual';
 

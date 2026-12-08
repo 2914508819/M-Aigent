@@ -4166,3 +4166,57 @@ select {
     scroll-behavior: auto !important;
   }
 }
+
+/* Model picker (Magpie /v1/models) and full Magpie embed */
+.model-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 9px;
+  color: var(--muted);
+}
+.model-picker select {
+  max-width: 220px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.model-empty a {
+  color: var(--purple-text);
+  white-space: nowrap;
+}
+.full-magpie-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 12px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.8;
+}
+.full-magpie-bar > span {
+  flex: 1;
+}
+.full-magpie-bar a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--purple-text);
+  white-space: nowrap;
+  font-size: 10px;
+}
+.full-magpie-frame {
+  width: 100%;
+  height: calc(100vh - 260px);
+  min-height: 480px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 12px;
+  background: #fff;
+}
+.full-magpie-empty {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 24px 2px;
+}

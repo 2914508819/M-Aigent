@@ -125,7 +125,7 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
   await expect(page.locator('.welcome-footnote')).toContainText('新建项目会创建独立目录');
   await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeVisible();
   await expect(page.getByText('会话保存在服务端', { exact: true })).toBeVisible();
-  await expect(page.getByText('内置 Magpie 模型', { exact: true })).toBeVisible();
+  await expect(page.getByText(/尚无可用模型|模型列表不可用|读取模型中/)).toBeVisible();
   await expect(page.locator('.preview-indicator')).toHaveText('已连接');
   await expect(page.locator('.migration-notice, .legacy-chat-note')).toHaveCount(0);
   await expect(page.getByText('模型待接入', { exact: true })).toHaveCount(0);
@@ -330,13 +330,20 @@ test('本地记录提示收敛为只读入口，迁移仍在设置中显式确�
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
-test('路由五页签读取同源未连接状态，格式检查与窄屏布局不触达网关', async ({ page, baseURL }) => {
+test('路由六页签读取同源未连接状态，格式检查与窄屏布局不触达网关', async ({ page, baseURL }) => {
   const gateway = await watchGatewayBoundary(page, baseURL!);
   await page.goto('/');
   await navigate(page, '路由');
   await expectFeatureChrome(page, '路由');
   const tabs = page.getByRole('tablist', { name: '路由分类', exact: true });
-  await expect(tabs.getByRole('tab')).toHaveText(['供应商', '用量', '脱敏', '插件', '设置']);
+  await expect(tabs.getByRole('tab')).toHaveText([
+    '供应商',
+    '用量',
+    '脱敏',
+    '插件',
+    '设置',
+    '完整 Magpie',
+  ]);
   await expect(page.getByText('Magpie 未接入', { exact: true })).toBeVisible();
   await expect(page.getByText('状态待核对', { exact: true })).toHaveCount(0);
   await expect(page.getByText(/模型目录：未连接/)).toBeVisible();

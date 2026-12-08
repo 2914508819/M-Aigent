@@ -19,6 +19,9 @@ import {
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
 import type { Conversation, Project, UpdateWorkspace } from '../domain/types';
+import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
+
+export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 
 const suggestions = [
   {
@@ -75,6 +78,7 @@ export function ChatPage({
     conversation: Conversation,
     text: string,
     attachments: string[],
+    model?: string,
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
   openMigration: () => void;
@@ -86,6 +90,42 @@ export function ChatPage({
 }) {
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
+  // Model selection comes straight from Magpie's service interface
+  // (/v1/models via the gateway client); the choice persists locally.
+  const [models, setModels] = useState<GatewayModel[] | null>(null);
+  const [modelError, setModelError] = useState('');
+  const [selectedModel, setSelectedModel] = useState(
+    () => localStorage.getItem(SELECTED_MODEL_KEY) ?? '',
+  );
+  useEffect(() => {
+    let alive = true;
+    modelGatewayClient
+      .models()
+      .then((result) => {
+        if (!alive) return;
+        setModels(result.models);
+        setModelError('');
+        setSelectedModel((current) => {
+          if (current && result.models.some((model) => model.id === current)) return current;
+          const next = result.models[0]?.id ?? '';
+          if (next) localStorage.setItem(SELECTED_MODEL_KEY, next);
+          return next;
+        });
+      })
+      .catch((error: unknown) => {
+        if (!alive) return;
+        setModels([]);
+        setModelError(error instanceof Error ? error.message : '模型列表读取失败。');
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const chooseModel = (id: string) => {
+    setSelectedModel(id);
+    if (id) localStorage.setItem(SELECTED_MODEL_KEY, id);
+    else localStorage.removeItem(SELECTED_MODEL_KEY);
+  };
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const messageEnd = useRef<HTMLDivElement>(null);
@@ -104,7 +144,13 @@ export function ChatPage({
       return;
     sendLock.current = true;
     try {
-      const accepted = await sendMessage(project, conversation, draft.trim(), attachments);
+      const accepted = await sendMessage(
+        project,
+        conversation,
+        draft.trim(),
+        attachments,
+        selectedModel || undefined,
+      );
       if (accepted) {
         setDraft('');
         setAttachments([]);
@@ -313,14 +359,39 @@ export function ChatPage({
                   }}
                 />
                 <span className="composer-tool-separator" />
-                <span
-                  className="model-placeholder"
-                  title="模型经内置 Magpie 调用，在路由页配置供应商和模型"
-                >
-                  <span className="model-dot" />
-                  内置 Magpie 模型
-                  <ChevronDown size={12} />
-                </span>
+                {models === null ? (
+                  <span className="model-placeholder" title="正在从 Magpie 读取模型列表">
+                    <span className="model-dot" />
+                    读取模型中…
+                  </span>
+                ) : models.length === 0 ? (
+                  <span className="model-placeholder model-empty">
+                    <span className="model-dot" />
+                    {modelError ? '模型列表不可用' : '尚无可用模型'}
+                    <a href="/magpie/" target="_blank" rel="noreferrer">
+                      去 Magpie 添加供应商
+                    </a>
+                  </span>
+                ) : (
+                  <label className="model-picker" title="模型来自内置 Magpie 服务接口">
+                    <span className="model-dot" />
+                    <select
+                      aria-label="选择模型"
+                      value={selectedModel}
+                      onChange={(event) => chooseModel(event.target.value)}
+                    >
+                      {models.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.id}
+                          {model.contextWindow
+                            ? ` · ${Math.round(model.contextWindow / 1000)}K`
+                            : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={12} />
+                  </label>
+                )}
               </div>
               <div className="composer-send">
                 <span>Enter 发送</span>

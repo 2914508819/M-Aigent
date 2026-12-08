@@ -174,6 +174,30 @@ globalThis.fetch = async (input, options) => {
   fetchRequests.push({ url: path, method });
   if (method === 'POST') assert.equal(new Headers(options?.headers).get('X-M-Aigent'), '1');
   if (path === '/api/model-gateway' && method === 'GET') return json(disconnectedGateway());
+  if (path === '/api/model-gateway/models' && method === 'GET')
+    return json({
+      models: [
+        {
+          id: 'fake/fake-model-1',
+          name: 'Fake One',
+          ownedBy: 'fake',
+          contextWindow: 128000,
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+          toolCall: true,
+        },
+        {
+          id: 'fake/fake-model-2',
+          name: 'Fake Two',
+          ownedBy: 'fake',
+          contextWindow: 32000,
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+          toolCall: false,
+        },
+      ],
+      fetchedAt: new Date().toISOString(),
+    });
   if (path.startsWith('/api/model-gateway'))
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
@@ -372,7 +396,9 @@ test('初始界面展示三个四字入口和简洁状态，收起重复开发�
   );
   assert.ok(screen.getByRole('textbox', { name: '消息内容', exact: true }));
   assert.ok(screen.getByText('会话保存在服务端', { exact: true }));
-  assert.ok(screen.getByText('内置 Magpie 模型', { exact: true }));
+  const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
+  assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
+  assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
   assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
   assert.equal(screen.queryByText('对话保存在服务端 · 未连接 AI 供应商'), null);
   assert.equal(screen.queryByText(/模型待接入/), null);
@@ -1247,7 +1273,7 @@ test('工具四项分类，MCP 配置不运行命令，HTTP 地址校验', async
   assert.equal(state().tools.at(-1).name, '测试API');
 });
 
-test('路由五页签读取同源内置未运行状态，与全局设置保持分离', async () => {
+test('路由六页签读取同源内置未运行状态，与全局设置保持分离', async () => {
   const user = await start();
   await navigate(user, /^路由/);
   const tabs = screen.getByRole('tablist', { name: '路由分类' });
@@ -1255,7 +1281,7 @@ test('路由五页签读取同源内置未运行状态，与全局设置保持�
     within(tabs)
       .getAllByRole('tab')
       .map((tab) => tab.textContent),
-    ['供应商', '用量', '脱敏', '插件', '设置'],
+    ['供应商', '用量', '脱敏', '插件', '设置', '完整 Magpie'],
   );
   await waitFor(() => assert.ok(screen.getByText('Magpie 未运行', { exact: true })));
   assert.equal(screen.queryByText('状态待核对', { exact: true }), null);
@@ -1335,10 +1361,21 @@ test('路由五页签读取同源内置未运行状态，与全局设置保持�
   assert.deepEqual(
     fetchRequests.filter(
       ({ url, method }) =>
-        url.startsWith('/api/model-gateway') && (url !== '/api/model-gateway' || method !== 'GET'),
+        url.startsWith('/api/model-gateway') &&
+        method !== 'GET' &&
+        url !== '/api/model-gateway/models',
     ),
     [],
-    '未运行时不读取目录，不提交启停、配置或管理操作',
+    '未运行时不提交启停、配置或管理操作（对话页只读模型目录除外）',
+  );
+  assert.ok(
+    fetchRequests
+      .filter(({ url }) => url.startsWith('/api/model-gateway'))
+      .every(
+        ({ url, method }) =>
+          method === 'GET' && ['/api/model-gateway', '/api/model-gateway/models'].includes(url),
+      ),
+    '网关侧只读状态与模型目录',
   );
   assert.ok(
     fetchRequests.every(({ url }) => url.startsWith('/api/')),
@@ -1401,4 +1438,25 @@ test('损坏本地缓存恢复默认，页面不白屏', async () => {
   await start();
   assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
   await waitFor(() => assert.equal(state().schemaVersion, 1));
+});
+
+test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型', async () => {
+  const user = await start();
+  const picker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
+  assert.equal((picker as HTMLSelectElement).value, 'fake/fake-model-1');
+  assert.ok(
+    fetchRequests.some(
+      ({ url, method }) => url === '/api/model-gateway/models' && method === 'GET',
+    ),
+  );
+  await user.selectOptions(picker, 'fake/fake-model-2');
+  assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
+  await sendMessage(user, '你好');
+  await waitFor(() => assert.equal(messagePosts.length, 1));
+  assert.equal(messagePosts[0].model, 'fake/fake-model-2');
+  // A fresh mount restores the persisted choice.
+  cleanup();
+  await start();
+  const restored = await screen.findByRole('combobox', { name: '选择模型', exact: true });
+  assert.equal((restored as HTMLSelectElement).value, 'fake/fake-model-2');
 });

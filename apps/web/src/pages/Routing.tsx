@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, EyeOff, Globe2, Plug, Settings2, Unplug } from 'lucide-react';
+import {
+  BarChart3,
+  Bird,
+  ExternalLink,
+  EyeOff,
+  Globe2,
+  Plug,
+  Settings2,
+  Unplug,
+} from 'lucide-react';
 import { Badge, Tabs } from '../components';
 import { GATEWAY_UI_STATUS, type RoutingTab } from '../domain/model-gateway';
 import {
@@ -43,10 +52,35 @@ const sections = [
   { id: 'redaction', label: '脱敏', icon: EyeOff },
   { id: 'plugins', label: '插件', icon: Plug },
   { id: 'settings', label: '设置', icon: Settings2 },
+  { id: 'magpie', label: '完整 Magpie', icon: Bird },
 ] as const;
 
 function statusMessage(error: unknown): string {
   return error instanceof Error ? error.message : '网关状态读取失败。';
+}
+
+// The full native Magpie web UI, embedded same-origin at /magpie/.
+// Account pool, complete provider fields (headers included) and every
+// native page live there; the slim tabs above stay as they are.
+function FullMagpiePanel({ connected = true }: { connected?: boolean }) {
+  return (
+    <div className="full-magpie">
+      <div className="full-magpie-bar">
+        <span>
+          完整版 Magpie 原生界面：账号池、供应商全部字段、路由组、插件与设置都在这里管理。
+        </span>
+        <a href="/magpie/" target="_blank" rel="noreferrer">
+          新标签打开
+          <ExternalLink size={13} />
+        </a>
+      </div>
+      {connected ? (
+        <iframe className="full-magpie-frame" src="/magpie/" title="完整 Magpie 界面" />
+      ) : (
+        <p className="full-magpie-empty">内置 Magpie 未运行，先在设置页签启动，再打开完整界面。</p>
+      )}
+    </div>
+  );
 }
 
 function StaticRouting() {
@@ -86,6 +120,7 @@ function StaticRouting() {
         {tab === 'redaction' && <RedactionPanel open={setEditor} />}
         {tab === 'plugins' && <PluginsPanel open={setEditor} />}
         {tab === 'settings' && <GatewaySettingsPanel />}
+        {tab === 'magpie' && <FullMagpiePanel />}
       </div>
       {editor && (
         <RoutingEditorDialog key={editor} editor={editor} onClose={() => setEditor(null)} />
@@ -347,6 +382,7 @@ function LiveRouting({ client }: { client: GatewayClient }) {
             onDisconnect={() => void disconnect()}
           />
         )}
+        {tab === 'magpie' && <FullMagpiePanel connected={status.connected} />}
       </div>
       <div className="gateway-live-footer">
         <GatewayLiveLabel />

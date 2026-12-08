@@ -8,3 +8,7 @@ playwright-report/
 .env
 .env.*
 !.env.example
+
+# Embedded Magpie restored source and built runtime (local only)
+vendor/
+runtime/

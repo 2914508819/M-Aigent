@@ -372,7 +372,7 @@ test('初始界面展示三个四字入口和简洁状态，收起重复开发�
   );
   assert.ok(screen.getByRole('textbox', { name: '消息内容', exact: true }));
   assert.ok(screen.getByText('会话保存在服务端', { exact: true }));
-  assert.ok(screen.getByText('未配置模型', { exact: true }));
+  assert.ok(screen.getByText('内置 Magpie 模型', { exact: true }));
   assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
   assert.equal(screen.queryByText('对话保存在服务端 · 未连接 AI 供应商'), null);
   assert.equal(screen.queryByText(/模型待接入/), null);

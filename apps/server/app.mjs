@@ -330,7 +330,7 @@ export async function createApp(options = {}) {
   }
   const serveStatic = staticHandler(staticDirectory);
   const app = http.createServer(
-    { requestTimeout: 30_000, headersTimeout: 15_000 },
+    { requestTimeout: 120_000, headersTimeout: 15_000 },
     async (request, response) => {
       response.setHeader('X-Content-Type-Options', 'nosniff');
       response.setHeader('Referrer-Policy', 'same-origin');
@@ -500,8 +500,69 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
           const id = pathname.split('/')[3];
-          const result = await chatStore.appendMessage(id, await readJson(request, bodyLimit));
-          sendJson(response, result.replayed ? 200 : 201, result);
+          const payload = await readJson(request, bodyLimit);
+          if (typeof modelGateway.chat !== 'function') {
+            const result = await chatStore.appendMessage(id, payload);
+            sendJson(response, result.replayed ? 200 : 201, result);
+          } else {
+            const saved = await chatStore.appendUserMessage(id, payload);
+            const messages = saved.conversation.messages;
+            const userIndex = messages.findIndex((message) => message.id === payload.id);
+            const alreadyAnswered =
+              userIndex >= 0 &&
+              messages.slice(userIndex + 1).some((message) => message.role === 'assistant');
+            if (alreadyAnswered) {
+              sendJson(response, 200, { conversation: saved.conversation, replayed: true });
+            } else {
+              const history = messages
+                .filter(
+                  (message) =>
+                    message.kind !== 'receipt' &&
+                    message.status !== 'failed' &&
+                    typeof message.text === 'string' &&
+                    message.text.trim(),
+                )
+                .slice(-20)
+                .map((message) => ({
+                  role: message.role,
+                  content:
+                    message.attachments?.length && message.role === 'user'
+                      ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
+                      : message.text,
+                }));
+              try {
+                const reply = await modelGateway.chat({
+                  ...(process.env.MAIGENT_MODEL ? { model: process.env.MAIGENT_MODEL } : {}),
+                  messages: history,
+                });
+                const result = await chatStore.appendAssistantMessage(id, {
+                  text: reply.content,
+                });
+                sendJson(response, saved.replayed ? 200 : 201, {
+                  conversation: result.conversation,
+                  replayed: saved.replayed,
+                  model: reply.model,
+                });
+              } catch (error) {
+                const modelError = {
+                  code: typeof error?.code === 'string' ? error.code : 'MODEL_CALL_FAILED',
+                  message:
+                    typeof error?.message === 'string' && error.message
+                      ? error.message.slice(0, 500)
+                      : '模型调用失败。',
+                };
+                const result = await chatStore.appendAssistantMessage(id, {
+                  text: `模型调用失败：${modelError.message}`,
+                  status: 'failed',
+                });
+                sendJson(response, saved.replayed ? 200 : 201, {
+                  conversation: result.conversation,
+                  replayed: saved.replayed,
+                  modelError,
+                });
+              }
+            }
+          }
         } else if (/^\/api\/conversations\/[^/]+$/.test(pathname)) {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await chatStore.getConversation(pathname.split('/')[3]));

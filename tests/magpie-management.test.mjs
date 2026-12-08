@@ -1310,7 +1310,8 @@ test(
   'real isolated embedded Magpie manages providers/groups/settings on random ports without an external instance',
   { timeout: 90_000 },
   async (t) => {
-    const binaryPath = path.resolve('runtime/magpie/linux-arm64/magpie');
+    const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+    const binaryPath = path.resolve(`runtime/magpie/${process.platform}-${arch}/magpie`);
     try {
       await access(binaryPath);
     } catch {

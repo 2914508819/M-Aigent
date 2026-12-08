@@ -200,7 +200,15 @@ export function ChatPage({
                     <div className="message-author">
                       {message.role === 'assistant' ? 'M·Aigent' : '你'}
                       {message.role === 'assistant' && (
-                        <Badge>{message.kind === 'receipt' ? '存储回执' : '旧版记录'}</Badge>
+                        <Badge>
+                          {message.kind === 'receipt'
+                            ? '存储回执'
+                            : message.kind === 'legacy'
+                              ? '旧版记录'
+                              : message.status === 'failed'
+                                ? '调用失败'
+                                : 'AI 回复'}
+                        </Badge>
                       )}
                     </div>
                     {message.text && <p>{message.text}</p>}
@@ -305,9 +313,12 @@ export function ChatPage({
                   }}
                 />
                 <span className="composer-tool-separator" />
-                <span className="model-placeholder" title="模型配置尚未接入，当前仅保存消息">
+                <span
+                  className="model-placeholder"
+                  title="模型经内置 Magpie 调用，在路由页配置供应商和模型"
+                >
                   <span className="model-dot" />
-                  未配置模型
+                  内置 Magpie 模型
                   <ChevronDown size={12} />
                 </span>
               </div>

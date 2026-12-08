@@ -36,9 +36,18 @@ const ERROR_MESSAGES = Object.freeze({
   MAGPIE_AUTH_REQUIRED: '内置 Magpie 通道凭据验证失败。',
   MAGPIE_FORBIDDEN: '内置 Magpie 通道权限验证失败。',
   MAGPIE_UNSUPPORTED: '内置 Magpie 当前版本未提供此通道。',
+  MODEL_NOT_CONFIGURED: '尚未配置可用模型：请先在路由页添加供应商和模型。',
+  MODEL_EMPTY_RESPONSE: '模型返回了空回复。',
 });
 
-function safeError(error) {
+function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
+  const upstreamCode =
+    allowUpstreamCode &&
+    typeof error?.code === 'string' &&
+    /^[a-z][a-z0-9_.-]{0,63}$/u.test(error.code)
+      ? error.code
+      : null;
+  if (upstreamCode) return failure(502, upstreamCode, `模型网关请求失败（${upstreamCode}）。`);
   const code = own(ERROR_MESSAGES, error?.code) ? error.code : 'MAGPIE_MANAGEMENT_FAILED';
   const status =
     Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
@@ -753,17 +762,23 @@ export class EmbeddedMagpieManagement {
     return this.#closePromise;
   }
 
-  async #request(generation, requestPath, options = { method: 'GET' }, gateway = false) {
+  async #request(
+    generation,
+    requestPath,
+    options = { method: 'GET' },
+    gateway = false,
+    { upstreamCode = false } = {},
+  ) {
     this.#assertGeneration(generation);
     try {
       const result = gateway
-        ? await this.#runtime.gatewayRequest(requestPath, { method: 'GET' })
+        ? await this.#runtime.gatewayRequest(requestPath, options)
         : await this.#runtime.request(requestPath, options);
       this.#assertGeneration(generation);
       return result;
     } catch (error) {
       this.#assertGeneration(generation);
-      throw safeError(error);
+      throw safeError(error, { upstreamCode });
     }
   }
   async #read(
@@ -806,6 +821,66 @@ export class EmbeddedMagpieManagement {
   }
   models() {
     return this.#read('models', '/v1/models', modelsOf, { gateway: true });
+  }
+
+  async chat(value = {}) {
+    inputObject(value, ['model', 'messages']);
+    const messages = array(value.messages, { max: 50 }).map((message) => {
+      inputObject(message, ['role', 'content']);
+      const role = choice(message.role, ['system', 'user', 'assistant']);
+      if (
+        typeof message.content !== 'string' ||
+        !message.content ||
+        message.content.length > 32_000 ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(message.content)
+      )
+        throw invalidInput();
+      const content = message.content;
+      return { role, content };
+    });
+    if (!messages.length || messages.at(-1).role !== 'user') throw invalidInput();
+    let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
+    this.#assertRunning();
+    const generation = this.#generation;
+    if (!model) {
+      const catalog = await this.models();
+      this.#assertGeneration(generation);
+      model = catalog.models[0]?.id ?? null;
+      if (!model)
+        throw failure(
+          409,
+          'MODEL_NOT_CONFIGURED',
+          '尚未配置可用模型：请先在路由页添加供应商和模型。',
+        );
+    }
+    const body = await this.#request(
+      generation,
+      '/v1/chat/completions',
+      { method: 'POST', body: { model, messages, stream: false }, timeoutMs: 90_000 },
+      true,
+      { upstreamCode: true },
+    );
+    const content = body?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim())
+      throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+    return {
+      model: typeof body.model === 'string' ? body.model : model,
+      content: content.slice(0, 100_000),
+      usage:
+        body.usage && typeof body.usage === 'object'
+          ? {
+              promptTokens: Number.isFinite(body.usage.prompt_tokens)
+                ? body.usage.prompt_tokens
+                : null,
+              completionTokens: Number.isFinite(body.usage.completion_tokens)
+                ? body.usage.completion_tokens
+                : null,
+              totalTokens: Number.isFinite(body.usage.total_tokens)
+                ? body.usage.total_tokens
+                : null,
+            }
+          : null,
+    };
   }
   async usage(value = {}) {
     const { period, tz } = usageOptions(value);

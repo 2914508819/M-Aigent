@@ -125,7 +125,7 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
   await expect(page.locator('.welcome-footnote')).toContainText('新建项目会创建独立目录');
   await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeVisible();
   await expect(page.getByText('会话保存在服务端', { exact: true })).toBeVisible();
-  await expect(page.getByText('未配置模型', { exact: true })).toBeVisible();
+  await expect(page.getByText('内置 Magpie 模型', { exact: true })).toBeVisible();
   await expect(page.locator('.preview-indicator')).toHaveText('已连接');
   await expect(page.locator('.migration-notice, .legacy-chat-note')).toHaveCount(0);
   await expect(page.getByText('模型待接入', { exact: true })).toHaveCount(0);

@@ -389,7 +389,7 @@ export class ChatStore {
       );
   }
 
-  _insertMessage(conversationId, input, ordinal, kind, timestamp) {
+  _insertMessage(conversationId, input, ordinal, kind, timestamp, status = 'completed') {
     this.db
       .prepare(
         'INSERT INTO messages (id, conversation_id, ordinal, role, text, attachments_json, status, kind, created_at, updated_at, payload_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -401,7 +401,7 @@ export class ChatStore {
         input.role,
         input.text,
         JSON.stringify(input.attachments ?? []),
-        'completed',
+        status,
         kind,
         timestamp,
         timestamp,
@@ -587,6 +587,88 @@ export class ChatStore {
         this.db
           .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
           .run(nextTitle, timestamp, conversationId);
+        return { conversation: this._conversation(conversationId), replayed: false };
+      });
+    });
+  }
+
+  appendUserMessage(conversationId, payload) {
+    return this._serialize(async () => {
+      validateChatId(conversationId, 'conversation.id');
+      const input = validateUserMessageInput(payload);
+      const conversation = this._conversation(conversationId);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        const previous = this.db
+          .prepare('SELECT conversation_id, role, payload_hash FROM messages WHERE id = ?')
+          .get(input.id);
+        if (previous) {
+          if (
+            previous.conversation_id !== conversationId ||
+            previous.role !== 'user' ||
+            previous.payload_hash !== hash(input)
+          )
+            throw new AppError(409, 'MESSAGE_CONFLICT', '该消息 ID 已用于其他内容或会话。');
+          return { conversation: this._conversation(conversationId), replayed: true };
+        }
+        const timestamp = new Date().toISOString();
+        const ordinal = this.db
+          .prepare(
+            'SELECT COALESCE(MAX(ordinal), -1) + 1 AS next FROM messages WHERE conversation_id = ?',
+          )
+          .get(conversationId).next;
+        const firstUser = !this.db
+          .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' LIMIT 1")
+          .get(conversationId);
+        this._insertMessage(
+          conversationId,
+          { ...input, role: 'user' },
+          ordinal,
+          'message',
+          timestamp,
+        );
+        const nextTitle = firstUser
+          ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
+          : conversation.title;
+        this.db
+          .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
+          .run(nextTitle, timestamp, conversationId);
+        return { conversation: this._conversation(conversationId), replayed: false };
+      });
+    });
+  }
+
+  appendAssistantMessage(conversationId, { text, status = 'completed' } = {}) {
+    return this._serialize(async () => {
+      validateChatId(conversationId, 'conversation.id');
+      if (typeof text !== 'string' || !text || text.length > 100_000)
+        throw new AppError(400, 'INVALID_MESSAGE', '助手消息内容无效。');
+      if (!['completed', 'failed'].includes(status))
+        throw new AppError(400, 'INVALID_MESSAGE', '助手消息状态无效。');
+      const conversation = this._conversation(conversationId);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        const ordinal = this.db
+          .prepare(
+            'SELECT COALESCE(MAX(ordinal), -1) + 1 AS next FROM messages WHERE conversation_id = ?',
+          )
+          .get(conversationId).next;
+        let id;
+        do {
+          id = `assistant-${randomUUID()}`;
+        } while (this.db.prepare('SELECT id FROM messages WHERE id = ?').get(id));
+        this._insertMessage(
+          conversationId,
+          { id, role: 'assistant', text, attachments: [] },
+          ordinal,
+          'message',
+          timestamp,
+          status,
+        );
+        this.db
+          .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+          .run(timestamp, conversationId);
         return { conversation: this._conversation(conversationId), replayed: false };
       });
     });

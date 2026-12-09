@@ -6,6 +6,9 @@ import {
   DirectProviderStore,
   directChat,
   directChatStream,
+  responsesInput,
+  responsesTools,
+  toolCallsFromResponsesOutput,
   usageOf as normalizeUsage,
 } from './direct-providers.mjs';
 
@@ -935,27 +938,64 @@ export class EmbeddedMagpieManagement {
   }
 
   #chatInput(value) {
-    inputObject(value, ['model', 'messages']);
-    const messages = array(value.messages, { max: 50 }).map((message) => {
-      inputObject(message, ['role', 'content']);
-      const role = choice(message.role, ['system', 'user', 'assistant']);
+    inputObject(value, ['model', 'messages', 'tools']);
+    const cleanText = (content, { allowEmpty = false } = {}) => {
       if (
-        typeof message.content !== 'string' ||
-        !message.content ||
-        message.content.length > 32_000 ||
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(message.content)
+        typeof content !== 'string' ||
+        content.length > 64_000 ||
+        (!allowEmpty && !content) ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(content)
       )
         throw invalidInput();
-      const content = message.content;
-      return { role, content };
+      return content;
+    };
+    const messages = array(value.messages, { max: 200 }).map((message) => {
+      inputObject(message, ['role', 'content', 'toolCalls', 'toolCallId', 'name']);
+      const role = choice(message.role, ['system', 'user', 'assistant', 'tool']);
+      if (role === 'tool') {
+        return {
+          role,
+          toolCallId: text(message.toolCallId, { max: 256 }),
+          name: text(message.name ?? '', { max: 128, empty: true }),
+          content: cleanText(message.content),
+        };
+      }
+      if (message.toolCalls !== undefined) {
+        if (role !== 'assistant') throw invalidInput();
+        const toolCalls = array(message.toolCalls, { max: 16 }).map((call) => {
+          inputObject(call, ['id', 'name', 'arguments']);
+          if (!/^[A-Za-z0-9_-]{1,64}$/u.test(call.name ?? '')) throw invalidInput();
+          return {
+            id: text(call.id, { max: 256 }),
+            name: call.name,
+            arguments: cleanText(call.arguments ?? '{}', { allowEmpty: true }) || '{}',
+          };
+        });
+        return { role, content: cleanText(message.content ?? '', { allowEmpty: true }), toolCalls };
+      }
+      return { role, content: cleanText(message.content) };
     });
-    if (!messages.length || messages.at(-1).role !== 'user') throw invalidInput();
+    if (!messages.length || !['user', 'tool'].includes(messages.at(-1).role)) throw invalidInput();
     const model = value.model === undefined || value.model === '' ? null : modelID(value.model);
-    return { messages, model };
+    let tools = null;
+    if (value.tools !== undefined && value.tools !== null) {
+      tools = array(value.tools, { max: 64 }).map((tool) => {
+        inputObject(tool, ['name', 'description', 'parameters']);
+        if (!/^[A-Za-z0-9_-]{1,64}$/u.test(tool.name ?? '')) throw invalidInput();
+        if (!record(tool.parameters)) throw invalidInput();
+        return {
+          name: tool.name,
+          description: text(tool.description ?? '', { max: 2_000, empty: true }),
+          parameters: structuredClone(tool.parameters),
+        };
+      });
+      if (!tools.length) tools = null;
+    }
+    return { messages, model, tools };
   }
 
   async chatStream(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
-    const { messages, model } = this.#chatInput(value);
+    const { messages, model, tools } = this.#chatInput(value);
     const direct = await this.#directTarget(model);
     if (direct) {
       if (direct.entry.off)
@@ -964,19 +1004,27 @@ export class EmbeddedMagpieManagement {
         onDelta,
         onReasoning,
         signal,
+        tools,
       });
-      return { ...reply, model: `${direct.entry.id}/${direct.modelName}` };
+      return {
+        ...reply,
+        model: `${direct.entry.id}/${direct.modelName}`,
+        direct: true,
+        protocol: direct.entry.responses ? 'responses' : 'chat',
+      };
     }
     // Gateway fallback has no increment channel here: one delta at the
-    // end, while the app layer heartbeats so the UI shows 正在回复.
+    // end, while the app layer heartbeats so the UI shows 正在回复。
+    // Tools are still attempted through the gateway (see chat()); if the
+    // upstream rejects them the reply carries toolsFallback: true.
     const reply = await this.chat(value);
     if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
-    onDelta(reply.content);
+    if (reply.content) onDelta(reply.content);
     return reply;
   }
 
   async chat(value = {}) {
-    const { messages } = this.#chatInput(value);
+    const { messages, tools } = this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
     // straight to it. Only providers saved since direct config existed
@@ -985,8 +1033,15 @@ export class EmbeddedMagpieManagement {
     if (direct) {
       if (direct.entry.off)
         throw failure(409, 'MODEL_NOT_CONFIGURED', '该供应商已停用，请在路由页启用后重试。');
-      const reply = await directChat(direct.entry, direct.modelName, messages);
-      return { ...reply, model: `${direct.entry.id}/${direct.modelName}` };
+      const reply = await directChat(direct.entry, direct.modelName, messages, process.env, {
+        tools,
+      });
+      return {
+        ...reply,
+        model: `${direct.entry.id}/${direct.modelName}`,
+        direct: true,
+        protocol: direct.entry.responses ? 'responses' : 'chat',
+      };
     }
     await this.#ensureRunning();
     const generation = this.#generation;
@@ -1003,43 +1058,81 @@ export class EmbeddedMagpieManagement {
     }
     // Responses protocol end to end: chat-completions translation into a
     // responses-only upstream can hang; /v1/responses is the native path.
-    const body = await this.#request(
-      generation,
-      '/v1/responses',
-      {
-        method: 'POST',
-        body: {
-          model,
-          input: messages
-            .reduce((merged, message) => {
-              const last = merged.at(-1);
-              if (last?.role === message.role) last.content += `\n${message.content}`;
-              else merged.push({ ...message });
-              return merged;
-            }, [])
-            .map((message) => ({ role: message.role, content: message.content })),
+    // Tools ride along in responses format; if the gateway/upstream
+    // rejects them we retry once as plain chat and mark toolsFallback so
+    // the caller can surface it instead of pretending tools ran.
+    const gatewayCall = async (withTools) => {
+      const plain = withTools
+        ? messages
+        : messages.flatMap((message) => {
+            if (message.role === 'tool')
+              return [
+                {
+                  role: 'user',
+                  content: `[工具结果 ${message.name || 'tool'}] ${message.content.slice(0, 4_000)}`,
+                },
+              ];
+            if (message.toolCalls?.length)
+              return [
+                {
+                  role: 'assistant',
+                  content:
+                    message.content ||
+                    `[调用工具 ${message.toolCalls.map((call) => call.name).join('、')}]`,
+                },
+              ];
+            return [message];
+          });
+      const body = await this.#request(
+        generation,
+        '/v1/responses',
+        {
+          method: 'POST',
+          body: {
+            model,
+            input: responsesInput(plain),
+            ...(withTools ? { tools: responsesTools(tools), tool_choice: 'auto' } : {}),
+          },
+          timeoutMs: 240_000,
         },
-        timeoutMs: 240_000,
-      },
-      true,
-      { upstreamCode: true },
-    );
-    const content =
-      body?.output_text ??
-      (Array.isArray(body?.output)
-        ? body.output
-            .flatMap((item) => (Array.isArray(item?.content) ? item.content : []))
-            .filter((part) => typeof part?.text === 'string')
-            .map((part) => part.text)
-            .join('')
-        : body?.choices?.[0]?.message?.content);
-    if (typeof content !== 'string' || !content.trim())
-      throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
-    return {
-      model: typeof body.model === 'string' ? body.model : model,
-      content: content.slice(0, 100_000),
-      usage: normalizeUsage(body.usage),
+        true,
+        { upstreamCode: true },
+      );
+      const toolCalls = withTools ? toolCallsFromResponsesOutput(body?.output) : [];
+      const content =
+        body?.output_text ??
+        (Array.isArray(body?.output)
+          ? body.output
+              .filter((item) => item?.type === 'message' || !item?.type)
+              .flatMap((item) => (Array.isArray(item?.content) ? item.content : []))
+              .filter((part) => typeof part?.text === 'string')
+              .map((part) => part.text)
+              .join('')
+          : body?.choices?.[0]?.message?.content);
+      if ((typeof content !== 'string' || !content.trim()) && toolCalls.length === 0)
+        throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+      return {
+        model: typeof body.model === 'string' ? body.model : model,
+        content: typeof content === 'string' ? content.slice(0, 100_000) : '',
+        usage: normalizeUsage(body.usage),
+        toolCalls,
+        direct: false,
+        protocol: 'gateway',
+      };
     };
+    if (!tools) return gatewayCall(false);
+    try {
+      return await gatewayCall(true);
+    } catch (error) {
+      if (
+        ['MAGPIE_NOT_RUNNING', 'MODEL_NOT_CONFIGURED', 'MAGPIE_MANAGEMENT_CLOSED'].includes(
+          error?.code,
+        )
+      )
+        throw error;
+      const reply = await gatewayCall(false);
+      return { ...reply, toolsFallback: true };
+    }
   }
   async usage(value = {}) {
     const { period, tz } = usageOptions(value);

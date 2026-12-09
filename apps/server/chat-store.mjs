@@ -444,6 +444,36 @@ export class ChatStore {
       );
   }
 
+  _toolSteps(messageId) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`tool_steps:${messageId}`);
+    if (!row) return undefined;
+    try {
+      const steps = JSON.parse(row.value);
+      if (!Array.isArray(steps)) return undefined;
+      const clean = steps
+        .filter(
+          (step) =>
+            step &&
+            typeof step.name === 'string' &&
+            ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status) &&
+            Number.isFinite(step.durationMs) &&
+            typeof step.summary === 'string',
+        )
+        .slice(0, 32)
+        .map((step) => ({
+          name: step.name.slice(0, 128),
+          status: step.status,
+          durationMs: Math.round(step.durationMs),
+          summary: step.summary.slice(0, 300),
+        }));
+      return clean.length ? clean : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   _conversation(id) {
     const row = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
     if (!row) throw new AppError(404, 'CONVERSATION_NOT_FOUND', '未找到该会话。');
@@ -454,11 +484,13 @@ export class ChatStore {
         const attachments = JSON.parse(entry.attachments_json);
         if (!Array.isArray(attachments))
           throw databaseInvalid(new Error('stored attachments must be an array'));
+        const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
         return {
           id: entry.id,
           role: entry.role,
           text: entry.text,
           ...(attachments.length ? { attachments } : {}),
+          ...(toolSteps ? { toolSteps } : {}),
           status: entry.status,
           kind: entry.kind,
           createdAt: entry.created_at,
@@ -674,7 +706,7 @@ export class ChatStore {
     });
   }
 
-  appendAssistantMessage(conversationId, { text, status = 'completed' } = {}) {
+  appendAssistantMessage(conversationId, { text, status = 'completed', toolSteps } = {}) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
       if (typeof text !== 'string' || !text || text.length > 100_000)
@@ -702,6 +734,23 @@ export class ChatStore {
           timestamp,
           status,
         );
+        // Tool step summaries live in chat_metadata keyed by message id:
+        // no messages-table schema change, old databases keep working.
+        if (Array.isArray(toolSteps) && toolSteps.length) {
+          const clean = toolSteps.slice(0, 32).map((step) => ({
+            name: String(step?.name ?? 'tool').slice(0, 128),
+            status: ['succeeded', 'failed', 'denied', 'timeout'].includes(step?.status)
+              ? step.status
+              : 'failed',
+            durationMs: Number.isFinite(step?.durationMs) ? Math.round(step.durationMs) : 0,
+            summary: String(step?.summary ?? '').slice(0, 300),
+          }));
+          this.db
+            .prepare(
+              'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+            )
+            .run(`tool_steps:${id}`, JSON.stringify(clean));
+        }
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
@@ -742,6 +791,8 @@ export class ChatStore {
   }
 
   _deleteConversationRows(id) {
+    for (const row of this.db.prepare('SELECT id FROM messages WHERE conversation_id = ?').all(id))
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${row.id}`);
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     // Migration records reference conversation ids; keep them consistent so

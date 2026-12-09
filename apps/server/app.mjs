@@ -18,6 +18,8 @@ import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/ch
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
 import { APP_VERSION } from '../core/version.mjs';
+import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
+import { argumentsSummary } from '../core/tool-settings.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -383,6 +385,7 @@ export async function createApp(options = {}) {
       restartService,
     });
   const serveStatic = staticHandler(staticDirectory);
+  const approvals = new ApprovalRegistry();
   const app = http.createServer(
     { requestTimeout: 300_000, headersTimeout: 15_000 },
     async (request, response) => {
@@ -558,14 +561,64 @@ export async function createApp(options = {}) {
         } else if (pathname === '/api/mcp/connections') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, { connections: capabilities.mcp.listConnections() });
+        } else if (pathname === '/api/tools/settings') {
+          allowMethod(request, response, ['GET', 'PUT']);
+          if (request.method === 'GET')
+            sendJson(response, 200, await capabilities.getToolSettings());
+          else {
+            requireMutationHeaders(request);
+            sendJson(
+              response,
+              200,
+              await capabilities.updateToolSettings(await readJson(request, bodyLimit)),
+            );
+          }
+        } else if (pathname === '/api/tools/logs') {
+          allowMethod(request, response, ['GET']);
+          const limitParam = new URL(request.url, origin).searchParams.get('limit');
+          const limit = limitParam === null ? 100 : Number(limitParam);
+          if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+            throw new AppError(400, 'INVALID_LOG_LIMIT', 'limit 请填写 1–200 的整数。');
+          sendJson(response, 200, { logs: await capabilities.listToolLogs(limit) });
+        } else if (/^\/api\/tool-approvals\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['decision'], '工具审批请求');
+          if (!['approve', 'deny'].includes(payload.decision))
+            throw new AppError(
+              400,
+              'INVALID_APPROVAL_DECISION',
+              "decision 仅接受 'approve' 或 'deny'。",
+            );
+          const approvalId = pathname.split('/')[3];
+          if (!approvals.decide(approvalId, payload.decision))
+            throw new AppError(404, 'APPROVAL_NOT_FOUND', '该审批不存在、已处理或已超时。');
+          sendJson(response, 200, { approvalId, decision: payload.decision });
         } else if (pathname === '/api/tool-calls') {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
-          sendJson(
-            response,
-            200,
-            await capabilities.runtime.invoke(await readJson(request, bodyLimit)),
-          );
+          const payload = await readJson(request, bodyLimit);
+          const startedAt = Date.now();
+          const result = await capabilities.runtime.invoke(payload);
+          await capabilities.recordToolLog({
+            conversationId: payload.conversationId,
+            tool:
+              payload.tool?.kind === 'mcp'
+                ? payload.tool.remoteName
+                : (payload.tool?.toolId ?? 'unknown'),
+            kind: payload.tool?.kind ?? 'builtin',
+            status:
+              result.state === 'succeeded'
+                ? result.result?.value?.timedOut
+                  ? 'timeout'
+                  : 'succeeded'
+                : 'failed',
+            durationMs: Date.now() - startedAt,
+            argumentsSummary: argumentsSummary(payload.arguments ?? {}),
+            summary: result.error?.message ?? result.state,
+          });
+          sendJson(response, 200, result);
         } else if (/^\/api\/tool-calls\/[^/]+\/cancel$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
@@ -722,7 +775,7 @@ export async function createApp(options = {}) {
             const controller = new AbortController();
             let partial = '';
             let finished = false;
-            const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 10_000);
+            const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 5_000);
             response.on('close', () => {
               if (!finished) controller.abort();
             });
@@ -733,37 +786,37 @@ export async function createApp(options = {}) {
                 typeof payload.model === 'string' && payload.model
                   ? payload.model
                   : process.env.MAIGENT_MODEL;
-              const chatInput = {
-                ...(selectedModel ? { model: selectedModel } : {}),
-                messages: history,
-              };
               startedAt = Date.now();
-              // TTFT: send -> first streamed token (reasoning or text).
+              // TTFT: send -> first streamed token (reasoning or text),
+              // first model round only.
               const markFirstDelta = () => {
                 if (firstDeltaAt === null) firstDeltaAt = Date.now();
               };
-              const reply =
-                typeof modelGateway.chatStream === 'function'
-                  ? await modelGateway.chatStream(chatInput, {
-                      signal: controller.signal,
-                      onDelta: (text) => {
-                        markFirstDelta();
-                        partial += text;
-                        sendEvent('delta', { text });
-                      },
-                      onReasoning: (text) => {
-                        markFirstDelta();
-                        sendEvent('reasoning', { text });
-                      },
-                    })
-                  : await modelGateway.chat(chatInput).then((result) => {
-                      markFirstDelta();
-                      partial = result.content;
-                      sendEvent('delta', { text: result.content });
-                      return result;
-                    });
+              const reply = await runAgentLoop({
+                modelGateway,
+                capabilities,
+                approvals,
+                conversationId: id,
+                history,
+                model: selectedModel,
+                toolsEnabled: payload.toolsEnabled,
+                signal: controller.signal,
+                sendEvent,
+                onDelta: (text) => {
+                  markFirstDelta();
+                  partial += text;
+                  sendEvent('delta', { text });
+                },
+                onReasoning: (text) => {
+                  markFirstDelta();
+                  sendEvent('reasoning', { text });
+                },
+              });
               finished = true;
-              const result = await chatStore.appendAssistantMessage(id, { text: reply.content });
+              const result = await chatStore.appendAssistantMessage(id, {
+                text: reply.content,
+                toolSteps: reply.toolStepDetails,
+              });
               sendEvent('done', {
                 conversation: result.conversation,
                 replayed: saved.replayed,
@@ -771,10 +824,18 @@ export async function createApp(options = {}) {
                 usage: reply.usage ?? null,
                 durationMs: Date.now() - startedAt,
                 ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
+                toolSteps: reply.toolSteps,
+                toolMs: reply.toolMs,
+                toolStepDetails: reply.toolStepDetails,
+                toolsFallback: reply.toolsFallback,
               });
             } catch (error) {
               finished = true;
               const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
+              const generated =
+                typeof error?.partialContent === 'string' && error.partialContent
+                  ? error.partialContent
+                  : partial;
               const modelError = {
                 code: stopped
                   ? 'MODEL_STREAM_STOPPED'
@@ -787,21 +848,28 @@ export async function createApp(options = {}) {
                     ? error.message.slice(0, 500)
                     : '模型调用失败。',
               };
+              // Keep already-generated text when stopped, or when tool
+              // steps already ran before a later round failed.
+              const keepPartial = generated.trim() && (stopped || (error?.toolSteps ?? 0) > 0);
               try {
                 const result = await chatStore.appendAssistantMessage(id, {
-                  text:
-                    stopped && partial.trim()
-                      ? `${partial}\n\n[已停止生成]`
-                      : `模型调用失败（${modelError.code}）：${modelError.message}`,
-                  status: stopped && partial.trim() ? 'completed' : 'failed',
+                  text: keepPartial
+                    ? `${generated}\n\n[${stopped ? '已停止生成' : `生成中断：${modelError.message}`}]`
+                    : `模型调用失败（${modelError.code}）：${modelError.message}`,
+                  status: keepPartial ? 'completed' : 'failed',
+                  toolSteps: error?.toolStepDetails ?? [],
                 });
-                sendEvent(stopped && partial.trim() ? 'done' : 'error', {
+                sendEvent(keepPartial ? 'done' : 'error', {
                   conversation: result.conversation,
                   replayed: saved.replayed,
                   modelError,
                   stopped,
                   durationMs: Date.now() - startedAt,
                   ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
+                  toolSteps: error?.toolSteps ?? 0,
+                  toolMs: error?.toolMs ?? 0,
+                  toolStepDetails: error?.toolStepDetails ?? [],
+                  usage: error?.usage ?? null,
                 });
               } catch {
                 sendEvent('error', { modelError, stopped });
@@ -890,7 +958,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

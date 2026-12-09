@@ -1,0 +1,535 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { mkdtemp, mkdir, rm, writeFile, readFile, stat, symlink } from 'node:fs/promises';
+import { createApp } from '../apps/server/app.mjs';
+import { directChat, directChatStream } from '../apps/server/direct-providers.mjs';
+import { EmbeddedMagpieManagement } from '../apps/server/magpie-management.mjs';
+import { ROOT_CONVERSATION_ID } from '../apps/shared/chat-contract.mjs';
+
+const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+const sse = (events) =>
+  events
+    .map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`)
+    .join('');
+
+// Fake upstream + app whose gateway stub mirrors EmbeddedMagpieManagement's
+// direct path (directChatStream with tools), so the whole loop is exercised
+// without a real key.
+async function fixture(t, { protocol = 'responses', handler, capabilityOptions } = {}) {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-agent-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const requests = [];
+  const upstream = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      requests.push(parsed);
+      const reply = handler(parsed, requests.length);
+      if (typeof reply === 'string') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(reply);
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(reply));
+      }
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const entry = {
+    id: 'fake',
+    ...(protocol === 'responses' ? { responses: base } : { chat: base }),
+    key: 'sk-test',
+    headers: {},
+    models: ['m1'],
+  };
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    capabilityOptions,
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async (value) =>
+        directChat(entry, 'm1', value.messages, process.env, { tools: value.tools }),
+      chatStream: async (value, options) =>
+        directChatStream(entry, 'm1', value.messages, { ...options, tools: value.tools }),
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    upstream.close();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  return {
+    url,
+    rootDirectory,
+    dataDirectory,
+    requests,
+    app,
+    async api(method, pathname, body, extraHeaders = {}) {
+      const response = await fetch(`${url}${pathname}`, {
+        method,
+        headers: { ...headers, ...extraHeaders },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: await response.json().catch(() => null) };
+    },
+    async sendStream(payload, onEvent) {
+      const response = await fetch(
+        `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+        { method: 'POST', headers, body: JSON.stringify(payload) },
+      );
+      assert.equal(response.status, 201);
+      const events = [];
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const dispatch = async (raw) => {
+        const event = /^event: (.+)$/m.exec(raw)?.[1];
+        const data = /^data: (.+)$/m.exec(raw)?.[1];
+        if (!event || !data) return;
+        const parsed = { event, data: JSON.parse(data) };
+        events.push(parsed);
+        await onEvent?.(parsed);
+      };
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        let boundary;
+        while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+          await dispatch(buffer.slice(0, boundary));
+          buffer = buffer.slice(boundary + 2);
+        }
+      }
+      if (buffer.trim()) await dispatch(buffer);
+      return events;
+    },
+  };
+}
+
+const doneOf = (events) => events.find((entry) => entry.event === 'done')?.data;
+const responsesToolCall = (name, args, callId = 'call_1') =>
+  sse([
+    {
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { id: 'item_1', type: 'function_call', call_id: callId, name, arguments: '' },
+    },
+    {
+      type: 'response.function_call_arguments.delta',
+      item_id: 'item_1',
+      delta: JSON.stringify(args).slice(0, 8),
+    },
+    {
+      type: 'response.function_call_arguments.delta',
+      item_id: 'item_1',
+      delta: JSON.stringify(args).slice(8),
+    },
+    {
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: {
+        id: 'item_1',
+        type: 'function_call',
+        call_id: callId,
+        name,
+        arguments: JSON.stringify(args),
+      },
+    },
+    {
+      type: 'response.completed',
+      response: { model: 'm1', usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } },
+    },
+  ]);
+const responsesText = (text) =>
+  sse([
+    { type: 'response.output_text.delta', delta: text },
+    {
+      type: 'response.completed',
+      response: { model: 'm1', usage: { input_tokens: 20, output_tokens: 7, total_tokens: 27 } },
+    },
+  ]);
+
+test('responses 工具往返：分片参数累积、执行、function_call_output 回填、用量累加', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      count === 1
+        ? responsesToolCall('file_read', { path: 'hello.txt' })
+        : responsesText('文件内容已读到'),
+  });
+  await writeFile(path.join(f.rootDirectory, 'hello.txt'), '你好，工具世界');
+  const events = await f.sendStream({ id: 'msg-r1', text: '读一下 hello.txt' });
+  const done = doneOf(events);
+  assert.ok(done, JSON.stringify(events));
+  assert.equal(done.conversation.messages.at(-1).text, '文件内容已读到');
+  assert.equal(done.toolSteps, 1);
+  assert.equal(typeof done.toolMs, 'number');
+  assert.equal(done.usage.totalTokens, 42, 'usage accumulates across rounds');
+  assert.equal(done.usage.promptTokens, 30);
+  const toolCall = events.find((entry) => entry.event === 'tool_call');
+  assert.equal(toolCall.data.name, 'file_read');
+  assert.equal(toolCall.data.risk, 'read');
+  assert.equal(toolCall.data.status, 'running');
+  const toolResult = events.find((entry) => entry.event === 'tool_result');
+  assert.equal(toolResult.data.status, 'succeeded');
+  // Request 1 carried responses-format tools; request 2 replayed the call + output.
+  assert.ok(
+    f.requests[0].tools.some((tool) => tool.type === 'function' && tool.name === 'file_read'),
+  );
+  const input = f.requests[1].input;
+  assert.ok(input.some((item) => item.type === 'function_call' && item.call_id === 'call_1'));
+  const output = input.find((item) => item.type === 'function_call_output');
+  assert.match(output.output, /你好，工具世界/);
+  // Step summary persisted as message metadata (no schema change).
+  const assistant = done.conversation.messages.at(-1);
+  assert.equal(assistant.toolSteps[0].name, 'file_read');
+  assert.equal(assistant.toolSteps[0].status, 'succeeded');
+  // Catalog reflects the loop and the new tools.
+  const catalog = await f.api('GET', '/api/capabilities');
+  assert.equal(catalog.body.agentLoopConnected, true);
+  const byName = Object.fromEntries(catalog.body.tools.map((tool) => [tool.name, tool]));
+  assert.equal(byName.file_read.risk, 'read');
+  assert.equal(byName.file_write.risk, 'write');
+  assert.equal(byName.shell_exec.risk, 'execute');
+  assert.equal(byName.file_read.kind, 'builtin');
+  assert.equal(byName.skill.kind, 'skill');
+  assert.equal(byName.file_read.enabled, true);
+  assert.ok(byName.file_read.inputSchema.properties.path);
+  assert.ok(catalog.body.skills.skills.length >= 1);
+});
+
+test('chat 工具往返：delta.tool_calls 分片、role=tool 回填', async (t) => {
+  const f = await fixture(t, {
+    protocol: 'chat',
+    handler: (body, count) => {
+      if (count === 1) {
+        return sse([
+          {
+            model: 'm1',
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_c1',
+                      type: 'function',
+                      function: { name: 'file_list', arguments: '{"pa' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            model: 'm1',
+            choices: [
+              { delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"."}' } }] } },
+            ],
+          },
+          '[DONE]',
+        ]);
+      }
+      return sse([
+        { model: 'm1', choices: [{ delta: { content: '目录已列出' } }] },
+        {
+          model: 'm1',
+          choices: [],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+        },
+        '[DONE]',
+      ]);
+    },
+  });
+  await writeFile(path.join(f.rootDirectory, 'a.txt'), 'a');
+  const events = await f.sendStream({ id: 'msg-c1', text: '列目录' });
+  const done = doneOf(events);
+  assert.equal(done.conversation.messages.at(-1).text, '目录已列出');
+  assert.equal(done.toolSteps, 1);
+  assert.ok(
+    f.requests[0].tools.some(
+      (tool) => tool.type === 'function' && tool.function.name === 'file_list',
+    ),
+    'chat-format tools',
+  );
+  const messages = f.requests[1].messages;
+  const assistant = messages.find((message) => message.tool_calls);
+  assert.equal(assistant.tool_calls[0].function.name, 'file_list');
+  const toolMessage = messages.find((message) => message.role === 'tool');
+  assert.equal(toolMessage.tool_call_id, 'call_c1');
+  assert.match(toolMessage.content, /a\.txt/);
+});
+
+test('审批：ask 模式拒绝后回模型继续；批准后真正执行；超时默认拒绝', async (t) => {
+  let round = 0;
+  const f = await fixture(t, {
+    capabilityOptions: { approvalTimeoutMs: 400 },
+    handler: () => {
+      round += 1;
+      if (round === 1) return responsesToolCall('file_write', { path: 'denied.txt', content: 'x' });
+      if (round === 2) return responsesText('好的，不写了');
+      if (round === 3)
+        return responsesToolCall(
+          'file_write',
+          { path: 'approved.txt', content: '写好了' },
+          'call_2',
+        );
+      if (round === 4) return responsesText('已写入');
+      if (round === 5)
+        return responsesToolCall('file_write', { path: 'timeout.txt', content: 'x' }, 'call_3');
+      return responsesText('超时未写');
+    },
+  });
+  // Deny.
+  const denied = await f.sendStream({ id: 'msg-a1', text: '写文件' }, async ({ event, data }) => {
+    if (event === 'approval_request') {
+      assert.equal(data.name, 'file_write');
+      assert.equal(data.risk, 'write');
+      assert.equal(data.arguments.path, 'denied.txt');
+      assert.ok(data.expiresAt);
+      const result = await f.api('POST', `/api/tool-approvals/${data.approvalId}`, {
+        decision: 'deny',
+      });
+      assert.equal(result.status, 200);
+    }
+  });
+  assert.equal(doneOf(denied).conversation.messages.at(-1).text, '好的，不写了');
+  assert.equal(denied.find((e) => e.event === 'tool_call').data.status, 'awaiting_approval');
+  assert.equal(denied.find((e) => e.event === 'tool_result').data.status, 'denied');
+  assert.match(
+    f.requests[1].input.find((item) => item.type === 'function_call_output').output,
+    /TOOL_DENIED/,
+  );
+  await assert.rejects(readFile(path.join(f.rootDirectory, 'denied.txt')));
+  // Approve.
+  const approved = await f.sendStream({ id: 'msg-a2', text: '再写' }, async ({ event, data }) => {
+    if (event === 'approval_request')
+      await f.api('POST', `/api/tool-approvals/${data.approvalId}`, { decision: 'approve' });
+  });
+  assert.equal(doneOf(approved).conversation.messages.at(-1).text, '已写入');
+  assert.equal(await readFile(path.join(f.rootDirectory, 'approved.txt'), 'utf8'), '写好了');
+  // Timeout (no decision within 400ms) -> denied, loop continues.
+  const timedOut = await f.sendStream({ id: 'msg-a3', text: '再写一次' });
+  assert.equal(doneOf(timedOut).conversation.messages.at(-1).text, '超时未写');
+  assert.equal(timedOut.find((e) => e.event === 'tool_result').data.status, 'denied');
+  await assert.rejects(readFile(path.join(f.rootDirectory, 'timeout.txt')));
+  // Unknown approval id -> 404; bad decision -> 400.
+  assert.equal(
+    (await f.api('POST', '/api/tool-approvals/approval-nope', { decision: 'approve' })).status,
+    404,
+  );
+});
+
+test('步数上限：超限停并提示，已生成内容落库', async (t) => {
+  const f = await fixture(t, {
+    capabilityOptions: { maxToolSteps: 3 },
+    handler: (body, count) => responsesToolCall('file_list', { path: '.' }, `call_${count}`),
+  });
+  const events = await f.sendStream({ id: 'msg-s1', text: '一直列目录' });
+  const done = doneOf(events);
+  assert.equal(done.toolSteps, 3, 'three tool rounds execute, the fourth call is refused');
+  assert.match(done.conversation.messages.at(-1).text, /步数上限（3 步）/);
+  assert.equal(f.requests.length, 4);
+});
+
+test('路径穿越防护：../ 与 symlink 逃逸都被拒绝', async (t) => {
+  const f = await fixture(t, { handler: () => responsesText('unused') });
+  await writeFile(path.join(path.dirname(f.rootDirectory), 'secret.txt'), 'outside');
+  await symlink(
+    path.join(path.dirname(f.rootDirectory), 'secret.txt'),
+    path.join(f.rootDirectory, 'link.txt'),
+  );
+  const call = (callId, toolId, args) =>
+    f.api('POST', '/api/tool-calls', {
+      callId,
+      conversationId: ROOT_CONVERSATION_ID,
+      tool: { kind: 'builtin', toolId },
+      arguments: args,
+    });
+  const traversal = await call('call-trav', 'file.read', { path: '../secret.txt' });
+  assert.equal(traversal.body.state, 'failed');
+  assert.equal(traversal.body.error.code, 'PATH_OUTSIDE_PROJECT');
+  const absolute = await call('call-abs', 'file.read', { path: '/etc/passwd' });
+  assert.equal(absolute.body.state, 'failed');
+  const link = await call('call-link', 'file.read', { path: 'link.txt' });
+  assert.equal(link.body.state, 'failed');
+  assert.equal(link.body.error.code, 'PATH_OUTSIDE_PROJECT');
+  const writeEscape = await call('call-wesc', 'file.write', { path: '../evil.txt', content: 'x' });
+  assert.equal(writeEscape.body.state, 'failed');
+  await assert.rejects(readFile(path.join(path.dirname(f.rootDirectory), 'evil.txt')));
+});
+
+test('命令超时：tool_result 为 timeout 并回模型继续', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      count === 1
+        ? responsesToolCall('shell_exec', { command: 'sleep 5', timeoutMs: 300 })
+        : responsesText('命令超时了'),
+  });
+  await f.api('PUT', '/api/tools/settings', { approvalMode: 'auto' });
+  const started = Date.now();
+  const events = await f.sendStream({ id: 'msg-t1', text: '跑个慢命令' });
+  assert.ok(Date.now() - started < 4000, 'did not wait for sleep 5');
+  assert.equal(events.find((e) => e.event === 'tool_result').data.status, 'timeout');
+  assert.equal(doneOf(events).conversation.messages.at(-1).text, '命令超时了');
+  assert.match(
+    f.requests[1].input.find((item) => item.type === 'function_call_output').output,
+    /timedOut":true/,
+  );
+});
+
+test('toolsEnabled=false 不带 tools 纯聊天', async (t) => {
+  const f = await fixture(t, { handler: () => responsesText('纯聊天回复') });
+  const events = await f.sendStream({ id: 'msg-p1', text: '你好', toolsEnabled: false });
+  assert.equal(doneOf(events).conversation.messages.at(-1).text, '纯聊天回复');
+  assert.equal(doneOf(events).toolSteps, 0);
+  assert.equal(f.requests[0].tools, undefined);
+});
+
+test('工具设置：持久化、0600、校验与同源头', async (t) => {
+  const f = await fixture(t, { handler: () => responsesText('好') });
+  const initial = await f.api('GET', '/api/tools/settings');
+  assert.equal(initial.body.approvalMode, 'ask');
+  assert.equal(initial.body.toolsEnabledDefault, true);
+  assert.equal(initial.body.tools.file_write.enabled, true);
+  const updated = await f.api('PUT', '/api/tools/settings', {
+    approvalMode: 'deny',
+    toolsEnabledDefault: false,
+    tools: { file_write: { enabled: false } },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.approvalMode, 'deny');
+  assert.equal(updated.body.tools.file_write.enabled, false);
+  assert.equal((await stat(path.join(f.dataDirectory, 'tool-settings.json'))).mode & 0o777, 0o600);
+  assert.equal((await f.api('PUT', '/api/tools/settings', { approvalMode: 'maybe' })).status, 400);
+  const noHeader = await fetch(`${f.url}/api/tools/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ approvalMode: 'auto' }),
+  });
+  assert.equal(noHeader.status, 403);
+  // Persisted across a fresh app instance on the same data directory.
+  await f.app.shutdown();
+  const app2 = await createApp({
+    rootDirectory: f.rootDirectory,
+    dataDirectory: f.dataDirectory,
+    staticDirectory: path.join(f.rootDirectory, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async () => ({ model: 'fake/m1', content: '好' }),
+    },
+  });
+  await new Promise((resolve) => app2.listen(0, '127.0.0.1', resolve));
+  t.after(() => app2.shutdown());
+  const url2 = `http://127.0.0.1:${app2.address().port}`;
+  const settings = await (await fetch(`${url2}/api/tools/settings`)).json();
+  assert.equal(settings.approvalMode, 'deny');
+  assert.equal(settings.toolsEnabledDefault, false);
+  assert.equal(settings.tools.file_write.enabled, false);
+  const catalog = await (await fetch(`${url2}/api/capabilities`)).json();
+  assert.equal(catalog.tools.find((tool) => tool.name === 'file_write').enabled, false);
+  assert.equal(catalog.approvalMode, 'deny');
+});
+
+test('工具日志：脱敏摘要，不记密钥与文件内容', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      count === 1
+        ? responsesToolCall('shell_exec', { command: 'echo sk-1234567890abcdefXYZ' })
+        : responsesText('完成'),
+  });
+  await f.api('PUT', '/api/tools/settings', { approvalMode: 'auto' });
+  await f.sendStream({ id: 'msg-l1', text: '跑命令' });
+  await f.api('POST', '/api/tool-calls', {
+    callId: 'call-log-write',
+    conversationId: ROOT_CONVERSATION_ID,
+    tool: { kind: 'builtin', toolId: 'file.write' },
+    arguments: { path: 'note.txt', content: '绝密内容 sk-abcdefghijklmnop' },
+  });
+  const logs = await f.api('GET', '/api/tools/logs');
+  assert.equal(logs.status, 200);
+  const serialized = JSON.stringify(logs.body);
+  assert.equal(serialized.includes('sk-1234567890abcdefXYZ'), false);
+  assert.equal(serialized.includes('绝密内容'), false);
+  assert.match(serialized, /<redacted>/);
+  const shellLog = logs.body.logs.find((log) => log.tool === 'shell_exec');
+  assert.equal(shellLog.status, 'succeeded');
+  assert.equal(shellLog.conversationId, ROOT_CONVERSATION_ID);
+  assert.equal(typeof shellLog.durationMs, 'number');
+  assert.ok(shellLog.at);
+  assert.equal((await stat(path.join(f.dataDirectory, 'tool-logs.json'))).mode & 0o777, 0o600);
+});
+
+test('网关回退：带工具被拒时明确回退纯聊天；支持时解析 function_call', async (t) => {
+  const makeManagement = (gatewayRequest) =>
+    new EmbeddedMagpieManagement({
+      runtime: {
+        start: async () => {},
+        stop: async () => {},
+        close: async () => {},
+        status: () => ({ state: 'running', address: 'http://127.0.0.1:1' }),
+        request: async () => ({}),
+        gatewayRequest,
+      },
+    });
+  const tools = [
+    { name: 'file_read', description: 'read', parameters: { type: 'object', properties: {} } },
+  ];
+  // Upstream rejects tools -> retry plain, marked.
+  const bodies = [];
+  const rejecting = makeManagement(async (requestPath, options) => {
+    bodies.push(options.body);
+    if (options.body.tools) {
+      const error = new Error('tools unsupported');
+      error.code = 'invalid_request';
+      error.status = 400;
+      throw error;
+    }
+    return { model: 'p/one', output_text: '纯聊天回复', usage: { total_tokens: 3 } };
+  });
+  const fallback = await rejecting.chat({
+    model: 'p/one',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools,
+  });
+  assert.equal(fallback.content, '纯聊天回复');
+  assert.equal(fallback.toolsFallback, true);
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].tools, undefined);
+  await rejecting.close();
+  // Gateway supports tools -> function_call parsed, empty text allowed.
+  const supporting = makeManagement(async () => ({
+    model: 'p/one',
+    output: [
+      {
+        type: 'function_call',
+        call_id: 'call_g1',
+        name: 'file_read',
+        arguments: '{"path":"a.txt"}',
+      },
+    ],
+    usage: { total_tokens: 5 },
+  }));
+  const withTools = await supporting.chat({
+    model: 'p/one',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools,
+  });
+  assert.equal(withTools.toolCalls[0].name, 'file_read');
+  assert.equal(withTools.toolsFallback, undefined);
+  await supporting.close();
+});

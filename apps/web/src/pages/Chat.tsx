@@ -2,8 +2,10 @@ import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'rea
 import {
   AlertTriangle,
   ArrowUp,
+  Ban,
   Check,
   ChevronDown,
+  Clock,
   FileText,
   Folder,
   Gauge,
@@ -15,13 +17,24 @@ import {
   Server,
   ShieldCheck,
   Smartphone,
+  ShieldAlert,
   Sparkles,
+  Wrench,
   X,
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
-import type { ChatMessage, Conversation, Project } from '../domain/types';
+import type { ChatMessage, Conversation, Project, ToolStepSummary } from '../domain/types';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
-import type { UsageStats } from '../useConversations';
+import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
+import {
+  RISK_LABEL,
+  RISK_TONE,
+  TOOL_STEP_STATUS_LABEL,
+  formatToolDuration,
+  loadToolSettings,
+  storedToolsEnabled,
+  storeToolsEnabled,
+} from '../tools-runtime';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
@@ -51,6 +64,170 @@ export function formatDurationMs(ms: number) {
 }
 const formatCount = (value: number) => Math.round(value).toLocaleString('en-US');
 
+export interface DisplayToolStep {
+  name: string;
+  status: string;
+  durationMs?: number;
+  summary?: string;
+  argumentsSummary?: string;
+  risk?: 'read' | 'write' | 'execute';
+}
+
+function ToolStepIcon({ status }: { status: string }) {
+  if (status === 'running') return <span className="tool-step-spinner" aria-hidden="true" />;
+  if (status === 'awaiting_approval') return <Clock size={13} aria-hidden="true" />;
+  if (status === 'succeeded') return <Check size={13} aria-hidden="true" />;
+  if (status === 'denied') return <Ban size={13} aria-hidden="true" />;
+  return <X size={13} aria-hidden="true" />;
+}
+
+/** Collapsible tool-process area (turn-process style), shared by the
+ * live stream and persisted history steps. */
+export function ToolStepsDetails({
+  steps,
+  live = false,
+}: {
+  steps: DisplayToolStep[];
+  live?: boolean;
+}) {
+  const [open, setOpen] = useState(live);
+  if (!steps.length) return null;
+  const running = steps.some(
+    (step) => step.status === 'running' || step.status === 'awaiting_approval',
+  );
+  const failed = steps.some((step) => ['failed', 'denied', 'timeout'].includes(step.status));
+  return (
+    <div className="turn-process tool-steps" data-state={running ? 'running' : 'done'}>
+      <button
+        type="button"
+        className="tool-steps-summary"
+        aria-expanded={open}
+        aria-label={`工具调用 ${steps.length} 步`}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Wrench size={12} aria-hidden="true" />
+        {running ? '正在调用工具…' : `工具调用 · ${steps.length} 步`}
+        {failed && !running ? <span className="tool-steps-failed-note">含失败/拒绝</span> : null}
+        <ChevronDown
+          size={12}
+          className={open ? 'tool-steps-chevron open' : 'tool-steps-chevron'}
+        />
+      </button>
+      {open && (
+        <ol className="tool-step-list">
+          {steps.map((step, index) => (
+            <li
+              key={`${step.name}-${index}`}
+              className={`tool-step tool-step-${step.status}`}
+              data-status={step.status}
+            >
+              <span className="tool-step-icon">
+                <ToolStepIcon status={step.status} />
+              </span>
+              <span className="tool-step-body">
+                <span className="tool-step-head">
+                  <span className="tool-step-name monospace">{step.name}</span>
+                  {step.risk && <Badge tone={RISK_TONE[step.risk]}>{RISK_LABEL[step.risk]}</Badge>}
+                  <span className="tool-step-status">
+                    {TOOL_STEP_STATUS_LABEL[step.status] ?? step.status}
+                  </span>
+                  {step.durationMs != null && (
+                    <span className="tool-step-duration">
+                      {formatToolDuration(step.durationMs)}
+                    </span>
+                  )}
+                </span>
+                {step.argumentsSummary && (
+                  <span className="tool-step-args monospace">{step.argumentsSummary}</span>
+                )}
+                {step.summary && <span className="tool-step-result">{step.summary}</span>}
+              </span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+export function ApprovalCard({
+  approval,
+  onDecide,
+}: {
+  approval: PendingApproval;
+  onDecide: (approvalId: string, decision: 'approve' | 'deny') => void;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const settled = !!approval.decision;
+  useEffect(() => {
+    if (settled) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [settled]);
+  const expiresAt = Date.parse(approval.expiresAt);
+  const remainingMs = Number.isNaN(expiresAt) ? null : expiresAt - now;
+  const expired = !settled && remainingMs != null && remainingMs <= 0;
+  const disabled = settled || !!approval.deciding || expired;
+  return (
+    <div className="approval-card" role="alertdialog" aria-label={`工具审批 ${approval.name}`}>
+      <div className="approval-card-head">
+        <ShieldAlert size={16} aria-hidden="true" />
+        <strong>
+          请求执行工具 <span className="monospace">{approval.name}</span>
+        </strong>
+        <Badge tone={RISK_TONE[approval.risk]}>{RISK_LABEL[approval.risk]}</Badge>
+      </div>
+      {approval.summary && <p className="approval-summary monospace">{approval.summary}</p>}
+      <pre className="approval-arguments monospace" aria-label="工具参数">
+        {JSON.stringify(approval.arguments ?? {}, null, 2)}
+      </pre>
+      <p className="approval-note">
+        {approval.risk === 'execute'
+          ? '命令不是沙箱，会以当前用户权限在本机运行。'
+          : '批准后才会真正执行；拒绝或超时都不会执行。'}
+        {!settled && remainingMs != null && !expired
+          ? ` ${Math.ceil(remainingMs / 1000)} 秒后自动拒绝。`
+          : ''}
+      </p>
+      {approval.error && (
+        <p className="approval-error" role="alert">
+          {approval.error}
+        </p>
+      )}
+      {settled ? (
+        <p className="approval-settled" role="status">
+          {approval.decision === 'approve' ? '已允许，正在执行…' : '已拒绝，未执行。'}
+        </p>
+      ) : expired ? (
+        <p className="approval-settled" role="status">
+          审批已超时，默认拒绝，未执行。
+        </p>
+      ) : (
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="button button-primary button-small"
+            disabled={disabled}
+            aria-label={`允许执行 ${approval.name}`}
+            onClick={() => onDecide(approval.approvalId, 'approve')}
+          >
+            {approval.deciding ? '提交中…' : '允许执行'}
+          </button>
+          <button
+            type="button"
+            className="button button-secondary button-small"
+            disabled={disabled}
+            aria-label={`拒绝执行 ${approval.name}`}
+            onClick={() => onDecide(approval.approvalId, 'deny')}
+          >
+            拒绝
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ChatPage({
   project,
   conversation,
@@ -62,6 +239,7 @@ export function ChatPage({
   streaming,
   usageStats,
   stopStreaming,
+  decideApproval,
   sendMessage,
   retryMessage,
   openMigration,
@@ -74,15 +252,17 @@ export function ChatPage({
   connected: boolean;
   chatReady: boolean;
   sending: boolean;
-  streaming?: { text: string; reasoning: string };
+  streaming?: StreamingState;
   usageStats?: UsageStats;
   stopStreaming?: () => void;
+  decideApproval?: (approvalId: string, decision: 'approve' | 'deny') => void;
   sendMessage: (
     project: Project,
     conversation: Conversation,
     text: string,
     attachments: string[],
     model?: string,
+    toolsEnabled?: boolean,
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
   openMigration: () => void;
@@ -122,6 +302,30 @@ export function ChatPage({
       alive = false;
     };
   }, []);
+  // Conversation tools toggle: local choice wins, otherwise the backend
+  // default (toolsEnabledDefault). Off means pure chat for this send.
+  const [toolsChoice, setToolsChoice] = useState<boolean | null>(() => storedToolsEnabled());
+  const [toolsDefault, setToolsDefault] = useState<boolean | null>(null);
+  useEffect(() => {
+    let alive = true;
+    loadToolSettings()
+      .then((settings) => {
+        if (alive) setToolsDefault(settings.toolsEnabledDefault);
+      })
+      .catch(() => {
+        if (alive) setToolsDefault(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const toolsEnabled = toolsChoice ?? toolsDefault ?? true;
+  const toggleTools = () => {
+    const next = !toolsEnabled;
+    setToolsChoice(next);
+    storeToolsEnabled(next);
+    notify(next ? '对话工具已开启，助手可调用已启用工具。' : '对话工具已关闭，本次为纯聊天。');
+  };
   const chooseModel = (id: string) => {
     setSelectedModel(id);
     if (id) localStorage.setItem(SELECTED_MODEL_KEY, id);
@@ -145,7 +349,12 @@ export function ChatPage({
   }, [openStat]);
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [conversation.messages.length, streaming?.text]);
+  }, [
+    conversation.messages.length,
+    streaming?.text,
+    streaming?.toolSteps?.length,
+    streaming?.approvals?.length,
+  ]);
 
   const isRoot = project.kind === 'root';
   const isProject = project.kind === 'project';
@@ -165,6 +374,7 @@ export function ChatPage({
         text.trim(),
         files,
         selectedModel || undefined,
+        toolsEnabled,
       );
     } finally {
       sendLock.current = false;
@@ -197,7 +407,12 @@ export function ChatPage({
   };
   const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt');
   const turns = visibleMessages.filter((m) => m.role === 'user').length;
-  const steps = visibleMessages.filter((m) => m.role === 'assistant').length;
+  // Steps = assistant messages + their tool steps (live ones included
+  // until the finished reply lands in history).
+  const steps =
+    visibleMessages.filter((m) => m.role === 'assistant').length +
+    visibleMessages.reduce((sum, m) => sum + (m.toolSteps?.length ?? 0), 0) +
+    (sending ? (streaming?.toolSteps?.length ?? 0) : 0);
   const estimatedInput = visibleMessages
     .filter((m) => m.role === 'user')
     .reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
@@ -263,6 +478,9 @@ export function ChatPage({
                         )}
                       </div>
                     )}
+                    {message.role === 'assistant' && !receipt && message.toolSteps?.length ? (
+                      <ToolStepsDetails steps={message.toolSteps as ToolStepSummary[]} />
+                    ) : null}
                     {failedAssistant ? (
                       <div className="message-error" role="alert">
                         <AlertTriangle size={16} aria-hidden="true" />
@@ -362,6 +580,21 @@ export function ChatPage({
                       <p className="streaming-reasoning">{streaming.reasoning}</p>
                     </details>
                   ) : null}
+                  {streaming?.toolSteps?.length ? (
+                    <ToolStepsDetails steps={streaming.toolSteps} live />
+                  ) : null}
+                  {(streaming?.approvals ?? []).map((approval) => (
+                    <ApprovalCard
+                      key={approval.approvalId}
+                      approval={approval}
+                      onDecide={(approvalId, decision) => decideApproval?.(approvalId, decision)}
+                    />
+                  ))}
+                  {streaming?.toolsFallback ? (
+                    <p className="tools-fallback-note" role="status">
+                      {streaming.toolsFallback}
+                    </p>
+                  ) : null}
                   {streaming?.text ? (
                     <p className="streaming-plain" data-streaming="text">
                       {streaming.text}
@@ -432,6 +665,24 @@ export function ChatPage({
                     event.target.value = '';
                   }}
                 />
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={toolsEnabled}
+                  aria-label="对话工具开关"
+                  title={
+                    toolsEnabled
+                      ? '工具已开启：助手可调用已启用工具（写/执行按审批模式）'
+                      : '工具已关闭：纯聊天，不调用工具'
+                  }
+                  className={`tools-toggle${toolsEnabled ? ' active' : ''}`}
+                  disabled={!writable}
+                  onClick={toggleTools}
+                >
+                  <Wrench size={13} aria-hidden="true" />
+                  工具
+                  <span className="tools-toggle-state">{toolsEnabled ? '开' : '关'}</span>
+                </button>
                 {models === null ? (
                   <span className="model-placeholder" title="正在从 Magpie 读取模型列表">
                     <span className="model-dot" />

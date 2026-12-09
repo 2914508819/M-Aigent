@@ -2,11 +2,19 @@ export type Page = 'chat' | 'status' | 'tools' | 'routing' | 'settings';
 export type Theme = 'light' | 'dark' | 'system';
 export type StatusTab = 'tasks' | 'permissions' | 'devices' | 'memory';
 export type ToolCategory = 'mcp' | 'http' | 'script' | 'builtin';
+export interface ToolStepSummary {
+  name: string;
+  status: 'succeeded' | 'failed' | 'denied' | 'timeout';
+  durationMs: number;
+  summary: string;
+}
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   attachments?: string[];
+  /** Agent tool steps that produced this reply (summary only). */
+  toolSteps?: ToolStepSummary[];
   status?: 'sending' | 'completed' | 'failed';
   kind?: 'message' | 'receipt' | 'legacy';
   createdAt?: string;

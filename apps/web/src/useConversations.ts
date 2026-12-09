@@ -17,10 +17,42 @@ import {
   pendingMatches,
   pinConversation as pinConversationRequest,
   renameConversation as renameConversationRequest,
+  type ApprovalRequestEvent,
   type LegacyArchive,
   type PendingMessage,
   type ServerConversation,
 } from './conversation-runtime';
+import { decideToolApproval as decideToolApprovalRequest } from './tools-runtime';
+
+// Live tool-loop state for one streaming reply: steps as they run,
+// approval cards awaiting a decision, and the pure-chat fallback note.
+export interface StreamingToolStep {
+  callId: string;
+  name: string;
+  argumentsSummary: string;
+  risk: 'read' | 'write' | 'execute';
+  status: 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'denied' | 'timeout';
+  durationMs?: number;
+  summary?: string;
+}
+export interface PendingApproval extends ApprovalRequestEvent {
+  deciding?: boolean;
+  decision?: 'approve' | 'deny';
+  error?: string;
+}
+export interface StreamingState {
+  text: string;
+  reasoning: string;
+  toolSteps: StreamingToolStep[];
+  approvals: PendingApproval[];
+  toolsFallback?: string;
+}
+const emptyStreaming = (): StreamingState => ({
+  text: '',
+  reasoning: '',
+  toolSteps: [],
+  approvals: [],
+});
 
 export const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
 
@@ -71,7 +103,8 @@ function initialOutbox(): { items: PendingMessage[]; error: string } {
           ['sending', 'failed'].includes(item.status) &&
           (item.attachments === undefined ||
             (Array.isArray(item.attachments) &&
-              item.attachments.every((value: unknown) => typeof value === 'string'))),
+              item.attachments.every((value: unknown) => typeof value === 'string'))) &&
+          (item.toolsEnabled === undefined || typeof item.toolsEnabled === 'boolean'),
       )
     )
       throw new Error('待发送记录格式异常，原记录已保留；请先导出数据再处理。');
@@ -114,9 +147,8 @@ export function useConversations({
   const [migrationBusy, setMigrationBusy] = useState(false);
   const inflight = useRef(new Set<string>());
   const streamControllers = useRef(new Map<string, AbortController>());
-  const [streaming, setStreaming] = useState<Record<string, { text: string; reasoning: string }>>(
-    {},
-  );
+  const decidedApprovals = useRef(new Set<string>());
+  const [streaming, setStreaming] = useState<Record<string, StreamingState>>({});
   // Per-conversation usage totals (upstream usage when reported), kept
   // locally for the composer stats line.
   const [usageStats, setUsageStats] = useState<Record<string, UsageStats>>(() => {
@@ -450,7 +482,7 @@ export function useConversations({
       if (alive.current)
         setStreaming((current) => ({
           ...current,
-          [pending.conversationId]: { text: '', reasoning: '' },
+          [pending.conversationId]: emptyStreaming(),
         }));
       try {
         // A timeout/connection loss is not evidence of a failed write. Inspect first.
@@ -482,33 +514,125 @@ export function useConversations({
             text: pending.text,
             ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
             ...(pending.model ? { model: pending.model } : {}),
+            ...(pending.toolsEnabled !== undefined ? { toolsEnabled: pending.toolsEnabled } : {}),
           },
           {
             signal: controller.signal,
             onDelta: (text) => {
               if (!alive.current) return;
-              setStreaming((current) => ({
-                ...current,
-                [pending.conversationId]: {
-                  text: (current[pending.conversationId]?.text ?? '') + text,
-                  reasoning: current[pending.conversationId]?.reasoning ?? '',
-                },
-              }));
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                return {
+                  ...current,
+                  [pending.conversationId]: { ...prior, text: prior.text + text },
+                };
+              });
             },
             onReasoning: (text) => {
               if (!alive.current) return;
-              setStreaming((current) => ({
-                ...current,
-                [pending.conversationId]: {
-                  text: current[pending.conversationId]?.text ?? '',
-                  reasoning: (current[pending.conversationId]?.reasoning ?? '') + text,
-                },
-              }));
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                return {
+                  ...current,
+                  [pending.conversationId]: { ...prior, reasoning: prior.reasoning + text },
+                };
+              });
+            },
+            onToolCall: (event) => {
+              if (!alive.current) return;
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+                return {
+                  ...current,
+                  [pending.conversationId]: {
+                    ...prior,
+                    toolSteps: exists
+                      ? prior.toolSteps.map((step) =>
+                          step.callId === event.callId ? { ...step, status: event.status } : step,
+                        )
+                      : [
+                          ...prior.toolSteps,
+                          {
+                            callId: event.callId,
+                            name: event.name,
+                            argumentsSummary: event.argumentsSummary ?? '',
+                            risk: event.risk ?? 'write',
+                            status: event.status,
+                          },
+                        ],
+                  },
+                };
+              });
+            },
+            onApprovalRequest: (event) => {
+              if (!alive.current) return;
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                if (prior.approvals.some((item) => item.approvalId === event.approvalId))
+                  return current;
+                return {
+                  ...current,
+                  [pending.conversationId]: {
+                    ...prior,
+                    approvals: [...prior.approvals, { ...event }],
+                  },
+                };
+              });
+            },
+            onToolResult: (event) => {
+              if (!alive.current) return;
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+                return {
+                  ...current,
+                  [pending.conversationId]: {
+                    ...prior,
+                    toolSteps: exists
+                      ? prior.toolSteps.map((step) =>
+                          step.callId === event.callId
+                            ? {
+                                ...step,
+                                status: event.status,
+                                durationMs: event.durationMs,
+                                summary: event.summary,
+                              }
+                            : step,
+                        )
+                      : [
+                          ...prior.toolSteps,
+                          {
+                            callId: event.callId,
+                            name: event.name,
+                            argumentsSummary: '',
+                            risk: 'write' as const,
+                            status: event.status,
+                            durationMs: event.durationMs,
+                            summary: event.summary,
+                          },
+                        ],
+                  },
+                };
+              });
+            },
+            onToolsFallback: (reason) => {
+              if (!alive.current) return;
+              setStreaming((current) => {
+                const prior = current[pending.conversationId] ?? emptyStreaming();
+                return {
+                  ...current,
+                  [pending.conversationId]: {
+                    ...prior,
+                    toolsFallback: reason || '上游不支持工具调用，已回退为纯聊天回复。',
+                  },
+                };
+              });
             },
           },
         );
         apply([result.conversation]);
-        if (alive.current && (result.usage || result.durationMs != null)) {
+        if (alive.current && (result.usage || result.durationMs != null || result.toolMs)) {
           setUsageStats((current) => {
             const prior = { ...emptyUsageStats(), ...current[pending.conversationId] };
             const next = {
@@ -524,7 +648,7 @@ export function useConversations({
                 cacheReported: prior.cacheReported || result.usage?.cachedTokens != null,
                 lastDurationMs: result.durationMs ?? prior.lastDurationMs,
                 modelMs: prior.modelMs + (result.durationMs ?? 0),
-                toolMs: prior.toolMs,
+                toolMs: prior.toolMs + (result.toolMs ?? 0),
                 ttftTotalMs: prior.ttftTotalMs + (result.ttftMs ?? 0),
                 ttftCount: prior.ttftCount + (result.ttftMs != null ? 1 : 0),
                 reported: prior.reported || !!result.usage,
@@ -596,6 +720,69 @@ export function useConversations({
     [apply, remember, update],
   );
 
+  // Approval cards: one decision per approvalId; repeat clicks while a
+  // decision is in flight (or after it landed) are ignored. A 404 from
+  // the server means it already expired/was handled — say so on the card.
+  const decideApproval = useCallback(
+    async (conversationId: string, approvalId: string, decision: 'approve' | 'deny') => {
+      if (decidedApprovals.current.has(approvalId)) return;
+      decidedApprovals.current.add(approvalId);
+      setStreaming((current) => {
+        const prior = current[conversationId];
+        if (!prior) return current;
+        return {
+          ...current,
+          [conversationId]: {
+            ...prior,
+            approvals: prior.approvals.map((item) =>
+              item.approvalId === approvalId ? { ...item, deciding: true, error: undefined } : item,
+            ),
+          },
+        };
+      });
+      try {
+        await decideToolApprovalRequest(approvalId, decision);
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId];
+          if (!prior) return current;
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              approvals: prior.approvals.map((item) =>
+                item.approvalId === approvalId ? { ...item, deciding: false, decision } : item,
+              ),
+            },
+          };
+        });
+      } catch (failure) {
+        if (!alive.current) return;
+        const expired = failure instanceof ApiError && failure.status === 404;
+        if (!expired) decidedApprovals.current.delete(approvalId);
+        const message = expired
+          ? '该审批已超时或已处理，未执行。'
+          : `审批提交失败：${(failure as Error).message}`;
+        setStreaming((current) => {
+          const prior = current[conversationId];
+          if (!prior) return current;
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              approvals: prior.approvals.map((item) =>
+                item.approvalId === approvalId
+                  ? { ...item, deciding: false, error: message }
+                  : item,
+              ),
+            },
+          };
+        });
+      }
+    },
+    [],
+  );
+
   const stopStreaming = useCallback((conversationId: string) => {
     for (const pending of outboxRef.current)
       if (pending.conversationId === conversationId)
@@ -609,6 +796,7 @@ export function useConversations({
       text: string,
       attachments: string[],
       model?: string,
+      toolsEnabled?: boolean,
     ) => {
       if (project.kind !== 'project' && project.kind !== 'root') {
         context.current.notify('旧版记录只读，可在设置中迁移后继续发送。');
@@ -629,6 +817,7 @@ export function useConversations({
         text,
         attachments,
         ...(model ? { model } : {}),
+        ...(toolsEnabled !== undefined ? { toolsEnabled } : {}),
         createdAt: new Date().toISOString(),
         status: 'sending',
       };
@@ -732,6 +921,7 @@ export function useConversations({
     streaming,
     usageStats,
     stopStreaming,
+    decideApproval,
     migrate,
     legacyCount,
     migrationComplete: !!runtime && legacyArchive?.completedRoot === runtime.rootDirectory,

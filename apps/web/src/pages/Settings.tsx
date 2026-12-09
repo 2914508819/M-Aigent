@@ -13,11 +13,18 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sun,
+  Wrench,
 } from 'lucide-react';
 import { Badge, Modal, Switch } from '../components';
 import type { Settings, Theme, UiScale, UpdateWorkspace, WorkspaceState } from '../domain/types';
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
+import {
+  loadToolSettings,
+  updateToolSettings,
+  type ApprovalMode,
+  type ToolSettings,
+} from '../tools-runtime';
 
 interface AboutInfo {
   app: { name: string; version: string };
@@ -328,6 +335,133 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
   );
 }
 
+const APPROVAL_OPTIONS: Array<{ id: ApprovalMode; label: string; hint: string }> = [
+  { id: 'auto', label: '自动', hint: '写文件与执行命令也直接执行，不再询问。' },
+  { id: 'ask', label: '询问', hint: '写文件与执行命令前先在对话里等你批准（推荐）。' },
+  { id: 'deny', label: '禁止', hint: '只允许只读工具，写文件与执行命令一律拒绝。' },
+];
+
+function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
+  const [settings, setSettings] = useState<ToolSettings | null>(null);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const load = () => {
+    setError('');
+    loadToolSettings()
+      .then(setSettings)
+      .catch((failure) =>
+        setError(failure instanceof Error ? failure.message : '工具设置读取失败。'),
+      );
+  };
+  useEffect(load, []);
+  async function save(patch: Partial<ToolSettings>, label: string) {
+    if (!settings || saving) return;
+    const previous = settings;
+    setSettings({ ...settings, ...patch });
+    setSaving(true);
+    try {
+      const saved = await updateToolSettings(patch);
+      setSettings(saved);
+      setError('');
+      notify(`${label}已保存到后端。`);
+    } catch (failure) {
+      setSettings(previous);
+      const message = failure instanceof Error ? failure.message : '请重试。';
+      setError(`${label}保存失败，已恢复原设置：${message}`);
+      notify(`${label}保存失败，已恢复原设置。`);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <section className="settings-section">
+      <div className="settings-section-heading">
+        <span>
+          <Wrench size={19} />
+        </span>
+        <div>
+          <h2>工具与审批</h2>
+        </div>
+        <Badge>保存在后端</Badge>
+      </div>
+      <div className="settings-card">
+        {error && !settings ? (
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>工具设置读取失败</h3>
+              <p role="alert">{error}</p>
+            </div>
+            <button type="button" className="button button-secondary button-small" onClick={load}>
+              重试
+            </button>
+          </div>
+        ) : !settings ? (
+          <div className="setting-row">
+            <div className="setting-description">
+              <p>正在从后端读取工具设置…</p>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="setting-row approval-mode-row">
+              <div className="setting-description">
+                <h3>审批模式</h3>
+                <p>
+                  只读工具始终自动执行；写文件与执行命令按此模式处理。命令不是沙箱，会以当前用户权限在本机运行，请谨慎选择「自动」。
+                </p>
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="审批模式">
+                {APPROVAL_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={id}
+                    role="radio"
+                    aria-checked={settings.approvalMode === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.approvalMode === id ? 'selected' : ''}`}
+                    onClick={() => void save({ approvalMode: id }, `审批模式「${label}」`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="platform-note">
+              <ShieldCheck size={16} />
+              <span>
+                {APPROVAL_OPTIONS.find((option) => option.id === settings.approvalMode)?.hint}
+                审批超时 120 秒默认拒绝。
+              </span>
+            </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>对话工具默认开启</h3>
+                <p>新对话输入区的工具开关默认值；每个对话里仍可单独开关，关掉即纯聊天。</p>
+              </div>
+              <Switch
+                checked={settings.toolsEnabledDefault}
+                disabled={saving}
+                label="对话工具默认开启"
+                onChange={() =>
+                  void save(
+                    { toolsEnabledDefault: !settings.toolsEnabledDefault },
+                    '对话工具默认开关',
+                  )
+                }
+              />
+            </div>
+            {error && (
+              <div className="platform-note" role="alert">
+                <span>{error}</span>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function SettingsPage({
   state,
   update,
@@ -478,6 +612,7 @@ export function SettingsPage({
           </div>
         </div>
       </section>
+      <ToolApprovalSection notify={notify} />
       <section className="settings-section">
         <div className="settings-section-heading">
           <span>

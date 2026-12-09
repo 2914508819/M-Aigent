@@ -1,0 +1,237 @@
+import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { AppError } from '../server/errors.mjs';
+
+// Tool settings + call logs, persisted as private files (0600) in the data
+// directory, beside direct-providers.json. Settings hold the global
+// approval mode, the conversation tools default and per-tool enable
+// overrides. Logs are bounded and store only redacted argument summaries:
+// never secrets, never full file contents (the tool journal deliberately
+// stores no arguments at all; this is the human-facing summary layer).
+
+const SETTINGS_FILE = 'tool-settings.json';
+const LOGS_FILE = 'tool-logs.json';
+export const MAX_TOOL_LOGS = 200;
+export const APPROVAL_MODES = Object.freeze(['auto', 'ask', 'deny']);
+
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failure = (status, code, message) => new AppError(status, code, message);
+
+const SECRET_KEY = /(key|token|secret|password|passwd|authorization|credential|cookie)/i;
+const SECRET_PATTERNS = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*\S+/gi,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+];
+
+/** Mask likely secrets inside a short human-facing string. */
+export function redactText(value, maxLength = 240) {
+  let text = String(value ?? '');
+  for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, '<redacted>');
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+}
+
+function summarizeValue(key, value) {
+  if (SECRET_KEY.test(key)) return '<redacted>';
+  if (typeof value === 'string') {
+    // File contents and other long payloads never enter summaries/logs.
+    if (key === 'content') return `<${Buffer.byteLength(value)} bytes>`;
+    return redactText(value, 160);
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || value === null)
+    return String(value);
+  if (Array.isArray(value)) return `<${value.length} items>`;
+  if (record(value)) return `<${Object.keys(value).length} fields>`;
+  return '<value>';
+}
+
+/**
+ * One-line redacted argument summary, e.g.
+ * `path=src/a.txt content=<128 bytes>` or `command=echo hi`.
+ */
+export function argumentsSummary(args) {
+  if (!record(args)) return redactText(JSON.stringify(args ?? null), 240);
+  const parts = Object.entries(args).map(([key, value]) => `${key}=${summarizeValue(key, value)}`);
+  return redactText(parts.join(' '), 300);
+}
+
+/** Deep-copy arguments for the approval prompt: long strings truncated, secrets masked. */
+export function approvalArguments(args) {
+  if (!record(args)) return {};
+  const result = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (SECRET_KEY.test(key)) result[key] = '<redacted>';
+    else if (typeof value === 'string')
+      result[key] =
+        value.length > 2000
+          ? `${redactText(value.slice(0, 2000), 2000)}…<truncated ${value.length} chars>`
+          : redactText(value, 2000);
+    else if (typeof value === 'number' || typeof value === 'boolean' || value === null)
+      result[key] = value;
+    else result[key] = redactText(JSON.stringify(value), 500);
+  }
+  return result;
+}
+
+async function persistPrivate(directory, file, value) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const target = path.join(directory, file);
+  const tmp = `${target}.tmp-${randomBytes(6).toString('hex')}`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    await chmod(tmp, 0o600);
+    await rename(tmp, target);
+    await chmod(target, 0o600);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw failure(500, 'TOOL_SETTINGS_WRITE_FAILED', '工具设置保存失败，请重试。');
+  }
+}
+
+async function loadPrivate(directory, file, code, message) {
+  try {
+    const parsed = JSON.parse(await readFile(path.join(directory, file), 'utf8'));
+    if (!record(parsed)) throw new Error('not an object');
+    return parsed;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw failure(500, code, message);
+  }
+}
+
+export class ToolSettingsStore {
+  #directory;
+  #settings = null;
+  #logs = null;
+  #queue = Promise.resolve();
+
+  constructor(dataDirectory) {
+    this.#directory = dataDirectory;
+  }
+
+  #serialize(task) {
+    const next = this.#queue.then(task, task);
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  async #loadSettings() {
+    if (this.#settings) return this.#settings;
+    const parsed = await loadPrivate(
+      this.#directory,
+      SETTINGS_FILE,
+      'TOOL_SETTINGS_INVALID',
+      '工具设置文件损坏，请检查数据目录。',
+    );
+    const tools = {};
+    if (record(parsed?.tools)) {
+      for (const [key, value] of Object.entries(parsed.tools)) {
+        if (
+          typeof key === 'string' &&
+          key.length <= 256 &&
+          record(value) &&
+          typeof value.enabled === 'boolean'
+        )
+          tools[key] = { enabled: value.enabled };
+      }
+    }
+    this.#settings = {
+      approvalMode: APPROVAL_MODES.includes(parsed?.approvalMode) ? parsed.approvalMode : 'ask',
+      toolsEnabledDefault:
+        typeof parsed?.toolsEnabledDefault === 'boolean' ? parsed.toolsEnabledDefault : true,
+      tools,
+    };
+    return this.#settings;
+  }
+
+  /** Raw persisted settings (per-tool entries are overrides only). */
+  async get() {
+    return structuredClone(await this.#loadSettings());
+  }
+
+  /**
+   * Merge a partial update: { approvalMode?, toolsEnabledDefault?,
+   * tools?: { [key]: { enabled } | boolean } }. Unknown fields rejected.
+   */
+  async update(patch) {
+    if (!record(patch)) throw failure(400, 'INVALID_TOOL_SETTINGS', '工具设置应为 JSON 对象。');
+    for (const key of Object.keys(patch)) {
+      if (!['approvalMode', 'toolsEnabledDefault', 'tools'].includes(key))
+        throw failure(400, 'INVALID_TOOL_SETTINGS', `工具设置不接受 ${key} 字段。`);
+    }
+    if (patch.approvalMode !== undefined && !APPROVAL_MODES.includes(patch.approvalMode))
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'approvalMode 仅接受 auto、ask 或 deny。');
+    if (patch.toolsEnabledDefault !== undefined && typeof patch.toolsEnabledDefault !== 'boolean')
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'toolsEnabledDefault 应为布尔值。');
+    if (patch.tools !== undefined) {
+      if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
+      for (const [key, value] of Object.entries(patch.tools)) {
+        const enabled =
+          typeof value === 'boolean' ? value : record(value) ? value.enabled : undefined;
+        if (!key || key.length > 256 || typeof enabled !== 'boolean')
+          throw failure(400, 'INVALID_TOOL_SETTINGS', `工具 ${key} 的 enabled 应为布尔值。`);
+        if (record(value) && Object.keys(value).some((field) => field !== 'enabled'))
+          throw failure(400, 'INVALID_TOOL_SETTINGS', `工具 ${key} 仅接受 enabled 字段。`);
+      }
+    }
+    return this.#serialize(async () => {
+      const settings = structuredClone(await this.#loadSettings());
+      if (patch.approvalMode !== undefined) settings.approvalMode = patch.approvalMode;
+      if (patch.toolsEnabledDefault !== undefined)
+        settings.toolsEnabledDefault = patch.toolsEnabledDefault;
+      for (const [key, value] of Object.entries(patch.tools ?? {})) {
+        settings.tools[key] = { enabled: typeof value === 'boolean' ? value : value.enabled };
+      }
+      await persistPrivate(this.#directory, SETTINGS_FILE, settings);
+      this.#settings = settings;
+      return structuredClone(settings);
+    });
+  }
+
+  async #loadLogs() {
+    if (this.#logs) return this.#logs;
+    const parsed = await loadPrivate(
+      this.#directory,
+      LOGS_FILE,
+      'TOOL_LOGS_INVALID',
+      '工具日志文件损坏，请检查数据目录。',
+    );
+    this.#logs = Array.isArray(parsed?.logs)
+      ? parsed.logs.filter(record).slice(-MAX_TOOL_LOGS)
+      : [];
+    return this.#logs;
+  }
+
+  /** Append one bounded, redacted call record. Never throws into the caller path. */
+  async record(entry) {
+    const safe = {
+      id: randomUUID(),
+      at: new Date().toISOString(),
+      conversationId: typeof entry.conversationId === 'string' ? entry.conversationId : null,
+      tool: redactText(entry.tool ?? 'unknown', 128),
+      kind: typeof entry.kind === 'string' ? entry.kind : 'builtin',
+      status: typeof entry.status === 'string' ? entry.status : 'failed',
+      durationMs: Number.isFinite(entry.durationMs) ? Math.round(entry.durationMs) : null,
+      argumentsSummary: redactText(entry.argumentsSummary ?? '', 300),
+      summary: redactText(entry.summary ?? '', 300),
+    };
+    return this.#serialize(async () => {
+      const logs = [...(await this.#loadLogs()), safe].slice(-MAX_TOOL_LOGS);
+      await persistPrivate(this.#directory, LOGS_FILE, { logs });
+      this.#logs = logs;
+      return safe;
+    }).catch(() => safe);
+  }
+
+  /** Most recent first. */
+  async list(limit = 100) {
+    const logs = await this.#loadLogs();
+    const bounded = Number.isSafeInteger(limit) ? Math.min(Math.max(limit, 1), MAX_TOOL_LOGS) : 100;
+    return structuredClone(logs.slice(-bounded).reverse());
+  }
+}

@@ -5757,3 +5757,324 @@ select {
   text-align: center;
   max-width: min(100%, 440px);
 }
+
+/* Real tool catalog / agent tool loop (0.1.5.0) */
+.tool-card-disabled {
+  opacity: 0.62;
+}
+.tool-card h3.monospace {
+  overflow-wrap: anywhere;
+}
+.tools-error p {
+  max-width: 520px;
+  overflow-wrap: anywhere;
+}
+.tools-error .button {
+  margin-top: 14px;
+}
+.tool-subheading {
+  margin-top: 26px;
+}
+.tool-schema-title {
+  font-size: 12px;
+  margin: 18px 0 8px;
+}
+.tool-schema,
+.approval-arguments {
+  margin: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 11px;
+  line-height: 1.7;
+  overflow: auto;
+  max-height: 320px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-connection-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.mcp-connection-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--secondary);
+}
+.mcp-connection-meta {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.tool-log-list {
+  display: grid;
+  gap: 10px;
+}
+.tool-log-row {
+  padding: 13px 16px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+  min-width: 0;
+}
+.tool-log-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+}
+.tool-log-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.tool-log-time,
+.tool-log-duration {
+  color: var(--muted);
+}
+.tool-log-duration {
+  margin-left: auto;
+}
+.tool-log-args {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.tool-log-summary {
+  margin: 5px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+/* Composer tools toggle */
+.tools-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tools-toggle.active {
+  border-color: color-mix(in srgb, var(--purple) 45%, var(--line));
+  background: var(--purple-soft);
+  color: var(--purple-text);
+}
+.tools-toggle-state {
+  font-weight: 600;
+}
+
+/* Tool steps (live + history) */
+.tool-steps {
+  margin-bottom: 8px;
+}
+.tool-steps-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tool-steps-summary:hover {
+  color: var(--purple-text);
+}
+.tool-steps-failed-note {
+  color: var(--red);
+  font-size: 11px;
+}
+.tool-steps-chevron {
+  transition: transform 0.16s ease;
+}
+.tool-steps-chevron.open {
+  transform: rotate(180deg);
+}
+.tool-step-list {
+  list-style: none;
+  margin: 6px 0 2px;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.tool-step {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 12px;
+  min-width: 0;
+}
+.tool-step-icon {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--soft);
+  color: var(--muted);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.tool-step-succeeded .tool-step-icon {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.tool-step-failed .tool-step-icon,
+.tool-step-denied .tool-step-icon,
+.tool-step-timeout .tool-step-icon {
+  background: var(--red-soft);
+  color: var(--red);
+}
+.tool-step-failed .tool-step-name,
+.tool-step-denied .tool-step-name,
+.tool-step-timeout .tool-step-name,
+.tool-step-failed .tool-step-status,
+.tool-step-denied .tool-step-status,
+.tool-step-timeout .tool-step-status {
+  color: var(--red);
+}
+.tool-step-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--purple) 30%, transparent);
+  border-top-color: var(--purple);
+  animation: tool-step-spin 0.8s linear infinite;
+}
+@keyframes tool-step-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tool-step-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.tool-step-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.tool-step-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.tool-step-status,
+.tool-step-duration {
+  color: var(--muted);
+  font-size: 11px;
+}
+.tool-step-args {
+  color: var(--secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.tool-step-result {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.tools-fallback-note {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  color: var(--amber);
+}
+
+/* Approval card */
+.approval-card {
+  margin: 8px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--amber-soft);
+  border-left: 3px solid var(--amber);
+  border-radius: 11px;
+  background: var(--amber-soft);
+  max-width: 560px;
+}
+.approval-card-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--amber);
+}
+.approval-card-head strong {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.approval-summary {
+  margin: 9px 0 0;
+  font-size: 11px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.approval-arguments {
+  margin-top: 9px;
+  max-height: 180px;
+  background: var(--surface);
+}
+.approval-note {
+  margin: 9px 0 0;
+  font-size: 11px;
+  color: var(--secondary);
+  line-height: 1.7;
+}
+.approval-error {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--red);
+}
+.approval-settled {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--secondary);
+}
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.approval-mode-row {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+@media (max-width: 760px) {
+  .tools-toggle {
+    padding: 5px 8px;
+    font-size: 10px;
+  }
+  .approval-card {
+    max-width: 100%;
+    padding: 12px;
+  }
+  .approval-actions .button {
+    flex: 1;
+  }
+  .tool-log-duration {
+    margin-left: 0;
+  }
+  .composer-tools {
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+}

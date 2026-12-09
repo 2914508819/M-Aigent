@@ -1,327 +1,486 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   Brain,
-  ChevronRight,
   Code2,
   Folder,
   Globe2,
+  History,
   Layers3,
-  Link2,
   Plug,
-  Plus,
+  RefreshCw,
   Search,
-  Settings2,
   ShieldCheck,
   Terminal,
+  TriangleAlert,
+  Wrench,
 } from 'lucide-react';
 import { Badge, Modal, Switch, Tabs } from '../components';
-import { uid } from '../domain/project';
-import type { DemoTool, ToolCategory, UpdateWorkspace } from '../domain/types';
+import {
+  APPROVAL_MODE_LABEL,
+  RISK_LABEL,
+  RISK_TONE,
+  TOOL_STEP_STATUS_LABEL,
+  formatToolDuration,
+  loadCapabilities,
+  loadToolLogs,
+  updateToolSettings,
+  type Capabilities,
+  type CatalogTool,
+  type ToolLogEntry,
+} from '../tools-runtime';
 
-const categories = [
+type ToolTab = 'builtin' | 'mcp' | 'skill' | 'logs';
+const tabs = [
+  { id: 'builtin' as const, label: '内置', icon: Layers3 },
   { id: 'mcp' as const, label: 'MCP', icon: Plug },
-  { id: 'http' as const, label: 'HTTP API', icon: Globe2 },
-  { id: 'script' as const, label: '脚本', icon: Terminal },
-  { id: 'builtin' as const, label: '内置能力', icon: Layers3 },
+  { id: 'skill' as const, label: '技能', icon: Brain },
+  { id: 'logs' as const, label: '调用日志', icon: History },
 ];
-const categoryNames = {
-  mcp: 'MCP 服务',
-  http: 'HTTP API',
-  script: '脚本工具',
-  builtin: '内置能力',
-};
-const toolIcons = {
-  globe: Globe2,
-  folder: Folder,
-  search: Search,
-  plug: Plug,
-  code: Code2,
-  brain: Brain,
+const tabNames: Record<ToolTab, string> = {
+  builtin: '内置工具',
+  mcp: 'MCP 工具',
+  skill: '技能',
+  logs: '调用日志',
 };
 
-export function ToolsPage({
-  tools,
-  hints,
-  update,
-  notify,
-}: {
-  tools: DemoTool[];
-  hints: boolean;
-  update: UpdateWorkspace;
-  notify: (text: string) => void;
-}) {
-  const [category, setCategory] = useState<ToolCategory>('mcp');
+function toolIcon(name: string) {
+  if (name.startsWith('file_') || name.includes('workspace')) return Folder;
+  if (name.startsWith('shell') || name.includes('exec')) return Terminal;
+  if (name.startsWith('skill')) return Brain;
+  if (name.includes('search') || name.includes('web') || name.includes('fetch')) return Globe2;
+  if (name.includes('code')) return Code2;
+  return Wrench;
+}
+
+function formatLogTime(at: string) {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return at || '—';
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: string) => void }) {
+  const [tab, setTab] = useState<ToolTab>('builtin');
   const [query, setQuery] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [name, setName] = useState('');
-  const [endpoint, setEndpoint] = useState('');
-  const [transport, setTransport] = useState('stdio');
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [logs, setLogs] = useState<ToolLogEntry[] | null>(null);
   const [error, setError] = useState('');
-  const detail = tools.find((tool) => tool.id === detailId);
-  const selected = tools.filter(
-    (tool) =>
-      tool.category === category &&
-      `${tool.name}${tool.description}`.toLowerCase().includes(query.toLowerCase()),
-  );
-  function resetForm() {
-    setAdding(false);
-    setName('');
-    setEndpoint('');
-    setTransport('stdio');
-    setError('');
-  }
-  function addTool(event: FormEvent) {
-    event.preventDefault();
-    if (!name.trim() || !endpoint.trim()) return;
-    if (category === 'http' || (category === 'mcp' && transport === 'streamable-http')) {
-      try {
-        const parsed = new URL(endpoint);
-        if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error();
-      } catch {
-        setError('请填写 http:// 或 https:// 开头的完整地址。');
-        return;
-      }
+  const [logsError, setLogsError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [detailKey, setDetailKey] = useState<string | null>(null);
+  const [toggling, setToggling] = useState<Set<string>>(new Set());
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const result = await loadCapabilities();
+      setCapabilities(result);
+      setError('');
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '工具目录读取失败。');
+    } finally {
+      setLoading(false);
     }
-    const tool: DemoTool = {
-      id: uid('tool'),
-      name: name.trim(),
-      category,
-      description: '你添加的本地配置示例。尚未连接服务、发现工具或运行命令。',
-      detail: `${category === 'mcp' ? transport : category === 'http' ? 'HTTP' : '脚本'} · ${endpoint.trim()}`,
-      icon: category === 'script' ? 'code' : 'plug',
-      marked: false,
-      count: 0,
-    };
-    update((current) => ({ ...current, tools: [...current.tools, tool] }));
-    resetForm();
-    notify('已保存工具配置示例，尚未建立连接或执行命令。');
+  }, []);
+  const loadLogs = useCallback(async () => {
+    setLogsLoading(true);
+    try {
+      setLogs(await loadToolLogs(100));
+      setLogsError('');
+    } catch (failure) {
+      setLogsError(failure instanceof Error ? failure.message : '调用日志读取失败。');
+    } finally {
+      setLogsLoading(false);
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  useEffect(() => {
+    if (tab === 'logs' && logs === null && !logsLoading) void loadLogs();
+  }, [tab, logs, logsLoading, loadLogs]);
+
+  const tools = capabilities?.tools ?? [];
+  const skills = capabilities?.skills.skills ?? [];
+  const detail = tools.find((tool) => tool.key === detailKey) ?? null;
+  const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
+  const selectedTools =
+    tab === 'builtin' || tab === 'mcp'
+      ? tools.filter((tool) => tool.kind === tab && matches(`${tool.name}${tool.description}`))
+      : [];
+  // Skill-kind tools (skill.load / skill.resource.read) belong with the
+  // skill list; they keep their enable switches there.
+  const skillTools = tools.filter((tool) => tool.kind === 'skill');
+  const selectedSkills = skills.filter((skill) => matches(`${skill.name}${skill.description}`));
+  const counts: Record<ToolTab, number | undefined> = {
+    builtin: capabilities ? tools.filter((tool) => tool.kind === 'builtin').length : undefined,
+    mcp: capabilities ? tools.filter((tool) => tool.kind === 'mcp').length : undefined,
+    skill: capabilities ? skills.length : undefined,
+    logs: logs ? logs.length : undefined,
+  };
+
+  async function toggleTool(tool: CatalogTool) {
+    if (toggling.has(tool.key)) return;
+    const nextEnabled = !tool.enabled;
+    setToggling((current) => new Set(current).add(tool.key));
+    // Optimistic flip; roll back and say so if the backend rejects it.
+    setCapabilities((current) =>
+      current
+        ? {
+            ...current,
+            tools: current.tools.map((item) =>
+              item.key === tool.key ? { ...item, enabled: nextEnabled } : item,
+            ),
+          }
+        : current,
+    );
+    try {
+      const settings = await updateToolSettings({
+        tools: { [tool.key]: { enabled: nextEnabled } },
+      });
+      const saved = settings.tools[tool.key]?.enabled ?? nextEnabled;
+      setCapabilities((current) =>
+        current
+          ? {
+              ...current,
+              approvalMode: settings.approvalMode,
+              toolsEnabledDefault: settings.toolsEnabledDefault,
+              tools: current.tools.map((item) =>
+                item.key === tool.key ? { ...item, enabled: saved } : item,
+              ),
+            }
+          : current,
+      );
+      notify(`工具 ${tool.name} 已${saved ? '启用' : '停用'}，设置已保存到后端。`);
+    } catch (failure) {
+      setCapabilities((current) =>
+        current
+          ? {
+              ...current,
+              tools: current.tools.map((item) =>
+                item.key === tool.key ? { ...item, enabled: tool.enabled } : item,
+              ),
+            }
+          : current,
+      );
+      notify(
+        `工具 ${tool.name} 启停保存失败，已恢复原状态：${
+          failure instanceof Error ? failure.message : '请重试。'
+        }`,
+      );
+    } finally {
+      setToggling((current) => {
+        const next = new Set(current);
+        next.delete(tool.key);
+        return next;
+      });
+    }
   }
+
+  function toolCard(tool: CatalogTool, index: number) {
+    const Icon = toolIcon(tool.name);
+    return (
+      <article className={`tool-card${tool.enabled ? '' : ' tool-card-disabled'}`} key={tool.key}>
+        <div className="card-topline">
+          <span className={`tool-icon ${['purple', 'teal', 'amber', 'blue'][index % 4]}`}>
+            <Icon size={25} strokeWidth={1.5} />
+          </span>
+          <Badge tone={RISK_TONE[tool.risk]}>{RISK_LABEL[tool.risk]}</Badge>
+        </div>
+        <h3 className="monospace">{tool.name}</h3>
+        {hints && <p>{tool.description || '后端未提供说明。'}</p>}
+        <div className="tool-detail">
+          <ShieldCheck size={12} />
+          <span>
+            {tool.enabled ? '已启用' : '已停用'} · 副作用 {tool.sideEffects}
+          </span>
+        </div>
+        <div className="tool-card-footer">
+          <Switch
+            checked={tool.enabled}
+            disabled={toggling.has(tool.key)}
+            label={`${tool.enabled ? '停用' : '启用'}工具 ${tool.name}`}
+            onChange={() => void toggleTool(tool)}
+          />
+          <button
+            type="button"
+            aria-label={`查看工具详情 ${tool.name}`}
+            onClick={() => setDetailKey(tool.key)}
+          >
+            参数与说明
+            <ArrowUpRight size={14} />
+          </button>
+        </div>
+      </article>
+    );
+  }
+
   return (
     <div className="page-container tools-page">
       <h1 className="sr-only">工具</h1>
       <div className="page-toolbar">
         <Tabs
-          items={categories.map((item) => ({
-            ...item,
-            count: tools.filter((tool) => tool.category === item.id).length,
-          }))}
-          active={category}
+          items={tabs.map((item) => ({ ...item, count: counts[item.id] }))}
+          active={tab}
           onChange={(next) => {
-            setCategory(next);
+            setTab(next);
             setQuery('');
           }}
           label="工具分类"
         />
-        {category !== 'builtin' && (
+        {tab === 'logs' ? (
           <button
-            className="button button-primary button-small"
+            className="button button-secondary button-small"
             type="button"
-            onClick={() => setAdding(true)}
+            disabled={logsLoading}
+            onClick={() => void loadLogs()}
           >
-            <Plus size={16} />
-            添加{categoryNames[category]}
+            <RefreshCw size={14} />
+            {logsLoading ? '刷新中…' : '刷新日志'}
+          </button>
+        ) : (
+          <button
+            className="button button-secondary button-small"
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <RefreshCw size={14} />
+            {loading ? '读取中…' : '刷新目录'}
           </button>
         )}
       </div>
-      <div className="tab-panel" role="tabpanel" aria-label={categoryNames[category]}>
-        <p className="panel-note">配置示例，尚未绑定后端工具目录。</p>
-        <div className="list-toolbar">
-          <div className="section-counter">
-            <h2>{categoryNames[category]}</h2>
-            <span>{selected.length} 个配置示例</span>
-          </div>
-          <label className="search-input tools-search">
-            <Search size={15} />
-            <input
-              aria-label="搜索工具"
-              placeholder="搜索工具…"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-        </div>
-        <div className="tool-grid">
-          {selected.map((tool, index) => {
-            const Icon = toolIcons[tool.icon as keyof typeof toolIcons] ?? Plug;
-            return (
-              <article className="tool-card" key={tool.id}>
-                <div className="card-topline">
-                  <span className={`tool-icon ${['purple', 'teal', 'amber', 'blue'][index % 4]}`}>
-                    <Icon size={25} strokeWidth={1.5} />
-                  </span>
-                  <Badge tone={tool.marked ? 'purple' : 'neutral'}>
-                    <span className={tool.marked ? 'tiny-dot' : 'offline-dot'} />
-                    {tool.marked ? '演示已启用' : '未接入'}
-                  </Badge>
-                </div>
-                <h3>{tool.name}</h3>
-                {hints && <p>{tool.description}</p>}
-                <div className="tool-detail">
-                  <Link2 size={12} />
-                  <span>{tool.detail}</span>
-                </div>
-                <div className="tool-card-footer">
-                  <span>{tool.count > 0 ? `${tool.count} 项能力 · 示例` : '尚未发现工具'}</span>
-                  <button
-                    type="button"
-                    aria-label={`查看配置 ${tool.name}`}
-                    onClick={() => setDetailId(tool.id)}
-                  >
-                    查看配置
-                    <ArrowUpRight size={14} />
-                  </button>
-                </div>
-              </article>
-            );
-          })}
-          {category !== 'builtin' && !query && (
-            <button type="button" className="add-tool-card" onClick={() => setAdding(true)}>
-              <span>
-                <Plus size={24} strokeWidth={1.3} />
-              </span>
-              <strong>添加{categoryNames[category]}</strong>
-              <p>本地配置示例</p>
-              <span className="add-tool-arrow">
-                配置
-                <ChevronRight size={13} />
-              </span>
+      <div className="tab-panel" role="tabpanel" aria-label={tabNames[tab]}>
+        {error && tab !== 'logs' ? (
+          <div className="empty-list tools-error" role="alert">
+            <TriangleAlert size={28} />
+            <h3>工具目录读取失败</h3>
+            <p>{error}</p>
+            <button
+              type="button"
+              className="button button-primary button-small"
+              onClick={() => void load()}
+            >
+              重试
             </button>
-          )}
-        </div>
-        {selected.length === 0 && query && (
-          <div className="empty-list">
-            <Search size={28} />
-            <h3>还没有找到这个工具</h3>
-            <p>试试另一个关键词。</p>
           </div>
-        )}
-        <div className="subtle-notice">
-          <ShieldCheck size={14} />
-          本轮工具与数量均为配置示例，没有建立 MCP / API 连接，也不会执行脚本。
-        </div>
-      </div>
-      {adding && (
-        <Modal
-          title={`添加${categoryNames[category]}`}
-          subtitle="保存本地配置示例，不连接服务或运行命令。"
-          onClose={resetForm}
-        >
-          <form onSubmit={addTool}>
-            <label className="field-label" htmlFor="tool-name">
-              显示名称
-            </label>
-            <input
-              className="text-input"
-              id="tool-name"
-              data-autofocus
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              required
-              maxLength={60}
-              placeholder="例如：我的资料服务"
-            />
-            {category === 'mcp' && (
-              <>
-                <label className="field-label" htmlFor="tool-transport">
-                  传输方式
-                </label>
-                <select
-                  id="tool-transport"
-                  className="text-input"
-                  value={transport}
-                  onChange={(event) => {
-                    setTransport(event.target.value);
-                    setError('');
-                  }}
-                >
-                  <option value="stdio">stdio · 本地程序</option>
-                  <option value="streamable-http">Streamable HTTP · 远程服务</option>
-                </select>
-              </>
-            )}
-            <label className="field-label" htmlFor="tool-endpoint">
-              {category === 'http' || (category === 'mcp' && transport === 'streamable-http')
-                ? '服务地址'
-                : '启动命令（仅作为文本保存）'}
-            </label>
-            <input
-              id="tool-endpoint"
-              className="text-input monospace"
-              value={endpoint}
-              onChange={(event) => {
-                setEndpoint(event.target.value);
-                setError('');
-              }}
-              required
-              maxLength={500}
-              placeholder={
-                category === 'http' || transport === 'streamable-http'
-                  ? 'https://example.com/mcp'
-                  : category === 'mcp'
-                    ? 'npx my-mcp-server'
-                    : 'node scripts/my-tool.mjs'
-              }
-            />
-            <p className="field-hint">
-              不在此原型中收集密钥。凭据存储、连接测试与工具发现留待核心实现。
-            </p>
-            {error && (
-              <p role="alert" className="form-error">
-                {error}
-              </p>
-            )}
-            <div className="modal-actions">
-              <button type="button" className="button button-secondary" onClick={resetForm}>
-                取消
-              </button>
-              <button type="submit" className="button button-primary">
-                保存配置示例
-              </button>
+        ) : tab === 'logs' ? (
+          <>
+            <div className="list-toolbar">
+              <div className="section-counter">
+                <h2>调用日志</h2>
+                <span>{logs ? `${logs.length} 条 · 最近在前 · 参数摘要已脱敏` : '读取中…'}</span>
+              </div>
             </div>
-          </form>
-        </Modal>
-      )}
+            {logsError ? (
+              <div className="empty-list tools-error" role="alert">
+                <TriangleAlert size={28} />
+                <h3>调用日志读取失败</h3>
+                <p>{logsError}</p>
+                <button
+                  type="button"
+                  className="button button-primary button-small"
+                  onClick={() => void loadLogs()}
+                >
+                  重试
+                </button>
+              </div>
+            ) : logs && logs.length === 0 ? (
+              <div className="empty-list">
+                <History size={28} />
+                <h3>还没有工具调用记录</h3>
+                <p>在对话里开启工具并让助手调用后，记录会出现在这里。</p>
+              </div>
+            ) : (
+              <div className="tool-log-list">
+                {(logs ?? []).map((log) => (
+                  <article className="tool-log-row" key={log.id}>
+                    <div className="tool-log-main">
+                      <span className="tool-log-name monospace">{log.tool}</span>
+                      <Badge
+                        tone={
+                          log.status === 'succeeded'
+                            ? 'green'
+                            : log.status === 'denied' || log.status === 'timeout'
+                              ? 'amber'
+                              : 'purple'
+                        }
+                      >
+                        {TOOL_STEP_STATUS_LABEL[log.status] ?? log.status}
+                      </Badge>
+                      <span className="tool-log-time">{formatLogTime(log.at)}</span>
+                      <span className="tool-log-duration">
+                        {formatToolDuration(log.durationMs)}
+                      </span>
+                    </div>
+                    {log.argumentsSummary && (
+                      <p className="tool-log-args monospace">{log.argumentsSummary}</p>
+                    )}
+                    {log.summary && <p className="tool-log-summary">{log.summary}</p>}
+                  </article>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="panel-note">
+              {loading && !capabilities
+                ? '正在从后端读取真实工具目录…'
+                : `真实后端目录 · 审批模式：${APPROVAL_MODE_LABEL[capabilities?.approvalMode ?? 'ask']} · 对话工具默认${capabilities?.toolsEnabledDefault ? '开' : '关'}${capabilities?.agentLoopConnected ? ' · Agent 工具循环已连接' : ''}`}
+            </p>
+            <div className="list-toolbar">
+              <div className="section-counter">
+                <h2>{tabNames[tab]}</h2>
+                <span>
+                  {tab === 'skill'
+                    ? `${selectedSkills.length} 个技能`
+                    : `${selectedTools.length} 个工具`}
+                </span>
+              </div>
+              <label className="search-input tools-search">
+                <Search size={15} />
+                <input
+                  aria-label="搜索工具"
+                  placeholder="搜索工具…"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </label>
+            </div>
+            {tab === 'mcp' && capabilities && capabilities.mcpConnections.length === 0 && (
+              <div className="empty-list">
+                <Plug size={28} />
+                <h3>尚未连接 MCP 服务</h3>
+                <p>
+                  MCP
+                  连接来自可信本机配置（MAIGENT_CAPABILITIES_CONFIG），不在页面里填写启动命令。配置并重启服务后，连接与工具会出现在这里。
+                </p>
+              </div>
+            )}
+            {tab === 'mcp' && capabilities && capabilities.mcpConnections.length > 0 && (
+              <div className="mcp-connection-list">
+                {capabilities.mcpConnections.map((connection) => (
+                  <div className="mcp-connection-row" key={connection.id}>
+                    <Plug size={14} />
+                    <span className="monospace">{connection.label ?? connection.id}</span>
+                    <Badge tone={connection.status === 'connected' ? 'green' : 'amber'}>
+                      {connection.status ?? '未知状态'}
+                    </Badge>
+                    <span className="mcp-connection-meta">
+                      {connection.transport ?? ''}
+                      {typeof connection.toolCount === 'number'
+                        ? ` · ${connection.toolCount} 个工具`
+                        : ''}
+                      {connection.diagnostic?.message ? ` · ${connection.diagnostic.message}` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {tab === 'skill' ? (
+              <>
+                {selectedSkills.length === 0 && !loading ? (
+                  <div className="empty-list">
+                    <Brain size={28} />
+                    <h3>{query ? '还没有找到这个技能' : '还没有发现技能'}</h3>
+                    <p>
+                      {query
+                        ? '试试另一个关键词。'
+                        : '技能来自可信本机配置的技能目录，放入 SKILL.md 后刷新目录即可看到。'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="tool-grid">
+                    {selectedSkills.map((skill, index) => (
+                      <article className="tool-card" key={`${skill.sourceId}:${skill.name}`}>
+                        <div className="card-topline">
+                          <span
+                            className={`tool-icon ${['purple', 'teal', 'amber', 'blue'][index % 4]}`}
+                          >
+                            <Brain size={25} strokeWidth={1.5} />
+                          </span>
+                          <Badge tone="purple">技能</Badge>
+                        </div>
+                        <h3>{skill.name}</h3>
+                        {hints && <p>{skill.description || '后端未提供说明。'}</p>}
+                        <div className="tool-detail">
+                          <ShieldCheck size={12} />
+                          <span>来源 {skill.sourceId || '未知'}</span>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+                {skillTools.length > 0 && (
+                  <>
+                    <div className="list-toolbar tool-subheading">
+                      <div className="section-counter">
+                        <h2>技能工具</h2>
+                        <span>助手加载技能时调用，可单独启停</span>
+                      </div>
+                    </div>
+                    <div className="tool-grid">{skillTools.map(toolCard)}</div>
+                  </>
+                )}
+              </>
+            ) : selectedTools.length === 0 && !loading ? (
+              <div className="empty-list">
+                <Search size={28} />
+                <h3>{query ? '还没有找到这个工具' : '这一类还没有工具'}</h3>
+                <p>{query ? '试试另一个关键词。' : '后端目录里暂时没有这类工具。'}</p>
+              </div>
+            ) : (
+              <div className="tool-grid">{selectedTools.map(toolCard)}</div>
+            )}
+            <div className="subtle-notice">
+              <ShieldCheck size={14} />
+              启停与审批模式保存在后端；写文件与执行命令的审批规则在「设置 · 工具与审批」里调整。
+            </div>
+          </>
+        )}
+      </div>
       {detail && (
         <Modal
           title={detail.name}
-          subtitle={`${categoryNames[detail.category]} · 本地配置示例`}
-          onClose={() => setDetailId(null)}
+          subtitle={`${tabNames[detail.kind]} · ${RISK_LABEL[detail.risk]} · ${detail.enabled ? '已启用' : '已停用'}`}
+          onClose={() => setDetailKey(null)}
         >
-          <div className="tool-modal-icon">
-            <Settings2 size={25} />
-          </div>
-          <p className="detail-text">{detail.description}</p>
-          <div className="directory-preview">
-            <Code2 size={15} />
-            <code>{detail.detail}</code>
-          </div>
+          <p className="detail-text">{detail.description || '后端未提供说明。'}</p>
           <div className="setting-row">
             <div className="setting-description">
-              <h3>标记演示启用</h3>
-              <p>只改变界面标记，不建立实际连接。</p>
+              <h3>启用此工具</h3>
+              <p>停用后助手在对话里将看不到也调不到它；设置保存在后端。</p>
             </div>
             <Switch
-              checked={detail.marked}
-              label={`标记演示启用 ${detail.name}`}
-              onChange={() =>
-                update((current) => ({
-                  ...current,
-                  tools: current.tools.map((tool) =>
-                    tool.id === detail.id ? { ...tool, marked: !tool.marked } : tool,
-                  ),
-                }))
-              }
+              checked={detail.enabled}
+              disabled={toggling.has(detail.key)}
+              label={`${detail.enabled ? '停用' : '启用'}工具 ${detail.name}`}
+              onChange={() => void toggleTool(detail)}
             />
           </div>
+          <h3 className="tool-schema-title">参数 Schema</h3>
+          <pre className="tool-schema monospace" aria-label={`${detail.name} 参数 schema`}>
+            {JSON.stringify(detail.inputSchema, null, 2)}
+          </pre>
           <p className="field-hint">
-            真实工具调用需由核心注册、发现和执行；原型不会把此标记报告为连接成功。
+            副作用：{detail.sideEffects} · 风险等级：{RISK_LABEL[detail.risk]}
+            {detail.risk !== 'read'
+              ? '。审批模式为「询问」时，调用前需要你在对话里批准。'
+              : '。只读工具自动执行，不需要批准。'}
           </p>
           <button
             type="button"
             className="button button-primary full-width"
-            onClick={() => setDetailId(null)}
+            onClick={() => setDetailKey(null)}
           >
             完成
           </button>

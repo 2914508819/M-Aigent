@@ -103,10 +103,11 @@ export function validatePinInput(value) {
 }
 
 export function validateUserMessageInput(value) {
-  object(value, ['id', 'text', 'attachments', 'model'], '发送消息请求');
-  // model selects the Magpie provider/model for this call only; it is not
-  // stored with the message, so it stays out of the returned input (and
-  // out of the replay hash).
+  object(value, ['id', 'text', 'attachments', 'model', 'toolsEnabled'], '发送消息请求');
+  // model selects the Magpie provider/model for this call only, and
+  // toolsEnabled toggles the agent tool loop for this call only; neither
+  // is stored with the message, so both stay out of the returned input
+  // (and out of the replay hash).
   if (
     value.model !== undefined &&
     (typeof value.model !== 'string' ||
@@ -114,6 +115,8 @@ export function validateUserMessageInput(value) {
       /[\s#\u0000-\u001f\u007f]/.test(value.model))
   )
     fail('INVALID_MODEL', 'model 请使用不含空白的模型 ID 字符串。');
+  if (value.toolsEnabled !== undefined && typeof value.toolsEnabled !== 'boolean')
+    fail('INVALID_TOOLS_ENABLED', 'toolsEnabled 请使用布尔值。');
   return messageContent(value, CHAT_LIMITS.text);
 }
 

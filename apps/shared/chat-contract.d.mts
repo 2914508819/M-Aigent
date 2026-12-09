@@ -18,6 +18,12 @@ export const CHAT_LIMITS: Readonly<{
 export type MessageRole = 'user' | 'assistant';
 export type MessageStatus = 'completed' | 'failed' | 'sending';
 export type MessageKind = 'message' | 'receipt' | 'legacy';
+export interface ToolStepSummary {
+  name: string;
+  status: 'succeeded' | 'failed' | 'denied' | 'timeout';
+  durationMs: number;
+  summary: string;
+}
 export interface ConversationSource {
   legacyProjectId: string;
   legacyProjectName: string;
@@ -27,6 +33,8 @@ export interface ServerMessage {
   role: MessageRole;
   text: string;
   attachments?: string[];
+  /** Agent tool steps that produced this reply (summary only). */
+  toolSteps?: ToolStepSummary[];
   status: MessageStatus;
   kind: MessageKind;
   createdAt: string;
@@ -53,6 +61,8 @@ export interface UserMessageInput {
   attachments?: string[];
   /** Magpie provider/model id for this call; not stored with the message. */
   model?: string;
+  /** Agent tool loop toggle for this call; not stored with the message. */
+  toolsEnabled?: boolean;
 }
 export interface ImportMessageInput extends UserMessageInput {
   role: MessageRole;
@@ -86,7 +96,9 @@ export function validateChatId(value: unknown, field?: string): string;
 export function validateConversationInput(value: unknown): Required<ConversationInput>;
 export function validateRenameInput(value: unknown): { title: string };
 export function validatePinInput(value: unknown): { pinned: boolean };
-export function validateUserMessageInput(value: unknown): Required<Omit<UserMessageInput, 'model'>>;
+export function validateUserMessageInput(
+  value: unknown,
+): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled'>>;
 export function validateImportInput(value: unknown): {
   migrationId: string;
   conversations: Array<

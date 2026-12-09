@@ -61,7 +61,12 @@ async function fixture(t, options = {}) {
   await Promise.all([mkdir(rootDirectory), mkdir(dataDirectory)]);
   let app;
   const boot = async () => {
-    app = await createApp({ rootDirectory, dataDirectory, modelGateway: idleGateway(), ...options });
+    app = await createApp({
+      rootDirectory,
+      dataDirectory,
+      modelGateway: idleGateway(),
+      ...options,
+    });
     await new Promise((resolve, reject) => {
       app.once('error', reject);
       app.listen(0, '127.0.0.1', resolve);
@@ -228,11 +233,11 @@ test('运行时和桥接注册校验配置，拒绝静默丢失状态的定义',
   await registry.close();
 });
 
-test('能力API：真实系统桥、工具和技能目录可读取，不伪称模型循环已连接', async (t) => {
+test('能力API：真实系统桥、工具和技能目录可读取，模型循环已连接', async (t) => {
   const f = await fixture(t);
   const result = await f.request('/api/capabilities');
   assert.equal(result.status, 200);
-  assert.equal(result.body.agentLoopConnected, false);
+  assert.equal(result.body.agentLoopConnected, true);
   assert.equal(result.body.bridges[0].protocolVersion, 1);
   assert.equal(result.body.bridges[0].system.platform, process.platform);
   assert.ok(result.body.tools.some((tool) => tool.reference.toolId === 'workspace.inspect'));

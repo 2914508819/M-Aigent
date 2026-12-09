@@ -4,13 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { AppError } from '../server/errors.mjs';
-import { ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
+import { ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
 import { BridgeRegistry } from './bridges.mjs';
 import { createLocalSystemBridge } from './local-system-bridge.mjs';
 import { ToolRuntime } from './tool-runtime.mjs';
 import { ToolJournal } from './tool-journal.mjs';
 import { SkillRegistry } from './skills.mjs';
 import { McpConnections } from './mcp-client.mjs';
+import { workspaceToolDefinitions } from './workspace-tools.mjs';
+import { ToolSettingsStore } from './tool-settings.mjs';
 import {
   BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
@@ -81,6 +83,15 @@ export async function createCapabilityService(options) {
     const { conversation } = await chatStore.getConversation(conversationId);
     return { sessionId: conversation.id, projectId: conversation.projectId };
   };
+  const toolSettings = options.toolSettings ?? new ToolSettingsStore(dataDirectory);
+  // Host-side project directory resolution for workspace tools. The model
+  // only ever supplies paths relative to this directory.
+  const resolveProjectDirectory = async (projectId) => {
+    if (projectId === ROOT_PROJECT_ID) return adapter.rootDirectory;
+    const result = await adapter.getProject(projectId);
+    if (!result || result.missing || result.project?.directoryStatus === 'missing') return null;
+    return result.project.directory;
+  };
   try {
     await journal.initialize();
     const primary = options.systemBridge ?? createLocalSystemBridge({ adapter });
@@ -97,6 +108,12 @@ export async function createCapabilityService(options) {
           name: id.replace(/[.:-]/g, '_'),
           description: capability.description,
           sideEffects: capability.sideEffects ?? 'unknown',
+          risk:
+            capability.name === 'project.create'
+              ? 'write'
+              : capability.sideEffects === 'none' || capability.name === 'project.inspect'
+                ? 'read'
+                : 'write',
           inputSchema:
             capability.name === 'project.create'
               ? {
@@ -133,6 +150,7 @@ export async function createCapabilityService(options) {
       id: 'skill.load',
       name: 'skill',
       sideEffects: 'none',
+      risk: 'read',
       description: '按名称加载当前会话可见技能的完整指令，不执行技能附带脚本。',
       inputSchema: {
         type: 'object',
@@ -147,6 +165,7 @@ export async function createCapabilityService(options) {
       id: 'skill.resource.read',
       name: 'skill_resource_read',
       sideEffects: 'none',
+      risk: 'read',
       description: '按需读取所选技能目录内的 UTF-8 参考资料，不执行资源文件。',
       inputSchema: {
         type: 'object',
@@ -157,6 +176,8 @@ export async function createCapabilityService(options) {
       outputSchema: { type: 'object' },
       execute: (args, context) => skills.readResource(args, context),
     });
+    for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
+      runtime.registerBuiltin(definition);
     for (const server of options.mcpServers ?? config.mcpServers ?? []) {
       try {
         await mcp.connect(server);
@@ -174,25 +195,97 @@ export async function createCapabilityService(options) {
     throw error;
   }
   let closing;
+  // Enriched tool view shared by the catalog API, tool settings and the
+  // agent loop: kind (builtin/mcp/skill), stable settings key, risk level
+  // (read/write/execute), enabled state and the model-facing input schema.
+  async function toolCatalog() {
+    const settings = await toolSettings.get();
+    return (await runtime.listTools()).map((tool) => {
+      const definition = tool.definition ?? {};
+      const isMcp = tool.reference.kind === 'mcp';
+      const isSkill =
+        tool.reference.kind === 'builtin' &&
+        ['skill.load', 'skill.resource.read'].includes(tool.reference.toolId);
+      const key = isMcp
+        ? `mcp:${tool.reference.connectionId}/${tool.reference.remoteName}`
+        : definition.name;
+      const risk = isMcp
+        ? definition.annotations?.readOnlyHint === true
+          ? 'read'
+          : definition.annotations?.destructiveHint === true
+            ? 'execute'
+            : 'write'
+        : (definition.risk ?? (definition.sideEffects === 'none' ? 'read' : 'write'));
+      return {
+        ...tool,
+        kind: isMcp ? 'mcp' : isSkill ? 'skill' : 'builtin',
+        key,
+        name: definition.name,
+        description: typeof definition.description === 'string' ? definition.description : '',
+        inputSchema: definition.inputSchema ?? { type: 'object', properties: {} },
+        sideEffects: definition.sideEffects ?? (isMcp ? 'unknown' : 'none'),
+        risk,
+        enabled: settings.tools[key]?.enabled ?? true,
+      };
+    });
+  }
+  async function mergedToolSettings() {
+    const settings = await toolSettings.get();
+    const tools = {};
+    for (const tool of await toolCatalog()) tools[tool.key] = { enabled: tool.enabled };
+    // Keep overrides for tools that are not currently registered (e.g. an
+    // MCP server that is offline) so re-enabling later is not lost.
+    for (const [key, value] of Object.entries(settings.tools)) tools[key] ??= value;
+    return { ...settings, tools };
+  }
   return {
     runtime,
     bridges,
     skills,
     mcp,
     journal,
+    toolSettings,
     resolveContext,
+    resolveProjectDirectory,
+    agentConfig: {
+      maxSteps:
+        Number.isSafeInteger(options.maxToolSteps) && options.maxToolSteps > 0
+          ? Math.min(options.maxToolSteps, 50)
+          : 10,
+      approvalTimeoutMs:
+        Number.isSafeInteger(options.approvalTimeoutMs) && options.approvalTimeoutMs > 0
+          ? Math.min(options.approvalTimeoutMs, 600_000)
+          : 120_000,
+    },
+    toolCatalog,
+    async getToolSettings() {
+      return mergedToolSettings();
+    },
+    async updateToolSettings(patch) {
+      await toolSettings.update(patch);
+      return mergedToolSettings();
+    },
+    recordToolLog(entry) {
+      return toolSettings.record(entry);
+    },
+    listToolLogs(limit) {
+      return toolSettings.list(limit);
+    },
     async catalog(conversationId = ROOT_CONVERSATION_ID) {
       const context = await resolveContext(conversationId);
+      const settings = await toolSettings.get();
       return {
         schemaVersion: CAPABILITY_SCHEMA_VERSION,
         conversationId,
         projectId: context.projectId,
         bridges: bridges.list(),
-        tools: await runtime.listTools(),
+        tools: await toolCatalog(),
         skills: await skills.list(context),
         mcpConnections: mcp.listConnections(),
         diagnostics: failures,
-        agentLoopConnected: false,
+        approvalMode: settings.approvalMode,
+        toolsEnabledDefault: settings.toolsEnabledDefault,
+        agentLoopConnected: true,
       };
     },
     async systemCommand(capability, args) {

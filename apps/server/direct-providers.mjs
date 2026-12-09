@@ -202,15 +202,108 @@ async function postJson(url, headers, payload, env) {
   return { status: response.status, text };
 }
 
-function mergedInput(messages) {
-  return messages
-    .reduce((merged, message) => {
-      const last = merged.at(-1);
-      if (last?.role === message.role) last.content += `\n${message.content}`;
-      else merged.push({ ...message });
-      return merged;
-    }, [])
-    .map((message) => ({ role: message.role, content: message.content }));
+// Internal agent-loop message shapes (host-side only):
+//   { role: 'system'|'user'|'assistant', content }
+//   { role: 'assistant', content, toolCalls: [{ id, name, arguments }] }
+//   { role: 'tool', toolCallId, name, content }
+// Tool definitions are neutral: [{ name, description, parameters }].
+const isToolMessage = (message) => message?.role === 'tool';
+const hasToolCalls = (message) =>
+  message?.role === 'assistant' && Array.isArray(message.toolCalls) && message.toolCalls.length > 0;
+
+function mergePlain(messages) {
+  const merged = [];
+  for (const message of messages) {
+    const last = merged.at(-1);
+    if (
+      last &&
+      !isToolMessage(message) &&
+      !hasToolCalls(message) &&
+      !isToolMessage(last) &&
+      !hasToolCalls(last) &&
+      last.role === message.role
+    )
+      last.content += `\n${message.content}`;
+    else merged.push({ ...message });
+  }
+  return merged;
+}
+
+export function responsesInput(messages) {
+  const input = [];
+  for (const message of mergePlain(messages)) {
+    if (isToolMessage(message)) {
+      input.push({
+        type: 'function_call_output',
+        call_id: message.toolCallId,
+        output: message.content,
+      });
+    } else if (hasToolCalls(message)) {
+      if (message.content) input.push({ role: 'assistant', content: message.content });
+      for (const call of message.toolCalls)
+        input.push({
+          type: 'function_call',
+          call_id: call.id,
+          name: call.name,
+          arguments: call.arguments,
+        });
+    } else input.push({ role: message.role, content: message.content });
+  }
+  return input;
+}
+
+export function chatMessages(messages) {
+  return mergePlain(messages).map((message) => {
+    if (isToolMessage(message))
+      return { role: 'tool', tool_call_id: message.toolCallId, content: message.content };
+    if (hasToolCalls(message))
+      return {
+        role: 'assistant',
+        content: message.content || null,
+        tool_calls: message.toolCalls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      };
+    return { role: message.role, content: message.content };
+  });
+}
+
+export const responsesTools = (tools) =>
+  tools.map((tool) => ({
+    type: 'function',
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }));
+
+export const chatTools = (tools) =>
+  tools.map((tool) => ({
+    type: 'function',
+    function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+  }));
+
+export function toolCallsFromResponsesOutput(output) {
+  if (!Array.isArray(output)) return [];
+  return output
+    .filter((item) => item?.type === 'function_call' && typeof item.name === 'string')
+    .map((item, index) => ({
+      id: typeof item.call_id === 'string' && item.call_id ? item.call_id : `call_${index}`,
+      name: item.name,
+      arguments: typeof item.arguments === 'string' ? item.arguments : '{}',
+    }));
+}
+
+export function toolCallsFromChatMessage(message) {
+  if (!Array.isArray(message?.tool_calls)) return [];
+  return message.tool_calls
+    .filter((call) => typeof call?.function?.name === 'string')
+    .map((call, index) => ({
+      id: typeof call.id === 'string' && call.id ? call.id : `call_${index}`,
+      name: call.function.name,
+      arguments: typeof call.function.arguments === 'string' ? call.function.arguments : '{}',
+    }));
 }
 
 function upstreamError(status, parsed, key) {
@@ -239,7 +332,7 @@ function upstreamError(status, parsed, key) {
   );
 }
 
-function directRequest(entry, modelName, messages, stream) {
+function directRequest(entry, modelName, messages, stream, tools = null) {
   const useResponses = typeof entry.responses === 'string' && entry.responses;
   const base = useResponses ? entry.responses : entry.chat;
   if (!base || !entry.key) {
@@ -256,13 +349,20 @@ function directRequest(entry, modelName, messages, stream) {
       delete headers[name];
   }
   headers.Authorization = `Bearer ${entry.key}`;
+  const withTools = Array.isArray(tools) && tools.length > 0;
   const payload = useResponses
-    ? { model: modelName, input: mergedInput(messages), ...(stream ? { stream: true } : {}) }
+    ? {
+        model: modelName,
+        input: responsesInput(messages),
+        ...(stream ? { stream: true } : {}),
+        ...(withTools ? { tools: responsesTools(tools), tool_choice: 'auto' } : {}),
+      }
     : {
         model: modelName,
-        messages: mergedInput(messages),
+        messages: chatMessages(messages),
         stream: !!stream,
         ...(stream ? { stream_options: { include_usage: true } } : {}),
+        ...(withTools ? { tools: chatTools(tools), tool_choice: 'auto' } : {}),
       };
   return { useResponses, url, headers, payload };
 }
@@ -293,7 +393,9 @@ export function usageOf(usage) {
 function parsedReply(parsed, useResponses, modelName) {
   if (!record(parsed)) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
   let content = null;
+  let toolCalls = [];
   if (useResponses) {
+    toolCalls = toolCallsFromResponsesOutput(parsed.output);
     if (typeof parsed.output_text === 'string') content = parsed.output_text;
     else if (Array.isArray(parsed.output)) {
       content = parsed.output
@@ -304,14 +406,18 @@ function parsedReply(parsed, useResponses, modelName) {
         .join('');
     }
   } else {
-    content = parsed.choices?.[0]?.message?.content ?? null;
+    const message = parsed.choices?.[0]?.message;
+    content = message?.content ?? null;
+    toolCalls = toolCallsFromChatMessage(message);
   }
-  if (typeof content !== 'string' || !content.trim())
+  if (typeof content !== 'string') content = '';
+  if (!content.trim() && toolCalls.length === 0)
     throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
   return {
     model: typeof parsed.model === 'string' ? parsed.model : modelName,
     content: content.slice(0, 100_000),
     usage: usageOf(parsed.usage),
+    toolCalls,
   };
 }
 
@@ -319,8 +425,14 @@ function parsedReply(parsed, useResponses, modelName) {
  * Direct chat against one stored provider entry.
  * Returns { model, content, usage } like the gateway chat path.
  */
-export async function directChat(entry, modelName, messages, env = process.env) {
-  const { useResponses, url, headers, payload } = directRequest(entry, modelName, messages, false);
+export async function directChat(entry, modelName, messages, env = process.env, options = {}) {
+  const { useResponses, url, headers, payload } = directRequest(
+    entry,
+    modelName,
+    messages,
+    false,
+    options.tools ?? null,
+  );
   let result;
   try {
     result = await postJson(url, headers, payload, env);
@@ -348,9 +460,21 @@ export async function directChat(entry, modelName, messages, env = process.env) 
  * back to a single delta. Abort via options.signal (stop generation).
  */
 export async function directChatStream(entry, modelName, messages, options = {}) {
-  const { onDelta = () => {}, onReasoning = () => {}, signal, idleTimeoutMs } = options;
+  const {
+    onDelta = () => {},
+    onReasoning = () => {},
+    signal,
+    idleTimeoutMs,
+    tools = null,
+  } = options;
   const idleMs = idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
-  const { useResponses, url, headers, payload } = directRequest(entry, modelName, messages, true);
+  const { useResponses, url, headers, payload } = directRequest(
+    entry,
+    modelName,
+    messages,
+    true,
+    tools,
+  );
   const controller = new AbortController();
   let idleTimer = null;
   let timedOut = false;
@@ -367,6 +491,28 @@ export async function directChatStream(entry, modelName, messages, options = {})
   let content = '';
   let model = modelName;
   let usage = null;
+  // Streamed tool calls, keyed by responses item id / chat index.
+  const pendingCalls = new Map();
+  const callSlot = (key, seed = {}) => {
+    if (!pendingCalls.has(key))
+      pendingCalls.set(key, {
+        id: seed.id ?? null,
+        name: seed.name ?? '',
+        arguments: seed.arguments ?? '',
+      });
+    const slot = pendingCalls.get(key);
+    if (seed.id) slot.id = seed.id;
+    if (seed.name) slot.name = seed.name;
+    return slot;
+  };
+  const collectedToolCalls = () =>
+    [...pendingCalls.values()]
+      .filter((call) => call.name)
+      .map((call, index) => ({
+        id: call.id || `call_${index}`,
+        name: call.name,
+        arguments: call.arguments || '{}',
+      }));
   const emit = (text) => {
     if (typeof text !== 'string' || !text) return;
     content += text;
@@ -409,7 +555,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
       if (!response.ok) throw upstreamError(response.status, parsed, entry.key);
       // No streaming support upstream: plain JSON reply as one delta.
       const reply = parsedReply(parsed, useResponses, modelName);
-      emit(reply.content);
+      if (reply.content) emit(reply.content);
       return reply;
     }
     const reader = response.body.getReader();
@@ -430,7 +576,29 @@ export async function directChatStream(entry, modelName, messages, options = {})
         return;
       }
       if (useResponses) {
-        if (event.type === 'response.output_text.delta') emit(event.delta);
+        if (event.type === 'response.output_item.added' && event.item?.type === 'function_call') {
+          callSlot(event.item.id ?? `index:${event.output_index}`, {
+            id: event.item.call_id,
+            name: event.item.name,
+            arguments: typeof event.item.arguments === 'string' ? event.item.arguments : '',
+          });
+        } else if (event.type === 'response.function_call_arguments.delta') {
+          const slot = callSlot(event.item_id ?? `index:${event.output_index}`);
+          if (typeof event.delta === 'string') slot.arguments += event.delta;
+        } else if (event.type === 'response.function_call_arguments.done') {
+          const slot = callSlot(event.item_id ?? `index:${event.output_index}`);
+          if (typeof event.arguments === 'string') slot.arguments = event.arguments;
+        } else if (
+          event.type === 'response.output_item.done' &&
+          event.item?.type === 'function_call'
+        ) {
+          const slot = callSlot(event.item.id ?? `index:${event.output_index}`, {
+            id: event.item.call_id,
+            name: event.item.name,
+          });
+          if (typeof event.item.arguments === 'string' && event.item.arguments)
+            slot.arguments = event.item.arguments;
+        } else if (event.type === 'response.output_text.delta') emit(event.delta);
         else if (
           event.type === 'response.reasoning_summary_text.delta' ||
           event.type === 'response.reasoning_text.delta'
@@ -439,7 +607,16 @@ export async function directChatStream(entry, modelName, messages, options = {})
         else if (event.type === 'response.completed' && record(event.response)) {
           if (typeof event.response.model === 'string') model = event.response.model;
           if (record(event.response.usage)) usage = event.response.usage;
-          if (!content) {
+          for (const call of toolCallsFromResponsesOutput(event.response.output)) {
+            const existing = [...pendingCalls.values()].find(
+              (slot) => slot.id === call.id || (slot.name === call.name && !slot.arguments),
+            );
+            if (existing) {
+              existing.id = call.id;
+              if (call.arguments && call.arguments !== '{}') existing.arguments = call.arguments;
+            } else callSlot(`completed:${call.id}`, call);
+          }
+          if (!content && pendingCalls.size === 0) {
             try {
               emit(parsedReply(event.response, true, modelName).content);
             } catch {}
@@ -455,6 +632,16 @@ export async function directChatStream(entry, modelName, messages, options = {})
         const delta = choice?.delta ?? choice?.message ?? {};
         if (typeof delta.reasoning_content === 'string') onReasoning(delta.reasoning_content);
         if (typeof delta.content === 'string') emit(delta.content);
+        if (Array.isArray(delta.tool_calls)) {
+          for (const part of delta.tool_calls) {
+            const slot = callSlot(`index:${part.index ?? 0}`, {
+              id: part.id,
+              name: part.function?.name,
+            });
+            if (typeof part.function?.arguments === 'string')
+              slot.arguments += part.function.arguments;
+          }
+        }
         if (event.error) throw upstreamError(502, event, entry.key);
       }
     };
@@ -491,10 +678,13 @@ export async function directChatStream(entry, modelName, messages, options = {})
     clearTimeout(idleTimer);
     signal?.removeEventListener('abort', onAbort);
   }
-  if (!content.trim()) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+  const toolCalls = collectedToolCalls();
+  if (!content.trim() && toolCalls.length === 0)
+    throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
   return {
     model,
     content: content.slice(0, 100_000),
     usage: usageOf(usage),
+    toolCalls,
   };
 }

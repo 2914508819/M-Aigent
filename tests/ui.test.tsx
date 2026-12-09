@@ -98,6 +98,7 @@ interface ServerMessage {
   role: 'user' | 'assistant';
   text: string;
   attachments?: string[];
+  toolSteps?: { name: string; status: string; durationMs: number; summary: string }[];
   status: 'completed' | 'failed';
   kind: 'message' | 'receipt' | 'legacy';
   createdAt: string;
@@ -194,6 +195,37 @@ let deferredMessageResponse: ReturnType<typeof deferResponse> | null = null;
 let postCount = 0;
 let inspectCount = 0;
 let fetchRequests: { url: string; method: string }[] = [];
+// Real tool backend fixtures (capabilities / settings / logs / approvals).
+let toolSettingsState: any;
+let toolSettingsPuts: any[] = [];
+let toolLogsState: any[] = [];
+let approvalPosts: any[] = [];
+let failCapabilities = false;
+let failToolSettingsPut = false;
+let includeMcpFixture = false;
+let scriptedStream: {
+  frames: string[];
+  assistantText: string;
+  toolSteps?: any[];
+  final?: any;
+} | null = null;
+let finishScriptedStream: (() => void) | null = null;
+function toolFixture(kind: string, key: string, name: string, risk: string, description: string) {
+  return {
+    kind,
+    key,
+    name,
+    description,
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string', description: '相对路径' } },
+      required: ['path'],
+    },
+    sideEffects: risk === 'read' ? 'none' : risk === 'write' ? 'filesystem' : 'process',
+    risk,
+    enabled: toolSettingsState.tools[key]?.enabled ?? true,
+  };
+}
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 globalThis.fetch = async (input, options) => {
@@ -201,7 +233,65 @@ globalThis.fetch = async (input, options) => {
   const path = String(input);
   const method = options?.method ?? 'GET';
   fetchRequests.push({ url: path, method });
-  if (method === 'POST') assert.equal(new Headers(options?.headers).get('X-M-Aigent'), '1');
+  if (method === 'POST' || method === 'PUT')
+    assert.equal(new Headers(options?.headers).get('X-M-Aigent'), '1');
+  if (path === '/api/capabilities' && method === 'GET') {
+    if (failCapabilities) return json({ error: '工具目录暂时不可用（测试）' }, 500);
+    return json({
+      schemaVersion: 1,
+      tools: [
+        toolFixture('builtin', 'file_read', 'file_read', 'read', '读取项目内文件'),
+        toolFixture('builtin', 'file_write', 'file_write', 'write', '写入项目内文件'),
+        toolFixture('builtin', 'shell_exec', 'shell_exec', 'execute', '在本机执行命令'),
+        toolFixture('skill', 'skill.load', 'skill.load', 'read', '加载技能说明'),
+        ...(includeMcpFixture
+          ? [toolFixture('mcp', 'mcp:docs/search', 'docs_search', 'read', '搜索文档')]
+          : []),
+      ],
+      skills: {
+        skills: [
+          {
+            name: 'workspace-inspection',
+            description: '检查工作区结构',
+            sourceId: 'builtin-skills',
+            reference: { sourceId: 'builtin-skills', name: 'workspace-inspection' },
+          },
+        ],
+        diagnostics: [],
+      },
+      mcpConnections: includeMcpFixture
+        ? [{ id: 'docs', label: 'docs', transport: 'stdio', status: 'connected', toolCount: 1 }]
+        : [],
+      approvalMode: toolSettingsState.approvalMode,
+      toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
+      agentLoopConnected: true,
+    });
+  }
+  if (path === '/api/tools/settings' && method === 'GET')
+    return json(structuredClone(toolSettingsState));
+  if (path === '/api/tools/settings' && method === 'PUT') {
+    const body = JSON.parse(String(options?.body));
+    toolSettingsPuts.push(structuredClone(body));
+    if (failToolSettingsPut) return json({ error: '工具设置保存失败（测试）' }, 500);
+    if (body.approvalMode) toolSettingsState.approvalMode = body.approvalMode;
+    if (typeof body.toolsEnabledDefault === 'boolean')
+      toolSettingsState.toolsEnabledDefault = body.toolsEnabledDefault;
+    if (body.tools)
+      for (const [key, value] of Object.entries<any>(body.tools))
+        toolSettingsState.tools[key] = { enabled: value.enabled };
+    return json(structuredClone(toolSettingsState));
+  }
+  if (path.startsWith('/api/tools/logs') && method === 'GET')
+    return json({ logs: structuredClone(toolLogsState) });
+  const approvalPath = path.match(/^\/api\/tool-approvals\/([^/]+)$/);
+  if (approvalPath && method === 'POST') {
+    const approvalId = decodeURIComponent(approvalPath[1]);
+    const body = JSON.parse(String(options?.body));
+    approvalPosts.push({ approvalId, ...body });
+    if (approvalId === 'expired-approval')
+      return json({ error: '该审批不存在、已处理或已超时。' }, 404);
+    return json({ approvalId, decision: body.decision });
+  }
   if (path === '/magpie/' && method === 'GET')
     return new Response('<html><body>Magpie</body></html>', { status: 200 });
   if (path === '/api/model-gateway' && method === 'GET') return json(disconnectedGateway());
@@ -233,7 +323,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.4.3' },
+      app: { name: 'M-Aigent', version: '0.1.5.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +346,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.4.3', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.5.0', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -488,25 +578,36 @@ globalThis.fetch = async (input, options) => {
           createdAt: now,
           updatedAt: now,
         },
-        failModelReply
+        scriptedStream
           ? {
-              id: `failed-${body.id}`,
+              id: `assistant-${body.id}`,
               role: 'assistant' as const,
-              text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
+              text: scriptedStream.assistantText,
+              ...(scriptedStream.toolSteps ? { toolSteps: scriptedStream.toolSteps } : {}),
               kind: 'message' as const,
-              status: 'failed' as const,
-              createdAt: now,
-              updatedAt: now,
-            }
-          : {
-              id: `receipt-${body.id}`,
-              role: 'assistant' as const,
-              text: '消息已保存在服务端。尚未调用 AI、读取附件或启动任务。',
-              kind: 'receipt' as const,
               status: 'completed' as const,
               createdAt: now,
               updatedAt: now,
-            },
+            }
+          : failModelReply
+            ? {
+                id: `failed-${body.id}`,
+                role: 'assistant' as const,
+                text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
+                kind: 'message' as const,
+                status: 'failed' as const,
+                createdAt: now,
+                updatedAt: now,
+              }
+            : {
+                id: `receipt-${body.id}`,
+                role: 'assistant' as const,
+                text: '消息已保存在服务端。尚未调用 AI、读取附件或启动任务。',
+                kind: 'receipt' as const,
+                status: 'completed' as const,
+                createdAt: now,
+                updatedAt: now,
+              },
       );
       conversation.updatedAt = now;
     }
@@ -518,6 +619,7 @@ globalThis.fetch = async (input, options) => {
     const finalPayload = {
       conversation,
       replayed,
+      ...(scriptedStream?.final ?? {}),
       ...(failModelReply && !replayed
         ? {
             modelError: {
@@ -527,6 +629,33 @@ globalThis.fetch = async (input, options) => {
           }
         : {}),
     };
+    if (path.endsWith('/messages/stream') && scriptedStream) {
+      const scripted = scriptedStream;
+      const encoder = new TextEncoder();
+      const bodyStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: saved\ndata: ${JSON.stringify({ conversation, replayed })}\n\n` +
+                scripted.frames.join(''),
+            ),
+          );
+          finishScriptedStream = () => {
+            controller.enqueue(
+              encoder.encode(
+                `event: delta\ndata: ${JSON.stringify({ text: scripted.assistantText })}\n\n` +
+                  `event: done\ndata: ${JSON.stringify(finalPayload)}\n\n`,
+              ),
+            );
+            controller.close();
+          };
+        },
+      });
+      return new Response(bodyStream, {
+        status: 201,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }
     if (path.endsWith('/messages/stream')) {
       const assistant = conversation.messages.at(-1);
       const events = [
@@ -574,6 +703,15 @@ beforeEach(() => {
   postCount = 0;
   inspectCount = 0;
   fetchRequests = [];
+  toolSettingsState = { approvalMode: 'ask', toolsEnabledDefault: true, tools: {} };
+  toolSettingsPuts = [];
+  toolLogsState = [];
+  approvalPosts = [];
+  failCapabilities = false;
+  failToolSettingsPut = false;
+  includeMcpFixture = false;
+  scriptedStream = null;
+  finishScriptedStream = null;
   dom.window.history.replaceState({}, '', '/');
   document.documentElement.dataset.theme = 'light';
 });
@@ -814,14 +952,11 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
     const tabs = within(page).getByRole('tablist', { name: `${name}分类`, exact: true });
     assert.equal(tabs.closest('.page-toolbar'), firstContent);
     if (name === '工具') {
-      const add = within(page).getByRole('button', { name: '添加MCP 服务', exact: true });
-      assert.equal(add.closest('.page-toolbar'), firstContent);
-      assert.ok(within(page).getByText('配置示例，尚未绑定后端工具目录。', { exact: true }));
-      assert.ok(
-        within(page)
-          .getAllByText('未接入', { exact: true })
-          .every((badge) => badge.closest('.badge')),
-      );
+      // Real backend catalog, no demo entries or add-command forms.
+      assert.ok(await within(page).findByText('file_read', { exact: true }));
+      assert.ok(within(page).getByText(/真实后端目录/));
+      assert.equal(within(page).queryByText(/配置示例|演示已启用|未接入/), null);
+      assert.equal(within(page).queryByRole('button', { name: /添加/ }), null);
     } else {
       const label = '演示数据';
       const badge = await waitFor(() => within(page).getByText(label, { exact: true }));
@@ -1579,13 +1714,13 @@ test('状态与工具分类在浅深主题切换时始终只有一个选中按�
     await user.click(screen.getByRole('tab', { name: /^任务/ }));
     assertSelectedTab('状态分类', /^任务/);
     await navigate(user, '工具');
-    assertSelectedTab('工具分类', /^MCP/);
-    for (const label of [/^HTTP API/, /^脚本/, /^内置能力/, /^MCP/]) {
+    assertSelectedTab('工具分类', /^内置/);
+    for (const label of [/^MCP/, /^技能/, /^调用日志/, /^内置/]) {
       await user.click(screen.getByRole('tab', { name: label }));
       assertSelectedTab('工具分类', label);
       assert.equal(document.querySelector('.tools-banner, .page-heading, .eyebrow'), null);
-      assert.ok(screen.getByText('配置示例，尚未绑定后端工具目录。', { exact: true }));
     }
+    assert.ok(await screen.findByText('file_read', { exact: true }));
   }
   assert.equal(conversationPosts.length, 0);
   assert.equal(messagePosts.length, 0);
@@ -1611,34 +1746,296 @@ test('演示任务与记忆可以添加，记忆可检索和移除', async () =>
   assert.ok(screen.getByText('没有找到这条记忆', { exact: true }));
 });
 
-test('工具四项分类，MCP 配置不运行命令，HTTP 地址校验', async () => {
+test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化与失败回滚、详情 schema', async () => {
   const user = await start();
   await navigate(user, '工具');
   assert.equal(
     within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
     4,
   );
-  await user.click(screen.getByRole('button', { name: '添加MCP 服务', exact: true }));
-  await user.type(screen.getByLabelText('显示名称', { exact: true }), '测试MCP');
-  await user.type(screen.getByLabelText('启动命令（仅作为文本保存）'), 'node mock.mjs');
-  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
-  assert.equal(state().tools.at(-1).marked, false);
-  assert.equal(state().tools.at(-1).count, 0);
-  await user.click(screen.getByRole('button', { name: '查看配置 测试MCP', exact: true }));
-  await user.click(screen.getByRole('switch', { name: '标记演示启用 测试MCP', exact: true }));
-  assert.ok(screen.getByText('只改变界面标记，不建立实际连接。'));
-  await user.click(screen.getByRole('button', { name: '完成', exact: true }));
-  await user.click(screen.getByRole('tab', { name: /^HTTP API/ }));
-  await user.click(screen.getByRole('button', { name: '添加HTTP API', exact: true }));
-  await user.type(screen.getByLabelText('显示名称', { exact: true }), '测试API');
-  const endpoint = screen.getByLabelText('服务地址', { exact: true });
-  await user.type(endpoint, 'file:///etc/passwd');
-  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
-  assert.ok(screen.getByRole('alert').textContent?.includes('http://'));
-  await user.clear(endpoint);
-  await user.type(endpoint, 'https://example.com/api');
-  await user.click(screen.getByRole('button', { name: '保存配置示例', exact: true }));
-  assert.equal(state().tools.at(-1).name, '测试API');
+  // Builtin list from /api/capabilities with risk badges, no demo tools.
+  assert.ok(await screen.findByText('file_read', { exact: true }));
+  assert.ok(screen.getByText('读取项目内文件', { exact: true }));
+  assert.ok(screen.getByText('只读', { exact: true }).closest('.badge'));
+  assert.ok(screen.getByText('写入', { exact: true }).closest('.badge'));
+  assert.ok(screen.getByText('执行', { exact: true }).closest('.badge'));
+  assert.equal(screen.queryByText('浏览器', { exact: true }), null);
+  assert.match(document.body.textContent ?? '', /审批模式：询问/);
+  // Toggle off persists via PUT settings and echoes back.
+  const writeSwitch = screen.getByRole('switch', { name: '停用工具 file_write', exact: true });
+  assert.equal(writeSwitch.getAttribute('aria-checked'), 'true');
+  await user.click(writeSwitch);
+  await waitFor(() =>
+    assert.equal(
+      screen
+        .getByRole('switch', { name: '启用工具 file_write', exact: true })
+        .getAttribute('aria-checked'),
+      'false',
+    ),
+  );
+  assert.deepEqual(toolSettingsPuts.at(-1), { tools: { file_write: { enabled: false } } });
+  assert.equal(toolSettingsState.tools.file_write.enabled, false);
+  // Failed PUT rolls the switch back and says so.
+  failToolSettingsPut = true;
+  await user.click(screen.getByRole('switch', { name: '停用工具 shell_exec', exact: true }));
+  await waitFor(() => assert.match(document.body.textContent ?? '', /启停保存失败，已恢复原状态/));
+  assert.equal(
+    screen
+      .getByRole('switch', { name: '停用工具 shell_exec', exact: true })
+      .getAttribute('aria-checked'),
+    'true',
+  );
+  failToolSettingsPut = false;
+  // Detail modal shows pretty-printed parameter schema.
+  await user.click(screen.getByRole('button', { name: '查看工具详情 file_read', exact: true }));
+  const dialog = screen.getByRole('dialog');
+  assert.match(dialog.textContent ?? '', /参数 Schema/);
+  assert.match(dialog.textContent ?? '', /"path"/);
+  assert.match(dialog.textContent ?? '', /只读工具自动执行/);
+  await user.click(within(dialog).getByRole('button', { name: '完成', exact: true }));
+  // MCP empty state: config lives in trusted local config, no command form.
+  await user.click(screen.getByRole('tab', { name: /^MCP/ }));
+  assert.ok(screen.getByText('尚未连接 MCP 服务', { exact: true }));
+  assert.match(document.body.textContent ?? '', /MAIGENT_CAPABILITIES_CONFIG/);
+  assert.match(document.body.textContent ?? '', /不在页面里填写启动命令/);
+  // Skills list + skill tools with switches.
+  await user.click(screen.getByRole('tab', { name: /^技能/ }));
+  assert.ok(screen.getByText('workspace-inspection', { exact: true }));
+  assert.ok(screen.getByText('检查工作区结构', { exact: true }));
+  assert.ok(screen.getByText('skill.load', { exact: true }));
+  assert.ok(screen.getByRole('switch', { name: '停用工具 skill.load', exact: true }));
+});
+
+test('工具页 MCP 已连接时显示连接与工具，目录加载失败可重试，调用日志可刷新', async () => {
+  includeMcpFixture = true;
+  toolLogsState = [
+    {
+      id: 'log-1',
+      at: new Date().toISOString(),
+      conversationId: ROOT_CONVERSATION,
+      tool: 'file_read',
+      kind: 'builtin',
+      status: 'succeeded',
+      durationMs: 42,
+      argumentsSummary: 'path=README.md',
+      summary: '读取完成',
+    },
+    {
+      id: 'log-2',
+      at: new Date().toISOString(),
+      tool: 'shell_exec',
+      kind: 'builtin',
+      status: 'denied',
+      durationMs: 120000,
+      argumentsSummary: 'command=rm -rf x',
+      summary: '用户拒绝，未执行',
+    },
+  ];
+  const user = await start();
+  await navigate(user, '工具');
+  await user.click(screen.getByRole('tab', { name: /^MCP/ }));
+  assert.ok(await screen.findByText('docs_search', { exact: true }));
+  assert.ok(screen.getByText('connected', { exact: true }));
+  await user.click(screen.getByRole('tab', { name: /^调用日志/ }));
+  assert.ok(await screen.findByText('path=README.md', { exact: true }));
+  assert.ok(screen.getByText('读取完成', { exact: true }));
+  assert.ok(screen.getByText('已拒绝', { exact: true }));
+  assert.ok(screen.getByText('42ms', { exact: true }));
+  toolLogsState = [
+    {
+      id: 'log-3',
+      at: new Date().toISOString(),
+      tool: 'file_write',
+      kind: 'builtin',
+      status: 'failed',
+      durationMs: 1500,
+      argumentsSummary: 'path=a.txt content=<12 bytes>',
+      summary: '写入失败',
+    },
+  ];
+  await user.click(screen.getByRole('button', { name: '刷新日志', exact: true }));
+  assert.ok(await screen.findByText('写入失败', { exact: true }));
+  assert.ok(screen.getByText('1.5s', { exact: true }));
+  // Catalog failure is explicit with retry.
+  failCapabilities = true;
+  await user.click(screen.getByRole('tab', { name: /^内置/ }));
+  await user.click(screen.getByRole('button', { name: '刷新目录', exact: true }));
+  assert.ok(await screen.findByText('工具目录读取失败', { exact: true }));
+  failCapabilities = false;
+  await user.click(screen.getByRole('button', { name: '重试', exact: true }));
+  assert.ok(await screen.findByText('file_read', { exact: true }));
+});
+
+test('对话工具开关：默认取后端、本地持久化、关=纯聊天随发送带上', async () => {
+  toolSettingsState.toolsEnabledDefault = false;
+  const user = await start();
+  const toggle = await screen.findByRole('switch', { name: '对话工具开关', exact: true });
+  await waitFor(() => assert.equal(toggle.getAttribute('aria-checked'), 'false'));
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '纯聊天一条');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.equal(messagePosts.length, 1));
+  assert.equal(messagePosts[0].toolsEnabled, false);
+  await waitForSaved('纯聊天一条');
+  await user.click(toggle);
+  assert.equal(toggle.getAttribute('aria-checked'), 'true');
+  assert.equal(localStorage.getItem('m-aigent.tools-enabled'), '1');
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '开工具一条');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.equal(messagePosts.length, 2));
+  assert.equal(messagePosts[1].toolsEnabled, true);
+  await waitForSaved('开工具一条');
+  // Local choice survives reload even though backend default is off.
+  cleanup();
+  const again = await start();
+  const toggleAgain = await screen.findByRole('switch', { name: '对话工具开关', exact: true });
+  await waitFor(() => assert.equal(toggleAgain.getAttribute('aria-checked'), 'true'));
+  void again;
+});
+
+test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统计', async () => {
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  scriptedStream = {
+    frames: [
+      `event: tool_call\ndata: ${JSON.stringify({ callId: 'c1', name: 'file_read', argumentsSummary: 'path=README.md', risk: 'read', status: 'running' })}\n\n`,
+      `event: tool_result\ndata: ${JSON.stringify({ callId: 'c1', name: 'file_read', status: 'succeeded', durationMs: 42, summary: '读取完成' })}\n\n`,
+      `event: tool_call\ndata: ${JSON.stringify({ callId: 'c2', name: 'file_write', argumentsSummary: 'path=out.txt content=<5 bytes>', risk: 'write', status: 'awaiting_approval' })}\n\n`,
+      `event: approval_request\ndata: ${JSON.stringify({ approvalId: 'ap-1', callId: 'c2', name: 'file_write', arguments: { path: 'out.txt', content: 'hello' }, summary: 'path=out.txt content=<5 bytes>', risk: 'write', expiresAt })}\n\n`,
+    ],
+    assistantText: '已写好文件。',
+    toolSteps: [
+      { name: 'file_read', status: 'succeeded', durationMs: 42, summary: '读取完成' },
+      { name: 'file_write', status: 'succeeded', durationMs: 30, summary: '写入完成' },
+    ],
+    final: {
+      toolSteps: 2,
+      toolMs: 72,
+      toolStepDetails: [
+        { name: 'file_read', status: 'succeeded', durationMs: 42, summary: '读取完成' },
+        { name: 'file_write', status: 'succeeded', durationMs: 30, summary: '写入完成' },
+      ],
+      toolsFallback: false,
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, cachedTokens: null },
+      durationMs: 1000,
+      ttftMs: 100,
+    },
+  };
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '读一下再写文件');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  // Live steps area + approval card with countdown.
+  const card = await screen.findByRole('alertdialog', { name: '工具审批 file_write' });
+  assert.match(card.textContent ?? '', /path=out\.txt/);
+  assert.match(card.textContent ?? '', /秒后自动拒绝/);
+  assert.ok(screen.getByText('path=README.md', { exact: true }));
+  assert.ok(screen.getByText('读取完成', { exact: true }));
+  assert.ok(screen.getByText('等待审批', { exact: true }));
+  const approve = within(card).getByRole('button', { name: '允许执行 file_write', exact: true });
+  await user.click(approve);
+  await waitFor(() =>
+    assert.deepEqual(approvalPosts, [{ approvalId: 'ap-1', decision: 'approve' }]),
+  );
+  assert.ok(await within(card).findByText('已允许，正在执行…', { exact: true }));
+  // Repeat clicks are impossible once settled.
+  assert.equal(within(card).queryByRole('button', { name: /允许执行/ }), null);
+  await act(async () => finishScriptedStream?.());
+  assert.ok(await screen.findByText('已写好文件。', { exact: false }));
+  // History steps fold, stats count assistant + tool steps, tool time saved.
+  const historyToggle = await screen.findByRole('button', { name: '工具调用 2 步', exact: true });
+  assert.equal(historyToggle.getAttribute('aria-expanded'), 'false');
+  await user.click(historyToggle);
+  assert.equal(historyToggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(screen.getByText('写入完成', { exact: true }));
+  const sessionPill = screen.getByRole('button', { name: '会话统计', exact: true });
+  assert.match(sessionPill.textContent ?? '', /1 轮 3 步/);
+  const stats = JSON.parse(localStorage.getItem('m-aigent.usage-stats') ?? '{}');
+  assert.equal(stats[ROOT_CONVERSATION].toolMs, 72);
+});
+
+test('审批卡拒绝与过期、tools_fallback 小字提示、历史失败步骤红色折叠', async () => {
+  const now = new Date().toISOString();
+  const chat = conversationRecord(ROOT_CONVERSATION);
+  chat.messages = [
+    {
+      id: 'u-old',
+      role: 'user',
+      text: '之前的问题',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'a-old',
+      role: 'assistant',
+      text: '之前没执行成。',
+      toolSteps: [
+        { name: 'shell_exec', status: 'denied', durationMs: 5, summary: '用户拒绝，未执行' },
+      ],
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  serverConversations.set(ROOT_CONVERSATION, chat);
+  scriptedStream = {
+    frames: [
+      `event: tools_fallback\ndata: ${JSON.stringify({ reason: '网关/上游不支持工具调用，已回退为纯聊天回复。' })}\n\n`,
+      `event: tool_call\ndata: ${JSON.stringify({ callId: 'c9', name: 'shell_exec', argumentsSummary: 'command=echo hi', risk: 'execute', status: 'awaiting_approval' })}\n\n`,
+      `event: approval_request\ndata: ${JSON.stringify({ approvalId: 'ap-9', callId: 'c9', name: 'shell_exec', arguments: { command: 'echo hi' }, summary: 'command=echo hi', risk: 'execute', expiresAt: new Date(Date.now() + 120_000).toISOString() })}\n\n`,
+    ],
+    assistantText: '好的，纯聊天回答。',
+    final: { toolSteps: 1, toolMs: 5, toolStepDetails: [], toolsFallback: true },
+  };
+  const user = await start();
+  // History denied step folds and is marked failed/denied.
+  const historyToggle = await screen.findByRole('button', { name: '工具调用 1 步', exact: true });
+  await user.click(historyToggle);
+  const deniedRow = document.querySelector('.tool-step-denied');
+  assert.ok(deniedRow);
+  assert.match(deniedRow.textContent ?? '', /shell_exec/);
+  assert.match(deniedRow.textContent ?? '', /已拒绝/);
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '跑个命令');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  assert.ok(await screen.findByText(/已回退为纯聊天回复/));
+  const card = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  assert.match(card.textContent ?? '', /命令不是沙箱/);
+  await user.click(within(card).getByRole('button', { name: '拒绝执行 shell_exec', exact: true }));
+  await waitFor(() => assert.deepEqual(approvalPosts, [{ approvalId: 'ap-9', decision: 'deny' }]));
+  assert.ok(await within(card).findByText('已拒绝，未执行。', { exact: true }));
+  await act(async () => finishScriptedStream?.());
+  assert.ok(await screen.findByText('好的，纯聊天回答。', { exact: false }));
+});
+
+test('设置页审批模式与工具默认值保存到后端并回显，失败回滚', async () => {
+  const user = await start();
+  await navigate(user, '设置');
+  assert.ok(await screen.findByText('工具与审批', { exact: true }));
+  assert.match(document.body.textContent ?? '', /只读工具始终自动执行/);
+  assert.match(document.body.textContent ?? '', /命令不是沙箱，会以当前用户权限在本机运行/);
+  const ask = screen.getByRole('radio', { name: '询问', exact: true });
+  await waitFor(() => assert.equal(ask.getAttribute('aria-checked'), 'true'));
+  await user.click(screen.getByRole('radio', { name: '禁止', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.approvalMode, 'deny'));
+  assert.deepEqual(toolSettingsPuts.at(-1), { approvalMode: 'deny' });
+  assert.equal(
+    screen.getByRole('radio', { name: '禁止', exact: true }).getAttribute('aria-checked'),
+    'true',
+  );
+  const defaultSwitch = screen.getByRole('switch', { name: '对话工具默认开启', exact: true });
+  assert.equal(defaultSwitch.getAttribute('aria-checked'), 'true');
+  await user.click(defaultSwitch);
+  await waitFor(() => assert.equal(toolSettingsState.toolsEnabledDefault, false));
+  assert.deepEqual(toolSettingsPuts.at(-1), { toolsEnabledDefault: false });
+  // Failed save rolls back to the previous mode.
+  failToolSettingsPut = true;
+  await user.click(screen.getByRole('radio', { name: '自动', exact: true }));
+  await waitFor(() => assert.match(document.body.textContent ?? '', /保存失败，已恢复原设置/));
+  assert.equal(
+    screen.getByRole('radio', { name: '禁止', exact: true }).getAttribute('aria-checked'),
+    'true',
+  );
+  assert.equal(toolSettingsState.approvalMode, 'deny');
 });
 
 test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏', async () => {
@@ -2309,7 +2706,7 @@ test('流式期间纯文本+思考折叠，完成后再完整 Markdown 渲染', 
         {...baseProps}
         conversation={streamingConversation}
         sending
-        streaming={{ text: '**还没写完', reasoning: '先想一想' }}
+        streaming={{ text: '**还没写完', reasoning: '先想一想', toolSteps: [], approvals: [] }}
       />,
     );
   });
@@ -2421,4 +2818,74 @@ test('Markdown 加强：公式/脚注/目录锚点/代码折叠与 diff/外链�
   assert.match(styles, /\.stat-popover \{[^}]*padding: 14px 16px/);
   assert.match(styles, /\.stat-row \{[^}]*font-size: 13\.5px/);
   assert.doesNotMatch(styles, /width: min\(9[24]vw, 400px\)/);
+});
+
+test('审批卡过期后显示默认拒绝且按钮不可点', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [],
+  };
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  project.conversations = [conversation];
+  let decided = 0;
+  await act(async () => {
+    render(
+      <ChatPage
+        project={project}
+        conversation={conversation}
+        notify={() => {}}
+        hints
+        connected
+        chatReady
+        sending
+        streaming={{
+          text: '',
+          reasoning: '',
+          toolSteps: [
+            {
+              callId: 'c-exp',
+              name: 'shell_exec',
+              argumentsSummary: 'command=echo hi',
+              risk: 'execute',
+              status: 'awaiting_approval',
+            },
+          ],
+          approvals: [
+            {
+              approvalId: 'expired-approval',
+              callId: 'c-exp',
+              name: 'shell_exec',
+              arguments: { command: 'echo hi' },
+              summary: 'command=echo hi',
+              risk: 'execute',
+              expiresAt: new Date(Date.now() - 1000).toISOString(),
+            },
+          ],
+        }}
+        stopStreaming={() => {}}
+        decideApproval={() => {
+          decided += 1;
+        }}
+        sendMessage={async () => true}
+        retryMessage={() => {}}
+        openMigration={() => {}}
+        openStatus={() => {}}
+      />,
+    );
+  });
+  const card = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  assert.ok(within(card).getByText('审批已超时，默认拒绝，未执行。', { exact: true }));
+  assert.equal(within(card).queryByRole('button', { name: /允许执行|拒绝执行/ }), null);
+  assert.equal(decided, 0);
 });

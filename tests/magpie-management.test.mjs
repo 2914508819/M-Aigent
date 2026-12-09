@@ -1516,7 +1516,9 @@ test(
       headers: { originator: 'codex_cli_rs', 'User-Agent': 'codex_cli_rs/0.169.1' },
       modelPrefs: { 'gpt-6.1-sol': { api: 'responses' } },
     });
-    assert.ok(saved.providers.some((p) => p.id === 'example-provider' && p.protocols.includes('responses')));
+    assert.ok(
+      saved.providers.some((p) => p.id === 'example-provider' && p.protocols.includes('responses')),
+    );
     assert.equal(JSON.stringify(saved).includes(fakeKey), false);
     const modelFetches = seen.filter((entry) => entry.url.startsWith('/v1/models'));
     assert.ok(modelFetches.length >= 1, 'vendor model list was fetched on save');
@@ -1599,7 +1601,12 @@ test('direct chat: saveProvider stores private direct config and chat bypasses t
   });
   assert.equal(reply.model, 'direct/gpt-fixture');
   assert.equal(reply.content, 'direct hello');
-  assert.deepEqual(reply.usage, { promptTokens: 3, completionTokens: 2, totalTokens: 5 });
+  assert.deepEqual(reply.usage, {
+    promptTokens: 3,
+    completionTokens: 2,
+    totalTokens: 5,
+    cachedTokens: null,
+  });
   assert.equal(
     f.calls.filter((call) => call.kind === 'gateway').length,
     gatewayCallsBefore,

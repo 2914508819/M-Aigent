@@ -1105,6 +1105,9 @@ export function App() {
               streaming={chats.streaming[activeConversation.id]}
               usageStats={chats.usageStats[activeConversation.id]}
               stopStreaming={() => chats.stopStreaming(activeConversation.id)}
+              decideApproval={(approvalId, decision) =>
+                void chats.decideApproval(activeConversation.id, approvalId, decision)
+              }
               retryMessage={chats.retry}
               openMigration={() => navigate('settings')}
               openStatus={() => {
@@ -1122,14 +1125,7 @@ export function App() {
               onTabChange={setStatusTab}
             />
           )}
-          {page === 'tools' && (
-            <ToolsPage
-              tools={state.tools}
-              hints={state.settings.hints}
-              update={update}
-              notify={setToast}
-            />
-          )}
+          {page === 'tools' && <ToolsPage hints={state.settings.hints} notify={setToast} />}
           {page === 'routing' && <RoutingPage />}
           {page === 'settings' && (
             <SettingsPage

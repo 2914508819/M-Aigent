@@ -22,6 +22,8 @@ export interface LegacyArchive {
   completedRoot?: string;
 }
 export interface PendingMessage extends MessageInput {
+  // toolsEnabled rides along from MessageInput so a retry keeps the
+  // same pure-chat / tool-loop choice as the original send.
   projectId: string;
   conversationId: string;
   status: 'sending' | 'failed';
@@ -59,7 +61,17 @@ function validConversation(value: unknown): value is ServerConversation {
         typeof message.updatedAt === 'string' &&
         (message.attachments === undefined ||
           (Array.isArray(message.attachments) &&
-            message.attachments.every((name) => typeof name === 'string'))),
+            message.attachments.every((name) => typeof name === 'string'))) &&
+        (message.toolSteps === undefined ||
+          (Array.isArray(message.toolSteps) &&
+            message.toolSteps.every(
+              (step) =>
+                step &&
+                typeof step.name === 'string' &&
+                ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status) &&
+                typeof step.durationMs === 'number' &&
+                typeof step.summary === 'string',
+            ))),
     )
   );
 }
@@ -303,9 +315,36 @@ export function mergeConversations(
   return { ...state, projects, activeProjectId: activeProject.id, activeConversationId };
 }
 
+export interface ToolCallEvent {
+  callId: string;
+  name: string;
+  argumentsSummary: string;
+  risk: 'read' | 'write' | 'execute';
+  status: 'running' | 'awaiting_approval';
+}
+export interface ApprovalRequestEvent {
+  approvalId: string;
+  callId: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  summary: string;
+  risk: 'read' | 'write' | 'execute';
+  expiresAt: string;
+}
+export interface ToolResultEvent {
+  callId: string;
+  name: string;
+  status: 'succeeded' | 'failed' | 'denied' | 'timeout';
+  durationMs: number;
+  summary: string;
+}
 export interface StreamHandlers {
   onDelta?: (text: string) => void;
   onReasoning?: (text: string) => void;
+  onToolCall?: (event: ToolCallEvent) => void;
+  onApprovalRequest?: (event: ApprovalRequestEvent) => void;
+  onToolResult?: (event: ToolResultEvent) => void;
+  onToolsFallback?: (reason: string) => void;
   signal?: AbortSignal;
 }
 
@@ -327,6 +366,10 @@ export async function appendMessageStream(
   } | null;
   durationMs?: number | null;
   ttftMs?: number | null;
+  toolSteps?: number;
+  toolMs?: number;
+  toolStepDetails?: { name: string; status: string; durationMs: number; summary: string }[];
+  toolsFallback?: boolean;
 }> {
   const controller = new AbortController();
   const idleMs = 90_000;
@@ -395,6 +438,12 @@ export async function appendMessageStream(
       }
       if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
       else if (event === 'reasoning') handlers.onReasoning?.(parsed.text ?? '');
+      else if (event === 'tool_call') handlers.onToolCall?.(parsed as ToolCallEvent);
+      else if (event === 'approval_request')
+        handlers.onApprovalRequest?.(parsed as ApprovalRequestEvent);
+      else if (event === 'tool_result') handlers.onToolResult?.(parsed as ToolResultEvent);
+      else if (event === 'tools_fallback')
+        handlers.onToolsFallback?.(typeof parsed.reason === 'string' ? parsed.reason : '');
       else if (event === 'done' || event === 'error') final = parsed;
     };
     for (;;) {
@@ -432,6 +481,10 @@ export async function appendMessageStream(
       usage: final.usage ?? null,
       durationMs: typeof final.durationMs === 'number' ? final.durationMs : null,
       ttftMs: typeof final.ttftMs === 'number' ? final.ttftMs : null,
+      toolSteps: typeof final.toolSteps === 'number' ? final.toolSteps : 0,
+      toolMs: typeof final.toolMs === 'number' ? final.toolMs : 0,
+      toolStepDetails: Array.isArray(final.toolStepDetails) ? final.toolStepDetails : [],
+      toolsFallback: final.toolsFallback === true,
     };
   } finally {
     clearTimeout(idleTimer);

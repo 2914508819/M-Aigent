@@ -248,7 +248,10 @@ export class ToolRuntime {
           outcome: {
             state:
               entry.dispatched &&
-              (tool.kind === 'mcp' || input.prepared?.schema.sideEffects !== 'none')
+              (tool.kind === 'mcp' || input.prepared?.schema.sideEffects !== 'none') &&
+              // A tool may report a failure it knows had no side effect
+              // (e.g. path confinement rejected before touching disk).
+              error?.details?.knownFailure !== true
                 ? 'outcome_unknown'
                 : 'failed',
             error: {

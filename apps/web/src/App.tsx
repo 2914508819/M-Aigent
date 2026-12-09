@@ -863,8 +863,7 @@ export function App() {
             </span>
           </div>
           <p className="field-hint">
-            项目目录与会话存储已接入；任务、设备、授权和工具页仍含原型演示，模型循环尚未接通，不操作现有
-            DSHA 或手机。
+            项目目录与会话存储已接入；任务、设备、授权和工具页仍含原型演示，模型循环尚未接通，不操作其他本地应用或手机。
           </p>
           <button
             type="button"

@@ -416,7 +416,7 @@ export function SettingsPage({
         </span>
         <span>
           <ShieldCheck size={13} />
-          已接入目录与会话存储，不操作现有 DSHA
+          已接入目录与会话存储，不操作其他本地应用
         </span>
       </div>
       {migrationOpen && (
@@ -464,7 +464,7 @@ export function SettingsPage({
         >
           <p className="detail-text">
             浏览器中的工具示例、记忆示例和偏好会恢复初始状态；服务端会话、真实项目目录、旧版备份与待发送记录会保留。系统文件、真实设备与
-            DSHA 数据都不会改变。
+            其他应用数据都不会改变。
           </p>
           <div className="modal-actions">
             <button

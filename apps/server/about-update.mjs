@@ -231,8 +231,8 @@ export function createAboutService({
       if (built.code !== 0) {
         const detail = sanitize(`${built.stderr}\n${built.stdout}`).trim();
         const hint = /go1\.|toolchain|MAGPIE_GO|not found|ENOENT/i.test(detail)
-          ? '构建需要固定版 Go 工具链：请安装 scripts/magpie-source-lock.json 里标注的 Go 版本，或设置 MAGPIE_GO 指向 go 可执行文件；vendor/magpie 源码缺失时先按 MUSE-HANDOFF.md 第 6 节恢复。'
-          : '请查看输出后重试；vendor/magpie 源码缺失时先按 MUSE-HANDOFF.md 第 6 节恢复。';
+          ? '构建需要固定版 Go 工具链：请安装 scripts/magpie-source-lock.json 里标注的 Go 版本，或设置 MAGPIE_GO 指向 go 可执行文件；vendor/magpie 源码缺失时先按 README「快速开始」恢复固定源码。'
+          : '请查看输出后重试；vendor/magpie 源码缺失时先按 README「快速开始」恢复固定源码。';
         return {
           kind: 'build-failed',
           updated: false,

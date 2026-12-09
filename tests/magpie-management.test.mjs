@@ -1507,16 +1507,16 @@ test(
     });
     await management.connect({});
     const saved = await management.saveProvider({
-      id: 'xingchi',
+      id: 'example-provider',
       new: true,
-      name: '星驰API',
+      name: 'Example Provider',
       responses: `http://127.0.0.1:${upstream.address().port}/v1`,
       key: fakeKey,
       models: ['gpt-6.1-sol'],
       headers: { originator: 'codex_cli_rs', 'User-Agent': 'codex_cli_rs/0.169.1' },
       modelPrefs: { 'gpt-6.1-sol': { api: 'responses' } },
     });
-    assert.ok(saved.providers.some((p) => p.id === 'xingchi' && p.protocols.includes('responses')));
+    assert.ok(saved.providers.some((p) => p.id === 'example-provider' && p.protocols.includes('responses')));
     assert.equal(JSON.stringify(saved).includes(fakeKey), false);
     const modelFetches = seen.filter((entry) => entry.url.startsWith('/v1/models'));
     assert.ok(modelFetches.length >= 1, 'vendor model list was fetched on save');

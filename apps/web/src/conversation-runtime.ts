@@ -45,6 +45,7 @@ function validConversation(value: unknown): value is ServerConversation {
     typeof item.title === 'string' &&
     typeof item.createdAt === 'string' &&
     typeof item.updatedAt === 'string' &&
+    (item.pinned === undefined || typeof item.pinned === 'boolean') &&
     Array.isArray(item.messages) &&
     item.messages.every(
       (message) =>
@@ -106,6 +107,40 @@ export async function appendMessage(
     input,
   );
   return { conversation: conversationResult(result), modelError: result.modelError };
+}
+export async function renameConversation(id: string, title: string) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(id)}/rename`,
+      { title },
+    ),
+  );
+}
+export async function pinConversation(id: string, pinned: boolean) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(id)}/pin`,
+      { pinned },
+    ),
+  );
+}
+export async function branchConversation(id: string) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(id)}/branch`,
+      {},
+    ),
+  );
+}
+export async function deleteConversation(id: string) {
+  const result = await post<{
+    deleted: string;
+    projectId: string;
+    conversation: ServerConversation | null;
+  }>(`/api/conversations/${encodeURIComponent(id)}/delete`, {});
+  if (result.conversation !== null && !validConversation(result.conversation))
+    throw new ApiError('删除会话结果格式有误。');
+  return result;
 }
 export async function importConversations(payload: LegacyImport) {
   const result = await post<{ conversations: ServerConversation[] }>(
@@ -174,6 +209,7 @@ export function mergeConversations(
   state: WorkspaceState,
   incoming: ServerConversation[],
   outbox: PendingMessage[] = [],
+  snapshotStartedAt?: string,
 ): WorkspaceState {
   const projects = state.projects.map((project) => {
     if (!project.kind) return project;
@@ -209,11 +245,20 @@ export function mergeConversations(
         messages,
       };
     });
+    // Partial updates keep locally confirmed records the payload does not
+    // mention. A full snapshot is authoritative (deletions stick), except
+    // records confirmed after the snapshot fetch started, which an older
+    // overlapping snapshot cannot know about yet.
     conversations.push(
-      ...Array.from(previous.values(), (conversation) => ({
-        ...conversation,
-        messages: [...conversation.messages],
-      })),
+      ...Array.from(previous.values())
+        .filter(
+          (conversation) =>
+            !snapshotStartedAt || (conversation.updatedAt ?? '') > snapshotStartedAt,
+        )
+        .map((conversation) => ({
+          ...conversation,
+          messages: [...conversation.messages],
+        })),
     );
     if (!conversations.length) return project;
     for (const conversation of conversations) {
@@ -239,7 +284,10 @@ export function mergeConversations(
           });
     }
     conversations.sort(
-      (a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || a.id.localeCompare(b.id),
+      (a, b) =>
+        Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
+        (b.createdAt ?? '').localeCompare(a.createdAt ?? '') ||
+        a.id.localeCompare(b.id),
     );
     return { ...project, conversations };
   });

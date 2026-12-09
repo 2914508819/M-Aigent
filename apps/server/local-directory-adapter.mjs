@@ -246,6 +246,7 @@ export class LocalDirectoryAdapter {
         new Date(project.createdAt).toISOString() !== project.createdAt ||
         path.dirname(project.directory) !== this.rootDirectory ||
         path.resolve(project.directory) !== project.directory ||
+        (project.pinned !== undefined && typeof project.pinned !== 'boolean') ||
         (requireIdentity && !isIdentity(project.identity))
       )
         invalid();
@@ -531,7 +532,119 @@ export class LocalDirectoryAdapter {
       directory: project.directory,
       createdAt: project.createdAt,
       directoryStatus: await this._directoryStatus(project),
+      ...(project.pinned ? { pinned: true } : {}),
     };
+  }
+
+  _findProject(id) {
+    const project = this.state.projects.find((entry) => entry.id === id);
+    if (!project) throw new AppError(404, 'PROJECT_NOT_FOUND', '未找到已登记项目。');
+    return project;
+  }
+
+  _withUpdatedProject(project) {
+    const next = structuredClone(this.state);
+    next.projects = next.projects.map((entry) => (entry.id === project.id ? project : entry));
+    next.operations = next.operations.map((operation) =>
+      operation.project.id === project.id
+        ? { ...operation, name: project.name, project }
+        : operation,
+    );
+    return next;
+  }
+
+  getProject(id) {
+    return this._serialize(async () => {
+      await this._assertRoot();
+      const project = await this._publicProject(this._findProject(id));
+      await this._assertRoot();
+      return { project };
+    });
+  }
+
+  renameProject(id, payload) {
+    return this._serialize(async () => {
+      if (!isObject(payload) || Object.keys(payload).some((key) => key !== 'name'))
+        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受 name 字段。');
+      const { name, folder } = validatedName(payload.name);
+      const current = this._findProject(id);
+      if (name === current.name)
+        return { project: await this._publicProject(current), replayed: true };
+      await this._assertRoot();
+      const operation = this.state.operations.find((entry) => entry.project.id === id);
+      const currentFolder = path.basename(current.directory);
+      const chosen =
+        folder === currentFolder
+          ? currentFolder
+          : await this._chooseFolder(folder, operation?.operationId);
+      const directory = path.join(this.rootDirectory, chosen);
+      // Rename the real directory too when it is present and still the
+      // registered inode; a missing directory only updates the record.
+      let renamed = false;
+      if (chosen !== currentFolder) {
+        let opened;
+        try {
+          opened = await this._openProject(current);
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+        if (opened) {
+          try {
+            if (!sameIdentity(opened.identity, current.identity))
+              throw new AppError(
+                409,
+                'PROJECT_DIRECTORY_CHANGED',
+                '项目目录已被替换，改名未执行，请先检查目录。',
+              );
+          } finally {
+            await opened.handle.close();
+          }
+          await rename(this._rootPath(currentFolder), this._rootPath(chosen));
+          renamed = true;
+          await this.rootHandle.sync();
+        }
+      }
+      const project = { ...current, name, directory };
+      try {
+        await this._persist(this._withUpdatedProject(project));
+      } catch (error) {
+        if (renamed)
+          await rename(this._rootPath(chosen), this._rootPath(currentFolder)).catch(() => {});
+        throw error;
+      }
+      await this._assertRoot();
+      return { project: await this._publicProject(project), replayed: false };
+    });
+  }
+
+  setProjectPinned(id, payload) {
+    return this._serialize(async () => {
+      if (
+        !isObject(payload) ||
+        Object.keys(payload).some((key) => key !== 'pinned') ||
+        typeof payload.pinned !== 'boolean'
+      )
+        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受布尔 pinned 字段。');
+      const current = this._findProject(id);
+      const project = { ...current };
+      if (payload.pinned) project.pinned = true;
+      else delete project.pinned;
+      await this._persist(this._withUpdatedProject(project));
+      return { project: await this._publicProject(project) };
+    });
+  }
+
+  deleteProject(id) {
+    return this._serialize(async () => {
+      const current = this._findProject(id);
+      const next = structuredClone(this.state);
+      next.projects = next.projects.filter((entry) => entry.id !== id);
+      next.operations = next.operations.filter((entry) => entry.project.id !== id);
+      await this._persist(next);
+      // The directory itself is kept on disk; only the registration (and,
+      // via the caller, its conversations) is removed.
+      return { deleted: id, directory: current.directory };
+    });
   }
 
   _failedError(operation) {

@@ -14,7 +14,7 @@ import { ChatStore } from './chat-store.mjs';
 import { createAboutService } from './about-update.mjs';
 import { scheduleSelfRestart } from './restart.mjs';
 import { randomUUID } from 'node:crypto';
-import { CHAT_LIMITS, ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
+import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
 import { APP_VERSION } from '../core/version.mjs';
@@ -581,6 +581,42 @@ export async function createApp(options = {}) {
           const payload = await readJson(request, bodyLimit);
           const result = await capabilities.systemCommand('project.create', payload);
           sendJson(response, result.replayed ? 200 : 201, result);
+        } else if (/^\/api\/projects\/[^/]+\/(rename|pin|branch|delete)$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , projectId, action] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          if (projectId === ROOT_PROJECT_ID && action !== 'branch')
+            throw new AppError(400, 'ROOT_PROJECT_PROTECTED', '默认项目不能改名、置顶或删除。');
+          if (action === 'rename') {
+            sendJson(response, 200, await adapter.renameProject(projectId, payload));
+          } else if (action === 'pin') {
+            sendJson(response, 200, await adapter.setProjectPinned(projectId, payload));
+          } else if (action === 'delete') {
+            fields(payload, [], '删除项目请求');
+            const result = await adapter.deleteProject(projectId);
+            await chatStore.deleteProjectConversations(projectId);
+            sendJson(response, 200, result);
+          } else {
+            fields(payload, [], '分支项目请求');
+            const sourceName =
+              projectId === ROOT_PROJECT_ID
+                ? '默认对话'
+                : (await adapter.getProject(projectId)).project.name;
+            const branchName = `${sourceName} 分支`.slice(0, 48).trim();
+            const created = await adapter.createProject({
+              name: branchName,
+              operationId: `branch-${randomUUID()}`,
+            });
+            const copied = await chatStore.branchProjectConversations(
+              projectId,
+              created.project.id,
+            );
+            sendJson(response, 201, {
+              project: created.project,
+              conversations: copied.conversations,
+            });
+          }
         } else if (pathname.startsWith('/api/projects/operations/')) {
           allowMethod(request, response, ['GET']);
           const operationId = pathname.slice('/api/projects/operations/'.length);
@@ -609,6 +645,23 @@ export async function createApp(options = {}) {
               await readJson(request, CHAT_LIMITS.importBodyBytes),
             );
             sendJson(response, result.replayed ? 200 : 201, result);
+          }
+        } else if (/^\/api\/conversations\/[^/]+\/(rename|pin|branch|delete)$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , conversationId, action] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          if (action === 'rename')
+            sendJson(response, 200, await chatStore.renameConversation(conversationId, payload));
+          else if (action === 'pin')
+            sendJson(response, 200, await chatStore.setConversationPinned(conversationId, payload));
+          else {
+            fields(payload, [], action === 'branch' ? '分支会话请求' : '删除会话请求');
+            const result =
+              action === 'branch'
+                ? await chatStore.branchConversation(conversationId)
+                : await chatStore.deleteConversation(conversationId);
+            sendJson(response, action === 'branch' ? 201 : 200, result);
           }
         } else if (/^\/api\/conversations\/[^/]+\/messages\/stream$/.test(pathname)) {
           allowMethod(request, response, ['POST']);

@@ -40,6 +40,7 @@ export interface ServerConversation {
   updatedAt: string;
   messages: ServerMessage[];
   source?: ConversationSource;
+  pinned?: boolean;
 }
 export interface ConversationInput {
   id: string;
@@ -83,6 +84,8 @@ export class ChatContractError extends Error {
 }
 export function validateChatId(value: unknown, field?: string): string;
 export function validateConversationInput(value: unknown): Required<ConversationInput>;
+export function validateRenameInput(value: unknown): { title: string };
+export function validatePinInput(value: unknown): { pinned: boolean };
 export function validateUserMessageInput(value: unknown): Required<Omit<UserMessageInput, 'model'>>;
 export function validateImportInput(value: unknown): {
   migrationId: string;

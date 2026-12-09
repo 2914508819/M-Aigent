@@ -4900,3 +4900,165 @@ select {
   opacity: 0.75;
   overflow-wrap: anywhere;
 }
+
+/* Drawer project/conversation tree + clean one-row chat topbar */
+.chat-topbar {
+  height: calc(52px * var(--ui-scale, 1));
+  padding: 0 14px;
+}
+.chat-topbar-project {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-topbar-conversation {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.project-row {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  border-radius: 8px;
+}
+.project-row.selected {
+  background: var(--soft);
+}
+.project-row .project-item {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  padding: 8px 6px;
+}
+.project-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.project-expand:hover {
+  background: var(--soft);
+  color: var(--text);
+}
+.project-expand svg {
+  transition: transform 0.15s ease;
+}
+.project-expand svg.expanded {
+  transform: rotate(90deg);
+}
+.conversation-list {
+  margin: 1px 2px 6px 24px;
+}
+.conversation-row {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  border-radius: 7px;
+}
+.conversation-row.selected {
+  background: var(--purple-soft);
+}
+.conversation-row .conversation-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  font-size: 12px;
+  color: var(--secondary);
+  padding: 7px 8px;
+  border-radius: 7px;
+}
+.conversation-row .conversation-item > span {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conversation-row.selected .conversation-item {
+  color: var(--text);
+  font-weight: 550;
+}
+.item-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+}
+.item-menu-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--muted);
+  opacity: 0.55;
+}
+.project-row:hover .item-menu-button,
+.conversation-row:hover .item-menu-button,
+.item-menu-button:focus-visible,
+.item-menu-button[aria-expanded='true'] {
+  opacity: 1;
+}
+.item-menu-button:hover {
+  background: var(--soft);
+  color: var(--text);
+}
+.item-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 59;
+  background: transparent;
+  cursor: default;
+}
+.item-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 60;
+  width: 148px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: 0 14px 36px #302b5826;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.item-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text);
+  text-align: left;
+}
+.item-menu > button:hover:not(:disabled) {
+  background: var(--soft);
+}
+.item-menu > button:disabled {
+  color: var(--muted);
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.item-menu > button.item-menu-danger {
+  color: var(--red, #c0392b);
+}

@@ -5,14 +5,18 @@ import { ROOT_CONVERSATION_ID } from '../../shared/chat-contract.mjs';
 import { ApiError, type WorkspaceSnapshot } from './runtime';
 import {
   appendMessageStream,
+  branchConversation as branchConversationRequest,
   buildLegacyImport,
   createConversation,
+  deleteConversation as deleteConversationRequest,
   getConversation,
   importConversations,
   legacyEntries,
   loadConversations,
   mergeConversations,
   pendingMatches,
+  pinConversation as pinConversationRequest,
+  renameConversation as renameConversationRequest,
   type LegacyArchive,
   type PendingMessage,
   type ServerConversation,
@@ -108,7 +112,7 @@ export function useConversations({
   );
 
   const apply = useCallback(
-    (conversations: ServerConversation[]) => {
+    (conversations: ServerConversation[], snapshotStartedAt?: string) => {
       const remaining = outboxRef.current.filter(
         (pending) =>
           !conversations.some(
@@ -124,7 +128,9 @@ export function useConversations({
           setError(`服务端已保存，但本地待发送记录清理失败：${(failure as Error).message}`);
       }
       if (alive.current)
-        update((current) => mergeConversations(current, conversations, outboxRef.current));
+        update((current) =>
+          mergeConversations(current, conversations, outboxRef.current, snapshotStartedAt),
+        );
     },
     [remember, update],
   );
@@ -134,6 +140,7 @@ export function useConversations({
       const snapshot = workspace ?? context.current.runtime;
       if (!snapshot) throw new Error('请先连接 Node.js 服务，再加载服务端会话。');
       if (alive.current) setLoading(true);
+      const snapshotStartedAt = new Date().toISOString();
       try {
         const result = await loadConversations();
         const records = [...result.conversations];
@@ -146,7 +153,7 @@ export function useConversations({
           if (!records.some((conversation) => conversation.projectId === projectId))
             records.push(await createConversation(`conversation-${projectId}-first`, projectId));
         }
-        apply(records);
+        apply(records, snapshotStartedAt);
         if (alive.current) {
           setReady(true);
           setError(initial.error);
@@ -198,31 +205,71 @@ export function useConversations({
       creating.current = true;
       setCreateBusy(true);
       try {
-        let attempt: { id: string; projectId: string; rootDirectory: string };
-        const raw = sessionStorage.getItem(CREATE_KEY);
-        if (raw) {
-          attempt = JSON.parse(raw);
-          if (
-            attempt.rootDirectory !== context.current.runtime.rootDirectory ||
-            typeof attempt.id !== 'string' ||
-            attempt.projectId !== projectId
-          )
-            throw new Error('上次新建会话操作属于另一工作根目录，请核对后再继续。');
-        } else {
-          attempt = {
-            id: uid('conversation'),
-            projectId,
-            rootDirectory: context.current.runtime.rootDirectory,
-          };
-          sessionStorage.setItem(CREATE_KEY, JSON.stringify(attempt));
-        }
-        let conversation: ServerConversation;
+        // A leftover attempt from another workspace root, another project,
+        // or a corrupt cache must never block creating a conversation:
+        // discard it silently and start fresh. Only a matching attempt is
+        // reused, so a lost response still replays the same id.
+        let attempt: { id: string; projectId: string; rootDirectory: string } | null = null;
         try {
-          conversation = await getConversation(attempt.id);
-        } catch (failure) {
-          if (!(failure instanceof ApiError) || failure.status !== 404) throw failure;
-          conversation = await createConversation(attempt.id, attempt.projectId);
+          const raw = sessionStorage.getItem(CREATE_KEY);
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (
+            parsed &&
+            typeof parsed.id === 'string' &&
+            parsed.projectId === projectId &&
+            parsed.rootDirectory === context.current.runtime.rootDirectory
+          )
+            attempt = parsed;
+          else if (raw) sessionStorage.removeItem(CREATE_KEY);
+        } catch {
+          try {
+            sessionStorage.removeItem(CREATE_KEY);
+          } catch {}
         }
+        let conversation: ServerConversation | null = null;
+        for (let round = 0; round < 2 && !conversation; round++) {
+          if (!attempt) {
+            attempt = {
+              id: uid('conversation'),
+              projectId,
+              rootDirectory: context.current.runtime.rootDirectory,
+            };
+            try {
+              sessionStorage.setItem(CREATE_KEY, JSON.stringify(attempt));
+            } catch {}
+          }
+          const currentAttempt = attempt;
+          try {
+            const existing = await getConversation(currentAttempt.id);
+            if (existing.projectId === projectId) conversation = existing;
+            else {
+              // Id already belongs to another project; drop and retry fresh.
+              attempt = null;
+              sessionStorage.removeItem(CREATE_KEY);
+            }
+          } catch (failure) {
+            if (failure instanceof ApiError && failure.status === 404) {
+              try {
+                conversation = await createConversation(
+                  currentAttempt.id,
+                  currentAttempt.projectId,
+                );
+              } catch (createFailure) {
+                if (
+                  createFailure instanceof ApiError &&
+                  [400, 409, 422].includes(createFailure.status) &&
+                  round === 0
+                ) {
+                  attempt = null;
+                  sessionStorage.removeItem(CREATE_KEY);
+                  continue;
+                }
+                throw createFailure;
+              }
+            } else throw failure;
+          }
+        }
+        if (!conversation) throw new Error('新建会话失败，请重试。');
         apply([conversation]);
         update((current) => ({
           ...current,
@@ -246,17 +293,114 @@ export function useConversations({
               : '已新建会话。',
         );
       } catch (failure) {
-        if (failure instanceof ApiError && [400, 409, 422].includes(failure.status))
-          sessionStorage.removeItem(CREATE_KEY);
-        context.current.notify(
-          `新建会话未确认：${(failure as Error).message} 再点新建会话会沿用原编号核对。`,
-        );
+        if (failure instanceof ApiError && [400, 409, 422].includes(failure.status)) {
+          try {
+            sessionStorage.removeItem(CREATE_KEY);
+          } catch {}
+        }
+        context.current.notify(`新建会话失败：${(failure as Error).message}`);
       } finally {
         creating.current = false;
         if (alive.current) setCreateBusy(false);
       }
     },
     [apply, update],
+  );
+
+  const renameChat = useCallback(
+    async (conversationId: string, title: string) => {
+      const conversation = await renameConversationRequest(conversationId, title);
+      apply([conversation]);
+      return conversation;
+    },
+    [apply],
+  );
+
+  const pinChat = useCallback(
+    async (conversationId: string, pinned: boolean) => {
+      const conversation = await pinConversationRequest(conversationId, pinned);
+      apply([conversation]);
+      return conversation;
+    },
+    [apply],
+  );
+
+  const branchChat = useCallback(
+    async (conversationId: string) => {
+      const conversation = await branchConversationRequest(conversationId);
+      apply([conversation]);
+      update((current) => ({
+        ...current,
+        activeProjectId: conversation.projectId,
+        activeConversationId: conversation.id,
+        projects: current.projects.map((project) =>
+          project.id === conversation.projectId
+            ? { ...project, lastConversationId: conversation.id }
+            : project,
+        ),
+      }));
+      return conversation;
+    },
+    [apply, update],
+  );
+
+  const deleteChat = useCallback(
+    async (conversationId: string) => {
+      const result = await deleteConversationRequest(conversationId);
+      // Drop any pending outbox entries for the deleted conversation so
+      // they cannot resurrect it on the next merge.
+      const remaining = outboxRef.current.filter((item) => item.conversationId !== conversationId);
+      if (remaining.length !== outboxRef.current.length) {
+        try {
+          remember(remaining);
+        } catch {}
+      }
+      if (result.conversation) apply([result.conversation]);
+      update((current) => {
+        const projects = current.projects.map((project) =>
+          project.id === result.projectId
+            ? {
+                ...project,
+                conversations: project.conversations.filter((chat) => chat.id !== conversationId),
+                ...(project.lastConversationId === conversationId
+                  ? { lastConversationId: result.conversation?.id }
+                  : {}),
+              }
+            : project,
+        );
+        let { activeProjectId, activeConversationId } = current;
+        if (activeConversationId === conversationId) {
+          const owner = projects.find((project) => project.id === result.projectId);
+          const next =
+            result.conversation ??
+            owner?.conversations.find((chat) => chat.id === owner.lastConversationId) ??
+            owner?.conversations[0];
+          if (next) {
+            activeProjectId = result.projectId;
+            activeConversationId = next.id;
+          } else {
+            const root = projects.find((project) => project.id === ROOT_PROJECT_ID) ?? projects[0];
+            activeProjectId = root.id;
+            activeConversationId = root.conversations[0].id;
+          }
+        }
+        return { ...current, projects, activeProjectId, activeConversationId };
+      });
+      return result;
+    },
+    [apply, remember, update],
+  );
+
+  const forgetProject = useCallback(
+    (projectId: string) => {
+      const remaining = outboxRef.current.filter((item) => item.projectId !== projectId);
+      if (remaining.length !== outboxRef.current.length) {
+        try {
+          remember(remaining);
+        } catch {}
+      }
+    },
+    [remember],
   );
 
   const deliver = useCallback(
@@ -511,6 +655,12 @@ export function useConversations({
     refresh,
     ensureProject,
     createInProject,
+    renameChat,
+    pinChat,
+    branchChat,
+    deleteChat,
+    forgetProject,
+    applyServerConversations: apply,
     send,
     retry,
     streaming,

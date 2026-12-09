@@ -727,3 +727,100 @@ test('shutdown 与标准close 关闭 chat/目录一次；初始化失败仍关�
   assert.equal(adapterClosed, 2);
   assert.equal(chatClosed, 2);
 });
+
+test('会话置顶/重命名/分支/删除持久化，删光自动重建默认会话', async (t) => {
+  const f = await fixture(t);
+  await f.send('menu-message', '菜单功能消息');
+  const renamed = await f.post(`${rootPath}/rename`, { title: '改名会话' });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.conversation.title, '改名会话');
+  const pinned = await f.post(`${rootPath}/pin`, { pinned: true });
+  assert.equal(pinned.body.conversation.pinned, true);
+  const branched = await f.post(`${rootPath}/branch`, {});
+  assert.equal(branched.status, 201);
+  assert.equal(branched.body.conversation.title, '改名会话 分支');
+  assert.equal(branched.body.conversation.messages.length, 2);
+  assert.notEqual(branched.body.conversation.messages[0].id, 'menu-message');
+  assert.equal(branched.body.conversation.pinned, undefined);
+  await f.restart();
+  const listed = (await f.request('/api/conversations')).body.conversations;
+  const root = listed.find((chat) => chat.id === ROOT_CONVERSATION_ID);
+  assert.equal(root.title, '改名会话');
+  assert.equal(root.pinned, true);
+  assert.ok(listed.some((chat) => chat.id === branched.body.conversation.id));
+  const deleted = await f.post(`/api/conversations/${branched.body.conversation.id}/delete`, {});
+  assert.equal(deleted.body.deleted, branched.body.conversation.id);
+  assert.equal(deleted.body.conversation, null);
+  const deletedRoot = await f.post(`${rootPath}/delete`, {});
+  assert.equal(deletedRoot.body.conversation.id, ROOT_CONVERSATION_ID);
+  assert.deepEqual(deletedRoot.body.conversation.messages, []);
+  await f.restart();
+  const after = (await f.request('/api/conversations')).body.conversations;
+  assert.equal(after.length, 1);
+  assert.equal(after[0].id, ROOT_CONVERSATION_ID);
+  error(await f.post(`${rootPath}/rename`, { title: '' }), 400, 'INVALID_CONVERSATION_TITLE');
+  error(await f.post(`${rootPath}/pin`, { pinned: 'yes' }), 400, 'INVALID_PIN');
+  error(await f.post('/api/conversations/nope/delete', {}), 404, 'CONVERSATION_NOT_FOUND');
+});
+
+test('删除迁移会话后重启不被迁移记录引用卡住', async (t) => {
+  const f = await fixture(t);
+  const imported = await f.import(legacy());
+  assert.equal(imported.status, 201);
+  const deleted = await f.post('/api/conversations/import-chat-one/delete', {});
+  assert.equal(deleted.status, 200);
+  await f.restart();
+  const listed = (await f.request('/api/conversations')).body.conversations;
+  assert.equal(
+    listed.some((chat) => chat.id === 'import-chat-one'),
+    false,
+  );
+});
+
+test('项目置顶/重命名（含目录）/分支/删除，默认项目受保护', async (t) => {
+  const f = await fixture(t);
+  const created = await f.post('/api/projects', { name: '项目甲', operationId: 'menu-project' });
+  const project = created.body.project;
+  await f.create('menu-project-chat', project.id, '项目会话');
+  await f.send('menu-project-message', '项目消息', undefined, 'menu-project-chat');
+  const pinned = await f.post(`/api/projects/${project.id}/pin`, { pinned: true });
+  assert.equal(pinned.body.project.pinned, true);
+  const renamed = await f.post(`/api/projects/${project.id}/rename`, { name: '项目乙' });
+  assert.equal(renamed.body.project.name, '项目乙');
+  assert.ok(renamed.body.project.directory.endsWith('项目乙'));
+  assert.deepEqual(await readdir(f.rootDirectory), ['项目乙']);
+  const branched = await f.post(`/api/projects/${project.id}/branch`, {});
+  assert.equal(branched.status, 201);
+  assert.equal(branched.body.project.name, '项目乙 分支');
+  assert.equal(branched.body.conversations.length, 1);
+  assert.equal(branched.body.conversations[0].messages.length, 2);
+  assert.equal(branched.body.conversations[0].projectId, branched.body.project.id);
+  await f.restart();
+  const workspace = (await f.request('/api/workspace')).body;
+  const original = workspace.projects.find((item) => item.id === project.id);
+  assert.equal(original.name, '项目乙');
+  assert.equal(original.pinned, true);
+  assert.equal(original.directoryStatus, 'ready');
+  error(await f.post(`/api/projects/${ROOT_PROJECT_ID}/delete`, {}), 400, 'ROOT_PROJECT_PROTECTED');
+  error(
+    await f.post(`/api/projects/${ROOT_PROJECT_ID}/rename`, { name: '改名' }),
+    400,
+    'ROOT_PROJECT_PROTECTED',
+  );
+  const deleted = await f.post(`/api/projects/${branched.body.project.id}/delete`, {});
+  assert.equal(deleted.status, 200);
+  const after = (await f.request('/api/workspace')).body;
+  assert.equal(
+    after.projects.some((item) => item.id === branched.body.project.id),
+    false,
+  );
+  const conversations = (await f.request('/api/conversations')).body.conversations;
+  assert.equal(
+    conversations.some((chat) => chat.projectId === branched.body.project.id),
+    false,
+  );
+  // Directory is kept on disk after deleting the registration.
+  assert.ok((await readdir(f.rootDirectory)).includes('项目乙-分支'));
+  await f.restart();
+  assert.equal((await f.request('/api/workspace')).body.projects.length, 1);
+});

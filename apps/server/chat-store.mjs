@@ -12,6 +12,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  CHAT_LIMITS,
   CHAT_SCHEMA_VERSION,
   ROOT_PROJECT_ID,
   ROOT_CONVERSATION_ID,
@@ -20,6 +21,8 @@ import {
   ChatContractError,
   validateChatId,
   validateConversationInput,
+  validatePinInput,
+  validateRenameInput,
   validateUserMessageInput,
   validateImportInput,
 } from '../shared/chat-contract.mjs';
@@ -102,6 +105,9 @@ export class ChatStore {
     this.fileFd = null;
     this.closed = false;
     this.tail = Promise.resolve();
+    // Pinned conversation ids live in chat_metadata (no schema bump needed
+    // for a display-order flag); loaded during initialize().
+    this.pinnedIds = new Set();
   }
 
   async initialize() {
@@ -206,6 +212,24 @@ export class ChatStore {
             'CHAT_ROOT_MISMATCH',
             '已存会话与当前项目根目录不一致，请恢复原根目录或使用独立数据目录。',
           );
+        const pinnedRow = this.db
+          .prepare("SELECT value FROM chat_metadata WHERE key = 'pinned_conversations'")
+          .get();
+        if (pinnedRow) {
+          let pinned;
+          try {
+            pinned = JSON.parse(pinnedRow.value);
+          } catch {
+            throw databaseInvalid(new Error('pinned conversations metadata is not JSON'));
+          }
+          if (
+            !Array.isArray(pinned) ||
+            pinned.some((id) => typeof id !== 'string' || !id) ||
+            new Set(pinned).size !== pinned.length
+          )
+            throw databaseInvalid(new Error('pinned conversations metadata is invalid'));
+          this.pinnedIds = new Set(pinned);
+        }
         if (this.db.prepare('PRAGMA foreign_key_check').all().length)
           throw databaseInvalid(new Error('foreign key check failed'));
         // Validate persisted public records before returning them to any client.
@@ -240,6 +264,13 @@ export class ChatStore {
             )
               throw new Error('invalid migration result');
           });
+        // Drop pin flags for conversations that no longer exist (e.g. a
+        // delete that committed before its metadata cleanup in an older run).
+        const existing = new Set(records.map((record) => record.id));
+        if ([...this.pinnedIds].some((id) => !existing.has(id))) {
+          this.pinnedIds = new Set([...this.pinnedIds].filter((id) => existing.has(id)));
+          this._transaction(() => this._persistPinned());
+        }
       }
       this._assertPaths();
       return this;
@@ -315,6 +346,7 @@ export class ChatStore {
   }
 
   _transaction(action) {
+    const pinnedBefore = new Set(this.pinnedIds);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = action();
@@ -322,6 +354,7 @@ export class ChatStore {
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
+      this.pinnedIds = pinnedBefore;
       try {
         this.db.exec('ROLLBACK');
       } catch {
@@ -440,6 +473,7 @@ export class ChatStore {
       updatedAt: row.updated_at,
       messages,
       ...(row.source_json === null ? {} : { source: JSON.parse(row.source_json) }),
+      ...(this.pinnedIds.has(row.id) ? { pinned: true } : {}),
     };
   }
 
@@ -581,9 +615,10 @@ export class ChatStore {
           'receipt',
           timestamp,
         );
-        const nextTitle = firstUser
-          ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
-          : conversation.title;
+        const nextTitle =
+          firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
+            ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
+            : conversation.title;
         this.db
           .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
           .run(nextTitle, timestamp, conversationId);
@@ -627,9 +662,10 @@ export class ChatStore {
           'message',
           timestamp,
         );
-        const nextTitle = firstUser
-          ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
-          : conversation.title;
+        const nextTitle =
+          firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
+            ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
+            : conversation.title;
         this.db
           .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
           .run(nextTitle, timestamp, conversationId);
@@ -670,6 +706,184 @@ export class ChatStore {
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
         return { conversation: this._conversation(conversationId), replayed: false };
+      });
+    });
+  }
+
+  _persistPinned() {
+    this.db
+      .prepare(
+        "INSERT INTO chat_metadata (key, value) VALUES ('pinned_conversations', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(JSON.stringify([...this.pinnedIds]));
+  }
+
+  _copyConversation(source, { id, projectId, title, timestamp }) {
+    this._insertConversation(
+      { id, projectId, title, ...(source.source ? { source: source.source } : {}) },
+      timestamp,
+    );
+    source.messages.forEach((message, index) => {
+      this._insertMessage(
+        id,
+        {
+          id: `message-${randomUUID()}`,
+          role: message.role,
+          text: message.text,
+          attachments: message.attachments ?? [],
+        },
+        index,
+        message.kind,
+        message.createdAt,
+        message.status,
+      );
+    });
+    this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, id);
+  }
+
+  _deleteConversationRows(id) {
+    this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
+    this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+    // Migration records reference conversation ids; keep them consistent so
+    // a restart does not reject the database after a delete.
+    for (const row of this.db.prepare('SELECT id, conversation_ids_json FROM migrations').all()) {
+      const ids = JSON.parse(row.conversation_ids_json);
+      if (ids.includes(id))
+        this.db
+          .prepare('UPDATE migrations SET conversation_ids_json = ? WHERE id = ?')
+          .run(JSON.stringify(ids.filter((entry) => entry !== id)), row.id);
+    }
+    if (this.pinnedIds.delete(id)) this._persistPinned();
+  }
+
+  renameConversation(id, payload) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      const input = validateRenameInput(payload);
+      const conversation = this._conversation(id);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        this.db
+          .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
+          .run(input.title, new Date().toISOString(), id);
+        return { conversation: this._conversation(id) };
+      });
+    });
+  }
+
+  setConversationPinned(id, payload) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      const input = validatePinInput(payload);
+      const conversation = this._conversation(id);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        if (input.pinned) this.pinnedIds.add(id);
+        else this.pinnedIds.delete(id);
+        this._persistPinned();
+        return { conversation: this._conversation(id) };
+      });
+    });
+  }
+
+  branchConversation(id) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      const source = this._conversation(id);
+      await this._requireProjects([source.projectId]);
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        const branchId = `conversation-${randomUUID()}`;
+        const title = `${source.title} 分支`.slice(0, CHAT_LIMITS.title);
+        this._copyConversation(source, {
+          id: branchId,
+          projectId: source.projectId,
+          title,
+          timestamp,
+        });
+        return { conversation: this._conversation(branchId) };
+      });
+    });
+  }
+
+  deleteConversation(id) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      const conversation = this._conversation(id);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        this._deleteConversationRows(id);
+        // A project always keeps at least one conversation; deleting the
+        // last one (including the root seed) recreates an empty default.
+        const remaining = this.db
+          .prepare('SELECT id FROM conversations WHERE project_id = ? LIMIT 1')
+          .get(conversation.projectId);
+        let replacement = null;
+        if (!remaining) {
+          const replacementId =
+            conversation.projectId === ROOT_PROJECT_ID
+              ? ROOT_CONVERSATION_ID
+              : `conversation-${randomUUID()}`;
+          this._insertConversation({
+            id: replacementId,
+            projectId: conversation.projectId,
+            title: DEFAULT_CONVERSATION_TITLE,
+          });
+          replacement = this._conversation(replacementId);
+        }
+        return { deleted: id, projectId: conversation.projectId, conversation: replacement };
+      });
+    });
+  }
+
+  branchProjectConversations(sourceProjectId, targetProjectId) {
+    return this._serialize(async () => {
+      validateChatId(sourceProjectId, 'projectId');
+      validateChatId(targetProjectId, 'projectId');
+      await this._requireProjects([sourceProjectId, targetProjectId]);
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        const sources = this._snapshot().filter(
+          (conversation) => conversation.projectId === sourceProjectId,
+        );
+        const copies = sources.map((source) => {
+          const id = `conversation-${randomUUID()}`;
+          this._copyConversation(source, {
+            id,
+            projectId: targetProjectId,
+            title: source.title,
+            timestamp,
+          });
+          if (this.pinnedIds.has(source.id)) this.pinnedIds.add(id);
+          return id;
+        });
+        if (!copies.length) {
+          const id = `conversation-${randomUUID()}`;
+          this._insertConversation({
+            id,
+            projectId: targetProjectId,
+            title: DEFAULT_CONVERSATION_TITLE,
+          });
+          copies.push(id);
+        }
+        this._persistPinned();
+        return { conversations: copies.map((id) => this._conversation(id)) };
+      });
+    });
+  }
+
+  deleteProjectConversations(projectId) {
+    return this._serialize(async () => {
+      validateChatId(projectId, 'projectId');
+      // The project registration may already be gone; deleting its
+      // conversations must not depend on it still being registered.
+      return this._transaction(() => {
+        const ids = this.db
+          .prepare('SELECT id FROM conversations WHERE project_id = ?')
+          .all(projectId)
+          .map((row) => row.id);
+        for (const id of ids) this._deleteConversationRows(id);
+        return { deleted: ids };
       });
     });
   }

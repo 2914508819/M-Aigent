@@ -1,5 +1,6 @@
 import type { Project, WorkspaceState } from './domain/types';
 import { ROOT_PROJECT_ID, uid } from './domain/project';
+import type { ServerConversation } from '../../shared/chat-contract.mjs';
 
 export interface ServerProject {
   id: string;
@@ -7,6 +8,7 @@ export interface ServerProject {
   directory: string;
   createdAt: string;
   directoryStatus: 'ready' | 'missing' | 'unavailable';
+  pinned?: boolean;
 }
 export interface WorkspaceSnapshot {
   rootDirectory: string;
@@ -65,7 +67,8 @@ function isServerProject(value: unknown): value is ServerProject {
     typeof project.name === 'string' &&
     typeof project.directory === 'string' &&
     typeof project.createdAt === 'string' &&
-    ['ready', 'missing', 'unavailable'].includes(project.directoryStatus)
+    ['ready', 'missing', 'unavailable'].includes(project.directoryStatus) &&
+    (project.pinned === undefined || typeof project.pinned === 'boolean')
   );
 }
 
@@ -118,6 +121,7 @@ export function toLocalProject(project: ServerProject, existing?: Project): Proj
     directoryStatus: project.directoryStatus,
     color: existing?.color ?? 'teal',
     favorite: existing?.favorite ?? false,
+    pinned: project.pinned ?? existing?.pinned ?? false,
     conversations: existing?.conversations ?? [
       { id: uid('conversation'), title: '新的对话', messages: [] },
     ],
@@ -148,4 +152,37 @@ export function mergeWorkspace(state: WorkspaceState, snapshot: WorkspaceSnapsho
     projects,
     settings: { ...state.settings, projectRoot: snapshot.rootDirectory },
   };
+}
+
+const mutationHeaders = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+function projectAction<T>(id: string, action: string, body: unknown) {
+  return request<T>(`/api/projects/${encodeURIComponent(id)}/${action}`, {
+    method: 'POST',
+    headers: mutationHeaders,
+    body: JSON.stringify(body),
+  });
+}
+export async function renameDirectoryProject(id: string, name: string): Promise<ServerProject> {
+  const result = await projectAction<{ project: ServerProject }>(id, 'rename', { name });
+  if (!isServerProject(result.project)) throw new ApiError('项目改名结果格式有误。');
+  return result.project;
+}
+export async function pinDirectoryProject(id: string, pinned: boolean): Promise<ServerProject> {
+  const result = await projectAction<{ project: ServerProject }>(id, 'pin', { pinned });
+  if (!isServerProject(result.project)) throw new ApiError('项目置顶结果格式有误。');
+  return result.project;
+}
+export async function branchDirectoryProject(
+  id: string,
+): Promise<{ project: ServerProject; conversations: ServerConversation[] }> {
+  const result = await projectAction<{
+    project: ServerProject;
+    conversations: ServerConversation[];
+  }>(id, 'branch', {});
+  if (!isServerProject(result.project) || !Array.isArray(result.conversations))
+    throw new ApiError('项目分支结果格式有误。');
+  return result;
+}
+export async function deleteDirectoryProject(id: string): Promise<{ deleted: string }> {
+  return projectAction<{ deleted: string }>(id, 'delete', {});
 }

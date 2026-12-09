@@ -109,6 +109,7 @@ interface ServerConversation {
   title: string;
   messages: ServerMessage[];
   source?: { legacyProjectId: string; legacyProjectName: string };
+  pinned?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -232,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.3.2' },
+      app: { name: 'M-Aigent', version: '0.1.3.3' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -255,6 +256,62 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
+  const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
+  if (projectAction && method === 'POST') {
+    const projectId = decodeURIComponent(projectAction[1]);
+    const action = projectAction[2];
+    const body = JSON.parse(String(options?.body));
+    if (projectId === ROOT_PROJECT && action !== 'branch')
+      return json({ error: '默认项目不能改名、置顶或删除。' }, 400);
+    const project = serverProjects.find((item) => item.id === projectId);
+    if (action === 'branch') {
+      const sourceName = projectId === ROOT_PROJECT ? '默认对话' : project?.name;
+      if (!sourceName) return json({ error: '项目未登记' }, 404);
+      const name = `${sourceName} 分支`;
+      const base = `/root/${name.replace(/\s+/g, '-')}`;
+      let directory = base;
+      let suffix = 2;
+      while (serverProjects.some((item) => item.directory === directory))
+        directory = `${base}-${suffix++}`;
+      const copy = {
+        id: `project-branch-${serverProjects.length + 1}-${Date.now()}`,
+        name,
+        directory,
+        createdAt: new Date().toISOString(),
+        directoryStatus: 'ready',
+      };
+      serverProjects.push(copy);
+      const conversations = [...serverConversations.values()]
+        .filter((chat) => chat.projectId === projectId)
+        .map((chat) => {
+          const cloned = structuredClone(chat);
+          cloned.id = `conversation-branch-${Math.random().toString(36).slice(2)}`;
+          cloned.projectId = copy.id;
+          cloned.messages = cloned.messages.map((message: any) => ({
+            ...message,
+            id: `message-${Math.random().toString(36).slice(2)}`,
+          }));
+          serverConversations.set(cloned.id, cloned);
+          return cloned;
+        });
+      return json({ project: copy, conversations }, 201);
+    }
+    if (!project) return json({ error: '项目未登记' }, 404);
+    if (action === 'rename') {
+      project.name = body.name;
+      project.directory = `/root/${body.name.replace(/\s+/g, '-')}`;
+      return json({ project });
+    }
+    if (action === 'pin') {
+      if (body.pinned) project.pinned = true;
+      else delete project.pinned;
+      return json({ project });
+    }
+    serverProjects = serverProjects.filter((item) => item.id !== projectId);
+    for (const chat of [...serverConversations.values()])
+      if (chat.projectId === projectId) serverConversations.delete(chat.id);
+    return json({ deleted: projectId, directory: project.directory });
+  }
   if (path.startsWith('/api/projects/operations/')) {
     inspectCount++;
     const project = operations.get(decodeURIComponent(path.split('/').at(-1)!));
@@ -339,6 +396,57 @@ globalThis.fetch = async (input, options) => {
     const conversation = conversationRecord(body.id, body.projectId, body.title);
     serverConversations.set(conversation.id, conversation);
     return json({ conversation, replayed: false }, 201);
+  }
+  const conversationAction = path.match(
+    /^\/api\/conversations\/([^/]+)\/(rename|pin|branch|delete)$/,
+  );
+  if (conversationAction && method === 'POST') {
+    const conversationId = decodeURIComponent(conversationAction[1]);
+    const action = conversationAction[2];
+    const body = JSON.parse(String(options?.body));
+    const conversation = serverConversations.get(conversationId);
+    if (!conversation) return json({ error: '对话未登记' }, 404);
+    if (action === 'rename') {
+      conversation.title = body.title;
+      conversation.updatedAt = new Date().toISOString();
+      return json({ conversation });
+    }
+    if (action === 'pin') {
+      if (body.pinned) conversation.pinned = true;
+      else delete conversation.pinned;
+      return json({ conversation });
+    }
+    if (action === 'branch') {
+      const copy = structuredClone(conversation);
+      copy.id = `conversation-branch-${Math.random().toString(36).slice(2)}`;
+      copy.title = `${conversation.title} 分支`;
+      delete copy.pinned;
+      copy.messages = copy.messages.map((message: any) => ({
+        ...message,
+        id: `message-${Math.random().toString(36).slice(2)}`,
+      }));
+      serverConversations.set(copy.id, copy);
+      return json({ conversation: copy }, 201);
+    }
+    serverConversations.delete(conversationId);
+    const remaining = [...serverConversations.values()].filter(
+      (chat) => chat.projectId === conversation.projectId,
+    );
+    let replacement = null;
+    if (!remaining.length) {
+      replacement = conversationRecord(
+        conversation.projectId === ROOT_PROJECT
+          ? ROOT_CONVERSATION
+          : `conversation-replacement-${Math.random().toString(36).slice(2)}`,
+        conversation.projectId,
+      );
+      serverConversations.set(replacement.id, replacement);
+    }
+    return json({
+      deleted: conversationId,
+      projectId: conversation.projectId,
+      conversation: replacement,
+    });
   }
   const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages(?:\/stream)?$/);
   if (messagePath && method === 'POST') {
@@ -482,10 +590,18 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
   assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
-  assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
-  // Sidebar is just the project list plus the new-project entry.
+  // Chat topbar is one clean row: drawer button + project name + new chat.
+  const topbar = document.querySelector('.chat-topbar')!;
+  assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '展开导航', exact: true }));
+  assert.equal(topbar.querySelector('.chat-topbar-project')?.textContent, '默认对话');
+  assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '新建会话', exact: true }));
+  assert.equal(document.querySelector('.conversation-header'), null);
+  assert.equal(screen.queryByRole('combobox', { name: '切换项目', exact: true }), null);
+  assert.equal(screen.queryByRole('combobox', { name: '切换对话', exact: true }), null);
+  // Sidebar is the project list (active project expanded to its
+  // conversations) plus the new-project entry.
   const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
-  assert.equal(sidebar.querySelector('.conversation-list'), null);
+  assert.ok(sidebar.querySelector('.conversation-list'));
   assert.equal(sidebar.querySelector('.primary-nav'), null);
   assert.equal(sidebar.querySelector('.workspace-selector'), null);
   assert.equal(sidebar.querySelector('.user-profile'), null);
@@ -504,6 +620,7 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
 test('原型说明明确默认 Magpie 精简门面，区分管理写入与待接推理', async () => {
   const user = await start();
   const gatewayRequests = fetchRequests.filter(({ url }) => url.startsWith('/api/model-gateway'));
+  await navigate(user, '状态');
   await user.click(screen.getByRole('button', { name: '原型说明', exact: true }));
   const dialog = screen.getByRole('dialog', { name: '这是你的工作空间，正在生长。' });
   assert.match(dialog.querySelector('.about-text')?.textContent ?? '', /默认对接 Magpie\s*网关/);
@@ -614,7 +731,10 @@ test('同名项目采用不同路径，切换项目后消息各自保留', async
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitForSaved('新项目的记录');
   await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
-  assert.equal(screen.queryByText('新项目的记录', { exact: true }), null);
+  assert.equal(
+    screen.queryByText('新项目的记录', { exact: true, selector: '.message-content p' }),
+    null,
+  );
   const project = state().projects.at(-1);
   assert.equal(project.conversations[0].messages[0].text, '新项目的记录');
   assert.equal(
@@ -810,7 +930,7 @@ test('无项目时直接发送就在 root 项目创建对话，创建项目只�
   assert.equal(postCount, 0);
 });
 
-test('继续推进弹窗展示目录，选择项目恢复已有对话而不另建', async () => {
+test('侧栏切换项目恢复已有对话而不另建', async () => {
   const user = await start();
   await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
   await user.type(screen.getByLabelText('项目名称', { exact: true }), '继续测试');
@@ -821,20 +941,10 @@ test('继续推进弹窗展示目录，选择项目恢复已有对话而不另�
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '接上这段记录');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitForSaved('接上这段记录');
-  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
-  await user.selectOptions(
-    screen.getByRole('combobox', { name: '切换项目', exact: true }),
-    ROOT_PROJECT,
-  );
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  await user.click(within(sidebar).getByRole('button', { name: '默认对话', exact: true }));
   await waitFor(() => assert.equal(state().activeProjectId, ROOT_PROJECT));
-  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
-  await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
-  const dialog = screen.getByRole('dialog');
-  assert.ok(within(dialog).getByText('当前项目目录'));
-  assert.equal(within(dialog).getAllByRole('radio').length, 2);
-  await user.click(within(dialog).getByRole('radio', { name: /继续测试/ }));
-  await user.click(within(dialog).getByRole('button', { name: '继续对话', exact: true }));
-  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  await user.click(within(sidebar).getByRole('button', { name: '继续测试', exact: true }));
   assert.equal(state().activeProjectId, projectId);
   assert.equal(state().activeConversationId, conversationId);
   assert.equal(
@@ -845,26 +955,19 @@ test('继续推进弹窗展示目录，选择项目恢复已有对话而不另�
   assert.equal(postCount, 1);
 });
 
-test('目录缺失会在继续前核对并阻止切换，不悄悄重建目录', async () => {
+test('目录缺失的项目在侧栏仍可打开会话，不悄悄重建目录', async () => {
   serverProjects.push({
     id: 'missing-project',
     name: '待检查目录',
     directory: '/root/待检查目录',
     createdAt: new Date().toISOString(),
-    directoryStatus: 'ready',
+    directoryStatus: 'missing',
   });
   const user = await start();
-  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
-  await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
-  await user.click(screen.getByRole('radio', { name: /待检查目录/ }));
-  serverProjects[0].directoryStatus = 'missing';
-  await user.click(screen.getByRole('button', { name: '继续对话', exact: true }));
-  assert.ok(screen.getByRole('alert').textContent?.includes('已缺失'));
-  assert.equal(state().activeProjectId, 'root-workspace');
-  assert.equal(
-    (screen.getByRole('button', { name: '继续对话', exact: true }) as HTMLButtonElement).disabled,
-    true,
-  );
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  await user.click(within(sidebar).getByRole('button', { name: '待检查目录', exact: true }));
+  await waitFor(() => assert.equal(state().activeProjectId, 'missing-project'));
+  assert.ok(screen.getByText('目录已缺失 · 继续前需检查', { exact: true }));
   assert.equal(postCount, 0);
 });
 
@@ -1140,12 +1243,9 @@ test('旧对话仅在明确确认后迁移，示例与未登记项目映射 root
   assert.equal(serverProjects.length, 1);
   assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
   await navigate(user, /^对话/);
-  await user.click(screen.getByRole('button', { name: '默认对话', exact: true }));
-  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
-  await user.selectOptions(
-    screen.getByRole('combobox', { name: '切换对话', exact: true }),
-    sample.id,
-  );
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  await user.click(within(sidebar).getByRole('button', { name: '默认对话', exact: true }));
+  await user.click(within(sidebar).getByRole('button', { name: sample.title, exact: true }));
   assert.ok(screen.getByText('旧版记录', { exact: true }));
   assert.equal(screen.queryByText('存储回执', { exact: true }), null);
   await waitForSaved('旧浏览器里的想法');
@@ -1598,4 +1698,185 @@ test('界面缩放默认小一档，设置里可调且持久化', async () => {
   );
   await user.click(within(restored).getByRole('radio', { name: '标准', exact: true }));
   assert.equal(state().settings.uiScale, 'standard');
+});
+
+test('新建会话不被另一工作根目录的旧未确认操作卡住', async () => {
+  sessionStorage.setItem(
+    'm-aigent.conversation-create.v1',
+    JSON.stringify({
+      id: 'conversation-stale-attempt',
+      projectId: 'some-other-project',
+      rootDirectory: '/somewhere/else',
+    }),
+  );
+  const user = await start();
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.find((project: any) => project.id === ROOT_PROJECT).conversations.length,
+      2,
+    ),
+  );
+  assert.equal(screen.queryByText(/另一工作根目录|未确认/), null);
+  assert.equal(sessionStorage.getItem('m-aigent.conversation-create.v1'), null);
+  assert.ok(
+    conversationPosts.some(
+      ({ id, projectId }) => id !== 'conversation-stale-attempt' && projectId === ROOT_PROJECT,
+    ),
+  );
+});
+
+test('抽屉展开项目看会话，点会话切换', async () => {
+  const user = await start();
+  await ensureChatProject(user);
+  const projectId = state().activeProjectId;
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第一段内容');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('第一段内容');
+  const firstId = state().activeConversationId;
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() => assert.notEqual(state().activeConversationId, firstId));
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  // Collapse then expand the project to reveal its conversations.
+  await user.click(
+    within(sidebar).getByRole('button', { name: '收起项目「测试项目」的会话', exact: true }),
+  );
+  assert.equal(within(sidebar).queryByRole('button', { name: '第一段内容', exact: true }), null);
+  await user.click(
+    within(sidebar).getByRole('button', { name: '展开项目「测试项目」的会话', exact: true }),
+  );
+  await user.click(within(sidebar).getByRole('button', { name: '第一段内容', exact: true }));
+  await waitFor(() => assert.equal(state().activeConversationId, firstId));
+  assert.equal(state().activeProjectId, projectId);
+  assert.ok(screen.getByText('第一段内容', { exact: true, selector: '.message-content p' }));
+});
+
+test('会话菜单四功能：置顶、重命名、分支、删除', async () => {
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '菜单测试消息');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('菜单测试消息');
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  const openMenu = async (title: string) => {
+    await user.click(
+      within(sidebar).getByRole('button', { name: `会话菜单：${title}`, exact: true }),
+    );
+    const menu = screen.getByRole('menu', { name: `会话菜单：${title}` });
+    for (const item of ['置顶', '重命名', '分支', '删除'])
+      assert.ok(within(menu).getByRole('menuitem', { name: new RegExp(item) }));
+    return menu;
+  };
+  // Pin: persisted on the server record and sorted first in the drawer.
+  let menu = await openMenu('菜单测试消息');
+  await user.click(within(menu).getByRole('menuitem', { name: /置顶/ }));
+  await waitFor(() => assert.equal(serverConversations.get(ROOT_CONVERSATION)?.pinned, true));
+  // Rename.
+  menu = await openMenu('菜单测试消息');
+  await user.click(within(menu).getByRole('menuitem', { name: /重命名/ }));
+  const renameInput = screen.getByLabelText('新名称', { exact: true }) as HTMLInputElement;
+  await user.clear(renameInput);
+  await user.type(renameInput, '改名后的会话');
+  await user.click(screen.getByRole('button', { name: '保存', exact: true }));
+  await waitFor(() =>
+    assert.equal(serverConversations.get(ROOT_CONVERSATION)?.title, '改名后的会话'),
+  );
+  // Branch: copies history into a new active conversation.
+  menu = await openMenu('改名后的会话');
+  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await waitFor(() => assert.notEqual(state().activeConversationId, ROOT_CONVERSATION));
+  const branchId = state().activeConversationId;
+  assert.equal(serverConversations.get(branchId)?.title, '改名后的会话 分支');
+  assert.equal(serverConversations.get(branchId)?.messages.length, 2);
+  assert.ok(screen.getByText('菜单测试消息', { exact: true, selector: '.message-content p' }));
+  // Delete the branch with confirmation; falls back to a remaining chat.
+  menu = await openMenu('改名后的会话 分支');
+  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  const dialog = screen.getByRole('dialog', { name: '删除这段会话？' });
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() => assert.equal(serverConversations.has(branchId), false));
+  assert.equal(state().activeConversationId, ROOT_CONVERSATION);
+  assert.equal(
+    state()
+      .projects.find((project: any) => project.id === ROOT_PROJECT)
+      .conversations.some((chat: any) => chat.id === branchId),
+    false,
+  );
+});
+
+test('项目菜单四功能：置顶、重命名、分支、删除，默认项目受保护', async () => {
+  const user = await start();
+  await ensureChatProject(user);
+  const projectId = state().activeProjectId;
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '项目里的消息');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('项目里的消息');
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  // Root project menu shows the four items but pin/rename/delete disabled.
+  await user.click(
+    within(sidebar).getByRole('button', { name: '项目菜单：默认对话', exact: true }),
+  );
+  const rootMenu = screen.getByRole('menu', { name: '项目菜单：默认对话' });
+  for (const item of ['置顶', '重命名', '删除'])
+    assert.equal(
+      (within(rootMenu).getByRole('menuitem', { name: new RegExp(item) }) as HTMLButtonElement)
+        .disabled,
+      true,
+    );
+  assert.equal(
+    (within(rootMenu).getByRole('menuitem', { name: /分支/ }) as HTMLButtonElement).disabled,
+    false,
+  );
+  await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
+  const openMenu = async (name: string) => {
+    await user.click(
+      within(sidebar).getByRole('button', { name: `项目菜单：${name}`, exact: true }),
+    );
+    return screen.getByRole('menu', { name: `项目菜单：${name}` });
+  };
+  // Pin.
+  let menu = await openMenu('测试项目');
+  await user.click(within(menu).getByRole('menuitem', { name: /置顶/ }));
+  await waitFor(() =>
+    assert.equal(serverProjects.find((item) => item.id === projectId)?.pinned, true),
+  );
+  await waitFor(() =>
+    assert.equal(state().projects.find((item: any) => item.id === projectId)?.pinned, true),
+  );
+  // Rename.
+  menu = await openMenu('测试项目');
+  await user.click(within(menu).getByRole('menuitem', { name: /重命名/ }));
+  const renameInput = screen.getByLabelText('新名称', { exact: true }) as HTMLInputElement;
+  await user.clear(renameInput);
+  await user.type(renameInput, '改名项目');
+  await user.click(screen.getByRole('button', { name: '保存', exact: true }));
+  await waitFor(() =>
+    assert.equal(serverProjects.find((item) => item.id === projectId)?.name, '改名项目'),
+  );
+  // Branch copies the project and its conversations, and switches to it.
+  menu = await openMenu('改名项目');
+  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await waitFor(() => assert.notEqual(state().activeProjectId, projectId));
+  const branchProjectId = state().activeProjectId;
+  assert.equal(serverProjects.find((item) => item.id === branchProjectId)?.name, '改名项目 分支');
+  assert.ok(
+    [...serverConversations.values()].some(
+      (chat) => chat.projectId === branchProjectId && chat.messages.length === 2,
+    ),
+  );
+  // Delete the branch project; falls back to a usable project.
+  menu = await openMenu('改名项目 分支');
+  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      serverProjects.some((item) => item.id === branchProjectId),
+      false,
+    ),
+  );
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  assert.equal(
+    state().projects.some((item: any) => item.id === branchProjectId),
+    false,
+  );
 });

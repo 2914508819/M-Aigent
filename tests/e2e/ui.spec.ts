@@ -113,10 +113,12 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
   await expect(
     page.locator('.welcome-visual, .welcome-description, .build-note, .eyebrow'),
   ).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '原型说明', exact: true })).toBeVisible();
+  // Chat topbar is one clean row: drawer button + project name + new chat.
+  await expect(page.locator('.chat-topbar-project')).toHaveText('默认对话');
+  await expect(page.getByRole('button', { name: '新建会话', exact: true })).toBeVisible();
+  await expect(page.locator('.conversation-header')).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeVisible();
   await expect(page.getByText(/尚无可用模型|模型列表不可用|读取模型中|fake\//)).toBeVisible();
-  await expect(page.locator('.preview-indicator')).toHaveText('已连接');
   await expect(page.getByRole('button', { name: '在 root 目录新建会话', exact: true })).toHaveCount(
     0,
   );

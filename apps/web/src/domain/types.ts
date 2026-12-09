@@ -19,6 +19,7 @@ export interface Conversation {
   title: string;
   messages: ChatMessage[];
   storage?: 'server' | 'local';
+  pinned?: boolean;
   createdAt?: string;
   updatedAt?: string;
   source?: { legacyProjectId: string; legacyProjectName: string };
@@ -33,6 +34,7 @@ export interface Project {
   kind?: 'root' | 'project';
   directoryStatus?: 'ready' | 'missing' | 'unavailable' | 'unverified';
   lastConversationId?: string;
+  pinned?: boolean;
 }
 export interface DemoTask {
   id: string;

@@ -6,9 +6,6 @@ import {
   ChevronDown,
   FileText,
   Folder,
-  FolderPlus,
-  MessageCirclePlus,
-  MoreHorizontal,
   Square,
   Paperclip,
   Plus,
@@ -17,11 +14,10 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
-  Star,
   X,
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
-import type { ChatMessage, Conversation, Project, UpdateWorkspace } from '../domain/types';
+import type { ChatMessage, Conversation, Project } from '../domain/types';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
@@ -35,9 +31,7 @@ function messageTime(message: ChatMessage) {
 
 export function ChatPage({
   project,
-  projects,
   conversation,
-  update,
   notify,
   hints,
   connected,
@@ -48,17 +42,10 @@ export function ChatPage({
   sendMessage,
   retryMessage,
   openMigration,
-  openNewProject,
-  newConversation,
-  selectProject,
-  selectConversation,
-  openContinue,
   openStatus,
 }: {
   project: Project;
-  projects: Project[];
   conversation: Conversation;
-  update: UpdateWorkspace;
   notify: (text: string) => void;
   hints: boolean;
   connected: boolean;
@@ -75,15 +62,9 @@ export function ChatPage({
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
   openMigration: () => void;
-  openNewProject: () => void;
-  newConversation: () => void;
-  selectProject: (project: Project) => void;
-  selectConversation: (conversationId: string) => void;
-  openContinue: () => void;
   openStatus: () => void;
 }) {
   const [draft, setDraft] = useState('');
-  const [menuOpen, setMenuOpen] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
   // Model selection comes straight from Magpie's service interface
   // (/v1/models via the gateway client); the choice persists locally.
@@ -132,7 +113,6 @@ export function ChatPage({
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [conversation.messages.length, streaming?.text]);
 
-  const realProjects = projects.filter((item) => item.kind === 'project');
   const isRoot = project.kind === 'root';
   const isProject = project.kind === 'project';
   const sendLock = useRef(false);
@@ -174,125 +154,6 @@ export function ChatPage({
   return (
     <div className="chat-layout">
       <section className="conversation-panel" aria-label="项目对话">
-        <div className="conversation-header">
-          <div className="conversation-header-main">
-            <span className={`project-icon folder-${project.color}`}>
-              <Folder size={16} />
-            </span>
-            <div className="conversation-header-titles">
-              <h2>
-                {isRoot ? '默认对话' : project.name}
-                <span className="conversation-header-sep">·</span>
-                <span className="conversation-header-chat">{conversation.title}</span>
-              </h2>
-            </div>
-          </div>
-          <div className="conversation-header-actions">
-            {(isProject || isRoot) && (
-              <IconButton icon={MessageCirclePlus} label="新建会话" onClick={newConversation} />
-            )}
-            <div className="chat-menu-wrap">
-              <IconButton
-                icon={MoreHorizontal}
-                label="对话菜单"
-                onClick={() => setMenuOpen((open) => !open)}
-              />
-              {menuOpen && (
-                <div className="chat-menu" role="menu" aria-label="对话菜单">
-                  <label className="chat-menu-row">
-                    <span>项目</span>
-                    <select
-                      aria-label="切换项目"
-                      value={project.id}
-                      onChange={(event) => {
-                        const next = projects.find((item) => item.id === event.target.value);
-                        if (next) selectProject(next);
-                        setMenuOpen(false);
-                      }}
-                    >
-                      {projects
-                        .filter((item) => item.kind === 'root')
-                        .map((item) => (
-                          <option key={item.id} value={item.id}>
-                            默认对话
-                          </option>
-                        ))}
-                      {realProjects.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name}
-                        </option>
-                      ))}
-                      {!isRoot && !realProjects.some((item) => item.id === project.id) && (
-                        <option value={project.id}>{project.name}</option>
-                      )}
-                    </select>
-                  </label>
-                  {project.conversations.length > 1 && (
-                    <label className="chat-menu-row">
-                      <span>对话</span>
-                      <select
-                        aria-label="切换对话"
-                        value={conversation.id}
-                        onChange={(event) => {
-                          selectConversation(event.target.value);
-                          setMenuOpen(false);
-                        }}
-                      >
-                        {project.conversations.map((item) => (
-                          <option key={item.id} value={item.id}>
-                            {item.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  {isRoot && realProjects.length > 0 && (
-                    <button
-                      type="button"
-                      className="chat-menu-item"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        openContinue();
-                      }}
-                    >
-                      选择已有项目
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="chat-menu-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      openNewProject();
-                    }}
-                  >
-                    <FolderPlus size={14} /> 创建新项目
-                  </button>
-                  {isProject && (
-                    <button
-                      type="button"
-                      className="chat-menu-item"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        update((current) => ({
-                          ...current,
-                          projects: current.projects.map((item) =>
-                            item.id === project.id ? { ...item, favorite: !item.favorite } : item,
-                          ),
-                        }));
-                      }}
-                    >
-                      <Star size={14} /> {project.favorite ? '取消收藏项目' : '收藏项目'}
-                    </button>
-                  )}
-                  <div className="chat-menu-note" title={project.directory}>
-                    {project.directory}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
         <div className="conversation-body has-messages">
           <div className="messages" aria-live="polite">
             {isRoot && conversation.messages.length === 0 && (

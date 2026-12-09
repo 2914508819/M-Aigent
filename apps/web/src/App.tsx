@@ -7,14 +7,20 @@ import {
   Command,
   Folder,
   FolderPlus,
+  GitBranch,
   Layers3,
   Menu,
   MessageCircle,
+  MessageCirclePlus,
+  MoreHorizontal,
   Network,
+  Pencil,
+  Pin,
   Plus,
   Settings2,
   Sun,
   Moon,
+  Trash2,
   X,
 } from 'lucide-react';
 import { Badge, IconButton, Modal } from './components';
@@ -25,15 +31,19 @@ import { freshState } from './data/demo';
 import { projectDirectory, projectFolder, ROOT_PROJECT_ID, uid } from './domain/project';
 import {
   ApiError,
+  branchDirectoryProject,
   createDirectoryProject,
+  deleteDirectoryProject,
   inspectProjectOperation,
   loadWorkspace,
   mergeWorkspace,
+  pinDirectoryProject,
+  renameDirectoryProject,
   toLocalProject,
   type ServerProject,
   type WorkspaceSnapshot,
 } from './runtime';
-import type { Page, Project, StatusTab } from './domain/types';
+import type { Conversation, Page, Project, StatusTab } from './domain/types';
 import { ChatPage } from './pages/Chat';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
@@ -69,6 +79,97 @@ function pendingProject(): ProjectAttempt | null {
   }
 }
 
+type MenuTarget =
+  | { kind: 'project'; project: Project }
+  | { kind: 'conversation'; project: Project; conversation: Conversation };
+
+function ItemMenu({
+  label,
+  pinned,
+  pinDisabled,
+  renameDisabled,
+  deleteDisabled,
+  disabledTitle,
+  onPin,
+  onRename,
+  onBranch,
+  onDelete,
+}: {
+  label: string;
+  pinned: boolean;
+  pinDisabled?: boolean;
+  renameDisabled?: boolean;
+  deleteDisabled?: boolean;
+  disabledTitle?: string;
+  onPin: () => void;
+  onRename: () => void;
+  onBranch: () => void;
+  onDelete: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const run = (action: () => void) => () => {
+    setOpen(false);
+    action();
+  };
+  return (
+    <span className="item-menu-wrap">
+      <button
+        type="button"
+        className="item-menu-button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <MoreHorizontal size={15} />
+      </button>
+      {open && (
+        <>
+          <button
+            type="button"
+            className="item-menu-scrim"
+            aria-label="关闭菜单"
+            onClick={() => setOpen(false)}
+          />
+          <span className="item-menu" role="menu" aria-label={label}>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={pinDisabled}
+              title={pinDisabled ? disabledTitle : undefined}
+              onClick={run(onPin)}
+            >
+              <Pin size={13} /> {pinned ? '取消置顶' : '置顶'}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={renameDisabled}
+              title={renameDisabled ? disabledTitle : undefined}
+              onClick={run(onRename)}
+            >
+              <Pencil size={13} /> 重命名
+            </button>
+            <button type="button" role="menuitem" onClick={run(onBranch)}>
+              <GitBranch size={13} /> 分支
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="item-menu-danger"
+              disabled={deleteDisabled}
+              title={deleteDisabled ? disabledTitle : undefined}
+              onClick={run(onDelete)}
+            >
+              <Trash2 size={13} /> 删除
+            </button>
+          </span>
+        </>
+      )}
+    </span>
+  );
+}
+
 export function App() {
   const { state, update, storageError, legacyArchive, saveLegacyArchive, legacyError } =
     useWorkspace();
@@ -82,10 +183,14 @@ export function App() {
   const [projectError, setProjectError] = useState('');
   const [projectBusy, setProjectBusy] = useState(false);
   const projectLock = useRef(false);
-  const [continueOpen, setContinueOpen] = useState(false);
-  const [selectedProjectId, setSelectedProjectId] = useState('');
-  const [continueBusy, setContinueBusy] = useState(false);
-  const [continueError, setContinueError] = useState('');
+  const [expandedProjects, setExpandedProjects] = useState<Set<string>>(
+    () => new Set([state.activeProjectId]),
+  );
+  const [renameTarget, setRenameTarget] = useState<MenuTarget | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<MenuTarget | null>(null);
+  const [menuBusy, setMenuBusy] = useState(false);
+  const [menuError, setMenuError] = useState('');
   const [runtime, setRuntime] = useState<WorkspaceSnapshot | null>(null);
   const [runtimeError, setRuntimeError] = useState('');
   const [runtimeLoading, setRuntimeLoading] = useState(true);
@@ -185,6 +290,7 @@ export function App() {
       project.conversations.find((chat) => chat.id === project.lastConversationId)?.id ??
       project.conversations[0]?.id ??
       state.activeConversationId;
+    setExpandedProjects((current) => new Set(current).add(project.id));
     update((current) => ({
       ...current,
       activeProjectId: project.id,
@@ -272,6 +378,7 @@ export function App() {
           }
         : snapshot,
     );
+    setExpandedProjects((current) => new Set(current).add(record.id));
     rememberAttempt(null);
     setProjectName('');
     setProjectError('');
@@ -320,49 +427,302 @@ export function App() {
       setProjectBusy(false);
     }
   }
-  function openContinue() {
-    setSelectedProjectId(activeProject.kind ? activeProject.id : '');
-    setContinueError('');
-    setContinueOpen(true);
-    setSidebarOpen(false);
-    void refreshRuntime().catch(() => {});
+  function toggleExpanded(projectId: string) {
+    setExpandedProjects((current) => {
+      const next = new Set(current);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
   }
-  async function continueProject(event: FormEvent) {
-    event.preventDefault();
-    if (!selectedProjectId || continueBusy) return;
-    setContinueBusy(true);
-    setContinueError('');
+  async function runMenuAction(action: () => Promise<void>) {
+    if (menuBusy) return;
+    setMenuBusy(true);
+    setMenuError('');
     try {
-      const snapshot = await refreshRuntime();
-      const available =
-        selectedProjectId === ROOT_PROJECT_ID ||
-        snapshot.projects.some(
-          (project) => project.id === selectedProjectId && project.directoryStatus === 'ready',
-        );
-      if (!available) throw new Error('该项目目录已缺失或暂不可用，请选择其他项目。');
-      const records = await chats.refresh(snapshot);
-      update((current) => {
-        const synced = mergeConversations(mergeWorkspace(current, snapshot), records);
-        const project = synced.projects.find((item) => item.id === selectedProjectId)!;
-        return {
-          ...synced,
-          activeProjectId: project.id,
-          activeConversationId:
-            project.conversations.find((chat) => chat.id === project.lastConversationId)?.id ??
-            project.conversations[0].id,
-        };
-      });
-      setContinueOpen(false);
-      navigate('chat');
-      setToast('已切换到所选项目，接着上次的对话继续。');
+      await action();
     } catch (error) {
-      setContinueError((error as Error).message);
+      setToast(`操作失败：${(error as Error).message}`);
+      setMenuError((error as Error).message);
     } finally {
-      setContinueBusy(false);
+      setMenuBusy(false);
     }
   }
+  function sortConversations(project: Project) {
+    return [...project.conversations].sort(
+      (a, b) =>
+        Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
+        (b.createdAt ?? '').localeCompare(a.createdAt ?? ''),
+    );
+  }
+  function pinProject(project: Project) {
+    void runMenuAction(async () => {
+      const pinned = !project.pinned;
+      if (project.kind === 'project') {
+        const record = await pinDirectoryProject(project.id, pinned);
+        setRuntime((snapshot) =>
+          snapshot
+            ? {
+                ...snapshot,
+                projects: snapshot.projects.map((item) => (item.id === record.id ? record : item)),
+              }
+            : snapshot,
+        );
+      }
+      update((current) => ({
+        ...current,
+        projects: current.projects.map((item) =>
+          item.id === project.id ? { ...item, pinned } : item,
+        ),
+      }));
+      setToast(pinned ? `已置顶项目「${project.name}」。` : `已取消置顶「${project.name}」。`);
+    });
+  }
+  function branchProject(project: Project) {
+    void runMenuAction(async () => {
+      if (project.kind === 'root' || project.kind === 'project') {
+        const result = await branchDirectoryProject(project.id);
+        setRuntime((snapshot) =>
+          snapshot
+            ? {
+                ...snapshot,
+                projects: [
+                  ...snapshot.projects.filter((item) => item.id !== result.project.id),
+                  result.project,
+                ],
+              }
+            : snapshot,
+        );
+        update((current) =>
+          mergeWorkspace(current, {
+            rootDirectory: runtime?.rootDirectory ?? rootDirectory,
+            projects: [
+              ...(runtime?.projects.filter((item) => item.id !== result.project.id) ?? []),
+              result.project,
+            ],
+          }),
+        );
+        chats.applyServerConversations(result.conversations);
+        const first = result.conversations[0];
+        update((current) => ({
+          ...current,
+          activeProjectId: result.project.id,
+          activeConversationId: first?.id ?? current.activeConversationId,
+        }));
+        setExpandedProjects((current) => new Set(current).add(result.project.id));
+        navigate('chat');
+        setToast(`已分支为新项目「${result.project.name}」，会话已复制。`);
+        return;
+      }
+      const copy: Project = {
+        ...project,
+        id: uid('project-local'),
+        name: `${project.name} 分支`,
+        pinned: false,
+        conversations: project.conversations.map((chat) => ({
+          ...chat,
+          id: uid('conversation'),
+          messages: chat.messages.map((message) => ({ ...message, id: uid('message') })),
+        })),
+      };
+      copy.lastConversationId = copy.conversations[0].id;
+      update((current) => ({
+        ...current,
+        projects: [...current.projects, copy],
+        activeProjectId: copy.id,
+        activeConversationId: copy.conversations[0].id,
+      }));
+      setExpandedProjects((current) => new Set(current).add(copy.id));
+      navigate('chat');
+      setToast(`已分支为新项目「${copy.name}」。`);
+    });
+  }
+  function pinConversation(project: Project, conversation: Conversation) {
+    void runMenuAction(async () => {
+      const pinned = !conversation.pinned;
+      if (conversation.storage === 'server') await chats.pinChat(conversation.id, pinned);
+      else
+        update((current) => ({
+          ...current,
+          projects: current.projects.map((item) =>
+            item.id === project.id
+              ? {
+                  ...item,
+                  conversations: item.conversations.map((chat) =>
+                    chat.id === conversation.id ? { ...chat, pinned } : chat,
+                  ),
+                }
+              : item,
+          ),
+        }));
+      setToast(pinned ? '已置顶会话。' : '已取消置顶会话。');
+    });
+  }
+  function branchConversation(project: Project, conversation: Conversation) {
+    void runMenuAction(async () => {
+      if (conversation.storage === 'server') {
+        const copy = await chats.branchChat(conversation.id);
+        setExpandedProjects((current) => new Set(current).add(project.id));
+        navigate('chat');
+        setToast(`已分支为新会话「${copy.title}」。`);
+        return;
+      }
+      const copy: Conversation = {
+        ...conversation,
+        id: uid('conversation'),
+        title: `${conversation.title} 分支`,
+        pinned: false,
+        messages: conversation.messages.map((message) => ({ ...message, id: uid('message') })),
+      };
+      update((current) => ({
+        ...current,
+        projects: current.projects.map((item) =>
+          item.id === project.id
+            ? { ...item, conversations: [copy, ...item.conversations], lastConversationId: copy.id }
+            : item,
+        ),
+        activeProjectId: project.id,
+        activeConversationId: copy.id,
+      }));
+      navigate('chat');
+      setToast(`已分支为新会话「${copy.title}」。`);
+    });
+  }
+  function openRename(target: MenuTarget) {
+    setMenuError('');
+    setRenameTarget(target);
+    setRenameValue(target.kind === 'project' ? target.project.name : target.conversation.title);
+  }
+  async function submitRename(event: FormEvent) {
+    event.preventDefault();
+    if (!renameTarget || menuBusy) return;
+    const value = renameValue.trim();
+    if (!value) {
+      setMenuError('名称不能为空。');
+      return;
+    }
+    await runMenuAction(async () => {
+      if (renameTarget.kind === 'project') {
+        const project = renameTarget.project;
+        if (project.kind === 'project') {
+          const record = await renameDirectoryProject(project.id, value);
+          setRuntime((snapshot) =>
+            snapshot
+              ? {
+                  ...snapshot,
+                  projects: snapshot.projects.map((item) =>
+                    item.id === record.id ? record : item,
+                  ),
+                }
+              : snapshot,
+          );
+          update((current) => ({
+            ...current,
+            projects: current.projects.map((item) =>
+              item.id === project.id
+                ? { ...item, name: record.name, directory: record.directory }
+                : item,
+            ),
+          }));
+        } else
+          update((current) => ({
+            ...current,
+            projects: current.projects.map((item) =>
+              item.id === project.id ? { ...item, name: value } : item,
+            ),
+          }));
+        setToast(`项目已改名为「${value}」。`);
+      } else {
+        const { project, conversation } = renameTarget;
+        if (conversation.storage === 'server') await chats.renameChat(conversation.id, value);
+        else
+          update((current) => ({
+            ...current,
+            projects: current.projects.map((item) =>
+              item.id === project.id
+                ? {
+                    ...item,
+                    conversations: item.conversations.map((chat) =>
+                      chat.id === conversation.id ? { ...chat, title: value } : chat,
+                    ),
+                  }
+                : item,
+            ),
+          }));
+        setToast(`会话已改名为「${value}」。`);
+      }
+      setRenameTarget(null);
+    });
+  }
+  async function confirmDelete() {
+    if (!deleteTarget || menuBusy) return;
+    await runMenuAction(async () => {
+      if (deleteTarget.kind === 'project') {
+        const project = deleteTarget.project;
+        if (project.kind === 'project') {
+          await deleteDirectoryProject(project.id);
+          chats.forgetProject(project.id);
+          setRuntime((snapshot) =>
+            snapshot
+              ? {
+                  ...snapshot,
+                  projects: snapshot.projects.filter((item) => item.id !== project.id),
+                }
+              : snapshot,
+          );
+        }
+        update((current) => {
+          const projects = current.projects.filter((item) => item.id !== project.id);
+          if (current.activeProjectId !== project.id) return { ...current, projects };
+          const root = projects.find((item) => item.id === ROOT_PROJECT_ID) ?? projects[0];
+          return {
+            ...current,
+            projects,
+            activeProjectId: root.id,
+            activeConversationId:
+              root.conversations.find((chat) => chat.id === root.lastConversationId)?.id ??
+              root.conversations[0].id,
+          };
+        });
+        setToast(`已删除项目「${project.name}」及其会话，目录保留在磁盘。`);
+      } else {
+        const { project, conversation } = deleteTarget;
+        if (conversation.storage === 'server') await chats.deleteChat(conversation.id);
+        else
+          update((current) => {
+            const projects = current.projects.map((item) => {
+              if (item.id !== project.id) return item;
+              const conversations = item.conversations.filter(
+                (chat) => chat.id !== conversation.id,
+              );
+              return {
+                ...item,
+                conversations: conversations.length
+                  ? conversations
+                  : [{ id: uid('conversation'), title: '新的对话', messages: [] }],
+              };
+            });
+            if (current.activeConversationId !== conversation.id) return { ...current, projects };
+            const owner = projects.find((item) => item.id === project.id)!;
+            return {
+              ...current,
+              projects,
+              activeProjectId: owner.id,
+              activeConversationId: owner.conversations[0].id,
+            };
+          });
+        setToast(`已删除会话「${conversation.title}」。`);
+      }
+      setDeleteTarget(null);
+      navigate('chat');
+    });
+  }
 
-  const sidebarProjects = state.projects;
+  const sidebarProjects = [...state.projects].sort(
+    (a, b) =>
+      Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
+      Number(b.kind === 'root') - Number(a.kind === 'root'),
+  );
   return (
     <div
       className={`app-shell ${state.settings.compact ? 'is-compact' : ''} ui-scale-${state.settings.uiScale ?? 'small'}`}
@@ -392,18 +752,95 @@ export function App() {
             <IconButton icon={Plus} label="添加项目" onClick={openNewProject} />
           </div>
           <div className="project-list">
-            {sidebarProjects.map((project) => (
-              <button
-                type="button"
-                key={project.id}
-                className={`project-item ${activeProject.id === project.id ? 'selected' : ''}`}
-                aria-current={activeProject.id === project.id ? 'true' : undefined}
-                onClick={() => selectProject(project)}
-              >
-                <Folder size={16} className={`folder-${project.color}`} />
-                <span>{project.name}</span>
-              </button>
-            ))}
+            {sidebarProjects.map((project) => {
+              const expanded = expandedProjects.has(project.id);
+              const isRoot = project.kind === 'root';
+              return (
+                <div className="project-group" key={project.id}>
+                  <div
+                    className={`project-row ${activeProject.id === project.id ? 'selected' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="project-expand"
+                      aria-label={`${expanded ? '收起' : '展开'}项目「${project.name}」的会话`}
+                      aria-expanded={expanded}
+                      onClick={() => toggleExpanded(project.id)}
+                    >
+                      <ChevronRight size={14} className={expanded ? 'expanded' : ''} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`project-item ${activeProject.id === project.id ? 'selected' : ''}`}
+                      aria-current={activeProject.id === project.id ? 'true' : undefined}
+                      onClick={() => selectProject(project)}
+                    >
+                      <Folder size={16} className={`folder-${project.color}`} />
+                      <span>{project.name}</span>
+                      {project.pinned && <Pin size={11} aria-label="已置顶" />}
+                    </button>
+                    <ItemMenu
+                      label={`项目菜单：${project.name}`}
+                      pinned={!!project.pinned}
+                      pinDisabled={isRoot}
+                      renameDisabled={isRoot}
+                      deleteDisabled={isRoot}
+                      disabledTitle="默认项目不能置顶、改名或删除"
+                      onPin={() => pinProject(project)}
+                      onRename={() => openRename({ kind: 'project', project })}
+                      onBranch={() => branchProject(project)}
+                      onDelete={() => {
+                        setMenuError('');
+                        setDeleteTarget({ kind: 'project', project });
+                      }}
+                    />
+                  </div>
+                  {expanded && (
+                    <div className="conversation-list" aria-label={`「${project.name}」的会话`}>
+                      {sortConversations(project).map((conversation) => (
+                        <div
+                          className={`conversation-row ${
+                            activeProject.id === project.id &&
+                            activeConversation.id === conversation.id
+                              ? 'selected'
+                              : ''
+                          }`}
+                          key={conversation.id}
+                        >
+                          <button
+                            type="button"
+                            className="conversation-item"
+                            aria-current={
+                              activeProject.id === project.id &&
+                              activeConversation.id === conversation.id
+                                ? 'true'
+                                : undefined
+                            }
+                            onClick={() => selectProject(project, conversation.id)}
+                          >
+                            <span>{conversation.title}</span>
+                            {conversation.pinned && <Pin size={10} aria-label="已置顶" />}
+                          </button>
+                          <ItemMenu
+                            label={`会话菜单：${conversation.title}`}
+                            pinned={!!conversation.pinned}
+                            onPin={() => pinConversation(project, conversation)}
+                            onRename={() =>
+                              openRename({ kind: 'conversation', project, conversation })
+                            }
+                            onBranch={() => branchConversation(project, conversation)}
+                            onDelete={() => {
+                              setMenuError('');
+                              setDeleteTarget({ kind: 'conversation', project, conversation });
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
           <button
             type="button"
@@ -418,45 +855,61 @@ export function App() {
         </div>
       </aside>
       <div className="workspace">
-        <header className="topbar">
-          <div className="topbar-left">
-            <IconButton
-              icon={Menu}
-              label="展开导航"
-              className="mobile-menu"
-              onClick={() => setSidebarOpen(true)}
-            />
-            <span className="breadcrumb-home">
-              <Layers3 size={15} />
-              工作空间
-            </span>
-            <ChevronRight size={13} className="breadcrumb-separator" />
-            <span className="breadcrumb-current">
-              {page === 'chat' ? activeProject.name : pageLabel}
-            </span>
-          </div>
-          <div className="topbar-right">
-            <span className="preview-indicator" title="工作空间服务连接状态">
-              <i />
-              {runtime ? '已连接' : runtimeLoading ? '连接中' : '服务离线'}
-            </span>
-            <span className="topbar-divider" />
-            <IconButton
-              icon={state.settings.theme === 'dark' ? Moon : Sun}
-              label="切换明暗主题"
-              onClick={() =>
-                update((current) => ({
-                  ...current,
-                  settings: {
-                    ...current.settings,
-                    theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
-                  },
-                }))
-              }
-            />
-            <IconButton icon={CircleHelp} label="原型说明" onClick={() => setAboutOpen(true)} />
-          </div>
-        </header>
+        {page === 'chat' ? (
+          <header className="topbar chat-topbar">
+            <div className="topbar-left">
+              <IconButton
+                icon={Menu}
+                label="展开导航"
+                className="mobile-menu"
+                onClick={() => setSidebarOpen(true)}
+              />
+              <span className="chat-topbar-project">{activeProject.name}</span>
+              <span className="chat-topbar-conversation">{activeConversation.title}</span>
+            </div>
+            <div className="topbar-right">
+              <IconButton icon={MessageCirclePlus} label="新建会话" onClick={newConversation} />
+            </div>
+          </header>
+        ) : (
+          <header className="topbar">
+            <div className="topbar-left">
+              <IconButton
+                icon={Menu}
+                label="展开导航"
+                className="mobile-menu"
+                onClick={() => setSidebarOpen(true)}
+              />
+              <span className="breadcrumb-home">
+                <Layers3 size={15} />
+                工作空间
+              </span>
+              <ChevronRight size={13} className="breadcrumb-separator" />
+              <span className="breadcrumb-current">{pageLabel}</span>
+            </div>
+            <div className="topbar-right">
+              <span className="preview-indicator" title="工作空间服务连接状态">
+                <i />
+                {runtime ? '已连接' : runtimeLoading ? '连接中' : '服务离线'}
+              </span>
+              <span className="topbar-divider" />
+              <IconButton
+                icon={state.settings.theme === 'dark' ? Moon : Sun}
+                label="切换明暗主题"
+                onClick={() =>
+                  update((current) => ({
+                    ...current,
+                    settings: {
+                      ...current.settings,
+                      theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
+                    },
+                  }))
+                }
+              />
+              <IconButton icon={CircleHelp} label="原型说明" onClick={() => setAboutOpen(true)} />
+            </div>
+          </header>
+        )}
         {storageError && (
           <div className="storage-warning" role="alert">
             当前浏览器的本地存储不可写，修改仅保留在本次页面中。可以在设置中导出。
@@ -493,9 +946,7 @@ export function App() {
           {page === 'chat' && (
             <ChatPage
               project={activeProject}
-              projects={state.projects}
               conversation={activeConversation}
-              update={update}
               notify={setToast}
               hints={state.settings.hints}
               connected={!!runtime}
@@ -508,11 +959,6 @@ export function App() {
               stopStreaming={() => chats.stopStreaming(activeConversation.id)}
               retryMessage={chats.retry}
               openMigration={() => navigate('settings')}
-              openNewProject={openNewProject}
-              newConversation={newConversation}
-              selectProject={(project) => selectProject(project)}
-              selectConversation={(conversationId) => selectProject(activeProject, conversationId)}
-              openContinue={openContinue}
               openStatus={() => {
                 setStatusTab('devices');
                 navigate('status');
@@ -672,100 +1118,91 @@ export function App() {
           </form>
         </Modal>
       )}
-      {continueOpen && (
+      {renameTarget && (
         <Modal
-          title="接着哪个项目继续？"
-          subtitle="查看项目目录，选择后回到上次的对话。"
+          title={renameTarget.kind === 'project' ? '重命名项目' : '重命名会话'}
+          subtitle={
+            renameTarget.kind === 'project' && renameTarget.project.kind === 'project'
+              ? '项目目录会一并改名。'
+              : undefined
+          }
           onClose={() => {
-            if (!continueBusy) setContinueOpen(false);
+            if (!menuBusy) setRenameTarget(null);
           }}
         >
-          <form onSubmit={continueProject} aria-busy={continueBusy || runtimeLoading}>
-            <div className="field-label">当前项目目录</div>
-            <div className="directory-preview">
-              <Folder size={16} />
-              <code>{activeProject.directory}</code>
-              <Badge>{activeProject.kind ? '当前目录' : '旧版示例'}</Badge>
-            </div>
-            <div className="field-label" id="continue-project-label">
-              选择要继续的项目
-            </div>
-            <div
-              className="project-choices"
-              role="radiogroup"
-              aria-labelledby="continue-project-label"
-            >
-              {state.projects
-                .filter((project) => project.kind)
-                .map((project) => (
-                  <label
-                    className={`project-choice ${selectedProjectId === project.id ? 'selected' : ''}`}
-                    key={project.id}
-                  >
-                    <input
-                      type="radio"
-                      name="continue-project"
-                      value={project.id}
-                      checked={selectedProjectId === project.id}
-                      disabled={
-                        continueBusy ||
-                        runtimeLoading ||
-                        !runtime ||
-                        project.directoryStatus !== 'ready'
-                      }
-                      onChange={() => setSelectedProjectId(project.id)}
-                    />
-                    <Folder size={17} className={`folder-${project.color}`} />
-                    <span className="project-choice-text">
-                      <strong>{project.name}</strong>
-                      <code>{project.directory}</code>
-                      <small>
-                        {project.conversations.length} 个对话 ·{' '}
-                        {project.directoryStatus === 'ready'
-                          ? '目录已就绪'
-                          : project.directoryStatus === 'missing'
-                            ? '目录已缺失'
-                            : '目录待核对'}
-                      </small>
-                    </span>
-                    {selectedProjectId === project.id && <Check size={16} />}
-                  </label>
-                ))}
-            </div>
-            <p className="field-hint">
-              只列出真实登记的目录；旧版浏览器示例仍留在侧栏。继续前会再次核对目录状态。
-            </p>
-            {(continueError || runtimeError) && (
+          <form onSubmit={submitRename} aria-busy={menuBusy}>
+            <label className="field-label" htmlFor="rename-name">
+              新名称
+            </label>
+            <input
+              className="text-input"
+              id="rename-name"
+              data-autofocus
+              maxLength={renameTarget.kind === 'project' ? 48 : 120}
+              value={renameValue}
+              disabled={menuBusy}
+              onChange={(event) => {
+                setRenameValue(event.target.value);
+                setMenuError('');
+              }}
+              required
+            />
+            {menuError && (
               <p className="form-error" role="alert">
-                {continueError || runtimeError}
+                {menuError}
               </p>
             )}
             <div className="modal-actions">
               <button
                 type="button"
                 className="button button-secondary"
-                disabled={continueBusy || runtimeLoading}
-                onClick={() => void refreshRuntime().catch(() => {})}
+                disabled={menuBusy}
+                onClick={() => setRenameTarget(null)}
               >
-                刷新目录
+                取消
               </button>
-              <button
-                type="submit"
-                className="button button-primary"
-                disabled={
-                  !selectedProjectId ||
-                  continueBusy ||
-                  runtimeLoading ||
-                  !runtime ||
-                  state.projects.find((project) => project.id === selectedProjectId)
-                    ?.directoryStatus !== 'ready'
-                }
-              >
-                <MessageCircle size={16} />
-                {continueBusy ? '正在核对…' : '继续对话'}
+              <button type="submit" className="button button-primary" disabled={menuBusy}>
+                {menuBusy ? '保存中…' : '保存'}
               </button>
             </div>
           </form>
+        </Modal>
+      )}
+      {deleteTarget && (
+        <Modal
+          title={deleteTarget.kind === 'project' ? '删除这个项目？' : '删除这段会话？'}
+          subtitle={
+            deleteTarget.kind === 'project'
+              ? `「${deleteTarget.project.name}」及其全部会话将被删除，项目目录保留在磁盘。`
+              : `「${deleteTarget.conversation.title}」的消息将被删除，不可恢复。`
+          }
+          onClose={() => {
+            if (!menuBusy) setDeleteTarget(null);
+          }}
+        >
+          {menuError && (
+            <p className="form-error" role="alert">
+              {menuError}
+            </p>
+          )}
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-secondary"
+              disabled={menuBusy}
+              onClick={() => setDeleteTarget(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button-danger"
+              disabled={menuBusy}
+              onClick={() => void confirmDelete()}
+            >
+              {menuBusy ? '删除中…' : '删除'}
+            </button>
+          </div>
         </Modal>
       )}
       {aboutOpen && (

@@ -91,6 +91,17 @@ export function validateConversationInput(value) {
   };
 }
 
+export function validateRenameInput(value) {
+  object(value, ['title'], '重命名会话请求');
+  return { title: title(value.title) };
+}
+
+export function validatePinInput(value) {
+  object(value, ['pinned'], '置顶请求');
+  if (typeof value.pinned !== 'boolean') fail('INVALID_PIN', 'pinned 请使用布尔值。');
+  return { pinned: value.pinned };
+}
+
 export function validateUserMessageInput(value) {
   object(value, ['id', 'text', 'attachments', 'model'], '发送消息请求');
   // model selects the Magpie provider/model for this call only; it is not

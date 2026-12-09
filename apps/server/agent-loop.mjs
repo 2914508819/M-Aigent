@@ -65,14 +65,85 @@ function modelToolName(tool, used) {
   return candidate;
 }
 
-function modelParameters(schema) {
-  const parameters =
-    schema && typeof schema === 'object' && !Array.isArray(schema) ? structuredClone(schema) : {};
-  if (parameters.type !== 'object') {
-    return { type: 'object', properties: parameters.properties ?? {} };
+// Slim tool parameters for upstream compatibility: some chat relays
+// (DeepSeek via third-party gateways) reject tools outright when the
+// schema carries strict/additionalProperties/$schema/union types or
+// other JSON-Schema extras. Keep only the portable core, recursively.
+const SCHEMA_KEEP = new Set([
+  'type',
+  'properties',
+  'required',
+  'items',
+  'enum',
+  'description',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+]);
+function slimSchema(schema, depth = 0) {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema) || depth > 6)
+    return { type: 'string' };
+  const out = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (!SCHEMA_KEEP.has(key)) continue;
+    if (key === 'type') {
+      // Union types (["string","number"]) are rejected by some relays;
+      // collapse to the first non-null member.
+      const type = Array.isArray(value) ? value.find((item) => item !== 'null') : value;
+      if (typeof type === 'string') out.type = type;
+    } else if (key === 'properties' && value && typeof value === 'object') {
+      out.properties = Object.fromEntries(
+        Object.entries(value).map(([name, sub]) => [name, slimSchema(sub, depth + 1)]),
+      );
+    } else if (key === 'items') {
+      out.items = slimSchema(value, depth + 1);
+    } else if (key === 'required' && Array.isArray(value)) {
+      out.required = value.filter((item) => typeof item === 'string');
+    } else if (key === 'description' && typeof value === 'string') {
+      out.description = value.slice(0, 500);
+    } else if (key === 'enum' && Array.isArray(value)) {
+      out.enum = value.slice(0, 64);
+    } else if (typeof value === 'number') {
+      out[key] = value;
+    }
   }
+  if (!out.type) out.type = out.properties ? 'object' : 'string';
+  if (out.type === 'object') {
+    out.properties ??= {};
+    if (Array.isArray(out.required))
+      out.required = out.required.filter((name) => name in out.properties);
+    if (out.required && !out.required.length) delete out.required;
+  } else {
+    delete out.properties;
+    delete out.required;
+  }
+  return out;
+}
+
+function modelParameters(schema) {
+  const parameters = slimSchema(schema);
+  if (parameters.type !== 'object') return { type: 'object', properties: {} };
   parameters.properties ??= {};
   return parameters;
+}
+
+// Plain-chat fallback history: drop tool-role messages and assistant
+// toolCalls so a provider that rejected tools never sees tool-shaped
+// history in the retry either.
+function cleanFallbackMessages(messages) {
+  const cleaned = [];
+  for (const message of messages) {
+    if (message.role === 'tool') continue;
+    if (message.toolCalls?.length) {
+      if (typeof message.content === 'string' && message.content.trim())
+        cleaned.push({ role: 'assistant', content: message.content });
+      continue;
+    }
+    if (typeof message.content === 'string' && message.content.trim())
+      cleaned.push({ role: message.role, content: message.content });
+  }
+  return cleaned;
 }
 
 function resultSummary(name, value, status) {
@@ -151,7 +222,7 @@ export async function runAgentLoop({
   }
   const toolDefinitions = [...byModelName.values()].map((tool) => ({
     name: tool.modelName,
-    description: tool.description || tool.name,
+    description: String(tool.description || tool.name).slice(0, 500),
     parameters: modelParameters(tool.inputSchema),
   }));
 
@@ -183,10 +254,10 @@ export async function runAgentLoop({
       roundText += text;
       emitDelta(text);
     };
-    const invoke = async (withTools) => {
+    const invoke = async (withTools, overrideMessages = null) => {
       const input = {
         ...(model ? { model } : {}),
-        messages,
+        messages: overrideMessages ?? messages,
         ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
       };
       if (typeof modelGateway.chatStream === 'function') {
@@ -210,20 +281,31 @@ export async function runAgentLoop({
       // and surface the fallback instead of a hard failure. A genuine
       // failure fails the plain retry too and surfaces from there;
       // never loop.
-      const upstreamStatus = error?.details?.upstreamStatus ?? error?.status;
+      // Status may arrive as details.upstreamStatus (direct path), as
+      // the AppError status, or only inside the message text when an
+      // intermediate layer wrapped the error and dropped details.
+      const statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
+      const upstreamStatus = Number(
+        error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
+      );
       const toolsSuspect =
         toolDefinitions.length > 0 &&
         !toolsFallback &&
-        !content &&
-        !roundText &&
+        // Whitespace/reasoning-only increments before the error event
+        // must not block the fallback (chat relays often stream a
+        // blank delta, then an error). Real partial text still does.
+        !content.trim() &&
+        !roundText.trim() &&
         toolSteps === 0 &&
         !signal?.aborted &&
-        [400, 403, 502].includes(upstreamStatus) &&
+        [400, 403, 404, 422, 502].includes(upstreamStatus) &&
         !['MODEL_NOT_CONFIGURED', 'MAGPIE_NOT_RUNNING', 'MODEL_STREAM_STOPPED'].includes(
           error?.code,
         );
       if (!toolsSuspect) throw error;
       toolsFallback = true;
+      content = '';
+      roundText = '';
       sendEvent('tools_fallback', {
         reason: '该模型不支持工具，已回退纯聊天',
       });
@@ -236,7 +318,20 @@ export async function runAgentLoop({
         argumentsSummary: '',
         summary: `上游拒绝工具参数（HTTP ${upstreamStatus}），已回退纯聊天`,
       });
-      reply = await invoke(false);
+      try {
+        reply = await invoke(false, cleanFallbackMessages(messages));
+      } catch (fallbackError) {
+        // Say the fallback already happened; a bare second 502 reads
+        // as "fallback never ran" and invites blind retries.
+        const wrapped = new AppError(
+          fallbackError?.status ?? 502,
+          typeof fallbackError?.code === 'string' ? fallbackError.code : 'MODEL_CALL_FAILED',
+          `已回退纯聊天仍失败（带工具请求被上游拒绝 HTTP ${upstreamStatus}）：${fallbackError?.message ?? '模型调用失败。'}`,
+          { ...(fallbackError?.details ?? {}), upstreamStatus, toolsFallback: true },
+        );
+        wrapped.toolsFallback = true;
+        throw wrapped;
+      }
       reply = { ...reply, toolsFallback: true };
     }
     if (!roundText && reply.content) roundDelta(reply.content);
@@ -517,6 +612,7 @@ export async function runAgentLoop({
     error.toolStepDetails = toolStepDetails;
     error.usage = usageSeen ? usage : null;
     error.model = replyModel;
+    if (toolsFallback) error.toolsFallback = true;
     throw error;
   }
 

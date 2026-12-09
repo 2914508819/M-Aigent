@@ -358,7 +358,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.5.3' },
+      app: { name: 'M-Aigent', version: '0.1.5.4' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -381,7 +381,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.5.3', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.5.4', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {

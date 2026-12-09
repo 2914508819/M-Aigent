@@ -654,4 +654,76 @@ test('工具回退也失败才报错，且只回退一次不无限重试', async
   const error = events.find((entry) => entry.event === 'error')?.data;
   assert.ok(error, JSON.stringify(events));
   assert.equal(error.conversation.messages.at(-1).status, 'failed');
+  // The failure must say the fallback already ran, not read as a bare 502.
+  assert.equal(error.toolsFallback, true);
+  assert.match(error.modelError.message, /已回退纯聊天仍失败/);
+  assert.match(error.conversation.messages.at(-1).text, /已回退纯聊天仍失败/);
+  assert.equal(error.conversation.messages.at(-1).note, '该模型不支持工具，已回退纯聊天仍失败');
+});
+
+const chatText = (text) =>
+  sse([
+    { choices: [{ delta: { content: text } }] },
+    { choices: [{ delta: {}, finish_reason: 'stop' }], usage: { total_tokens: 9 } },
+    '[DONE]',
+  ]);
+
+test('chat 协议发送与重新生成都回退：带 tools 502、无 tools 成功', async (t) => {
+  const f = await fixture(t, {
+    protocol: 'chat',
+    handler: (body) =>
+      body.tools
+        ? {
+            __status: 502,
+            __body: {
+              error: { message: 'Upstream access forbidden, please contact administrator' },
+            },
+          }
+        : chatText('纯聊天回复'),
+  });
+  const events = await f.sendStream({ id: 'msg-c1', text: '看看技能工具', toolsEnabled: true });
+  const done = doneOf(events);
+  assert.ok(done, JSON.stringify(events));
+  assert.equal(done.toolsFallback, true);
+  assert.equal(done.conversation.messages.at(-1).text, '纯聊天回复');
+  assert.equal(done.conversation.messages.at(-1).note, '该模型不支持工具，已回退纯聊天');
+  assert.equal(f.requests.length, 2);
+  // Slim tools schema: no additionalProperties/strict extras for relays.
+  const schemaText = JSON.stringify(f.requests[0].tools);
+  assert.doesNotMatch(schemaText, /additionalProperties|"\$schema"|"strict"/);
+  assert.equal(f.requests[1].tools, undefined);
+
+  // Regenerate path falls back too, as a new version of the same row.
+  const assistant = done.conversation.messages.at(-1);
+  const regen = doneOf(
+    await f.sendStream(
+      { toolsEnabled: true },
+      undefined,
+      `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${assistant.id}/regenerate/stream`,
+    ),
+  );
+  assert.ok(regen, 'regenerate fallback succeeds');
+  assert.equal(regen.toolsFallback, true);
+  assert.equal(regen.conversation.messages.at(-1).versionCount, 2);
+  assert.equal(f.requests.length, 4, 'regenerate: tools attempt + one plain fallback');
+  assert.equal(f.requests[3].tools, undefined);
+});
+
+test('流式空白增量后报错仍回退（真实中转常见形态）', async (t) => {
+  const f = await fixture(t, {
+    protocol: 'chat',
+    handler: (body) =>
+      body.tools
+        ? sse([
+            { choices: [{ delta: { reasoning_content: '想想', content: ' ' } }] },
+            { error: { message: 'Upstream access forbidden, please contact administrator' } },
+          ])
+        : chatText('回退成功'),
+  });
+  const events = await f.sendStream({ id: 'msg-c2', text: '看看', toolsEnabled: true });
+  const done = doneOf(events);
+  assert.ok(done, JSON.stringify(events));
+  assert.equal(done.toolsFallback, true);
+  assert.equal(done.conversation.messages.at(-1).text, '回退成功');
+  assert.equal(f.requests.length, 2);
 });

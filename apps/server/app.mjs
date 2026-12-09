@@ -519,6 +519,7 @@ export async function createApp(options = {}) {
             : `模型调用失败（${modelError.code}）：${modelError.message}`,
           status: keepPartial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
+          ...(error?.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天仍失败' } : {}),
         });
         sendEvent(keepPartial ? 'done' : 'error', {
           conversation: result.conversation,
@@ -531,6 +532,7 @@ export async function createApp(options = {}) {
           toolMs: error?.toolMs ?? 0,
           toolStepDetails: error?.toolStepDetails ?? [],
           usage: error?.usage ?? null,
+          toolsFallback: error?.toolsFallback === true,
         });
       } catch {
         sendEvent('error', { modelError, stopped });

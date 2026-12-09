@@ -233,7 +233,7 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
             </div>
           </div>
         )}
-        <div className="setting-row">
+        <div className="setting-row about-update-row">
           <div className="setting-description">
             <h3>M-Aigent 更新</h3>
             <p>
@@ -272,7 +272,7 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
             )}
           </div>
         </div>
-        <div className="setting-row">
+        <div className="setting-row about-update-row">
           <div className="setting-description">
             <h3>内嵌 Magpie 更新</h3>
             <p>
@@ -280,15 +280,17 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
               二进制并重启它，需要本机有固定版 Go 工具链。
             </p>
           </div>
-          <button
-            type="button"
-            className="button button-secondary button-small"
-            disabled={Boolean(busy)}
-            onClick={() => void run('magpie', '/api/about/update-magpie')}
-          >
-            <RefreshCw size={14} />
-            {busy === 'magpie' ? '正在构建 Magpie…' : '重建并更新 Magpie'}
-          </button>
+          <div className="about-actions">
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              disabled={Boolean(busy)}
+              onClick={() => void run('magpie', '/api/about/update-magpie')}
+            >
+              <RefreshCw size={14} />
+              {busy === 'magpie' ? '正在构建 Magpie…' : '重建并更新 Magpie'}
+            </button>
+          </div>
         </div>
         {steps.length > 0 && (
           <div className="setting-row">

@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.3.4' },
+      app: { name: 'M-Aigent', version: '0.1.3.5' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.3.4', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.3.5', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -1637,6 +1637,19 @@ test('设置关于区显示版本，检查更新给出非 git 提示', async () 
   await user.click(screen.getByRole('button', { name: /检查更新/ }));
   assert.ok((await screen.findAllByText(/不是 git 仓库/)).length >= 1);
   assert.ok(screen.getByRole('button', { name: /重建并更新 Magpie/ }));
+  // Update rows stack vertically; buttons must not squeeze the description.
+  const updateRows = document.querySelectorAll('.about-update-row');
+  assert.equal(updateRows.length, 2);
+  for (const row of updateRows) {
+    assert.ok(row.querySelector('.setting-description h3'));
+    assert.ok(row.querySelector('.about-actions'));
+  }
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  const updateRowCss = styles.match(/\.about-update-row \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(updateRowCss, /flex-direction:\s*column/);
+  assert.match(styles, /\.about-actions \{\s*display:\s*grid;\s*grid-template-columns:\s*1fr 1fr;/);
+  assert.match(styles, /\.about-row \{\s*flex-direction:\s*column;/);
 });
 
 test('模型调用失败显示醒目错误条含上游状态与代码，可重试', async () => {

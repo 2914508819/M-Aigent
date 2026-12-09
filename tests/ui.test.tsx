@@ -215,6 +215,9 @@ let scriptedStream: {
   final?: any;
 } | null = null;
 let finishScriptedStream: (() => void) | null = null;
+let updateAvailableFixture = false;
+let updateStreamFails = false;
+let healthBootId = 'test-boot';
 function toolFixture(kind: string, key: string, name: string, risk: string, description: string) {
   return {
     kind,
@@ -361,7 +364,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.6.1' },
+      app: { name: 'M-Aigent', version: '0.1.6.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -378,13 +381,43 @@ globalThis.fetch = async (input, options) => {
     });
   if (path === '/api/about/check-app-update' && method === 'POST')
     return json({
-      kind: 'not-git',
-      updateAvailable: false,
+      kind: updateAvailableFixture ? 'git' : 'not-git',
+      updateAvailable: updateAvailableFixture,
       message:
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
+  if (path === '/api/about/update-app/stream' && method === 'POST') {
+    const frames = updateStreamFails
+      ? [
+          'event: step\ndata: {"id":"check","label":"检查更新","status":"done"}\n\n',
+          'event: step\ndata: {"id":"pull","label":"拉取最新代码","status":"failed"}\n\n',
+          'event: error\ndata: {"error":"拉取失败（测试）"}\n\n',
+        ]
+      : [
+          'event: step\ndata: {"id":"check","label":"检查更新","status":"done"}\n\n',
+          'event: step\ndata: {"id":"pull","label":"拉取最新代码","status":"done"}\n\n',
+          'event: step\ndata: {"id":"deps","label":"安装依赖（无变化，跳过）","status":"skipped"}\n\n',
+          'event: step\ndata: {"id":"build","label":"构建前端","status":"done"}\n\n',
+          'event: step\ndata: {"id":"restart","label":"自动重启服务","status":"done"}\n\n',
+          'event: done\ndata: {"kind":"git","message":"更新完成，服务正在重启。","updated":true,"restarting":true,"bootId":"test-boot"}\n\n',
+        ];
+    if (!updateStreamFails) healthBootId = 'test-boot-2';
+    return new Response(frames.join(''), {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  }
+  if (path === '/api/about/restart' && method === 'POST') {
+    healthBootId = 'test-boot-2';
+    return json({
+      kind: 'restart',
+      message: '服务正在重启。',
+      restarting: true,
+      bootId: 'test-boot',
+    });
+  }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.6.1', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.6.2', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -813,6 +846,9 @@ beforeEach(() => {
   scriptedStream = null;
   finishScriptedStream = null;
   coarsePointerMock = false;
+  updateAvailableFixture = false;
+  updateStreamFails = false;
+  healthBootId = 'test-boot';
   dom.window.history.replaceState({}, '', '/');
   document.documentElement.dataset.theme = 'light';
 });
@@ -2429,6 +2465,67 @@ test('设置关于区显示版本，检查更新给出非 git 提示', async () 
   assert.match(updateRowCss, /flex-direction:\s*column/);
   assert.match(styles, /\.about-actions \{\s*display:\s*grid;\s*grid-template-columns:\s*1fr 1fr;/);
   assert.match(styles, /\.about-row \{\s*flex-direction:\s*column;/);
+});
+
+test('设置行布局：说明全宽、控件在下，移动端不一字一行', async () => {
+  const user = await start();
+  await navigate(user, '设置');
+  assert.ok(await screen.findByRole('heading', { name: '回车行为', exact: true }));
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  // Description keeps a readable basis; controls wrap below instead of squeezing.
+  assert.match(styles, /\.setting-description \{[^}]*flex:\s*1 1 240px;/s);
+  assert.match(styles, /\.setting-description \{[^}]*min-width:\s*min\(240px, 100%\);/s);
+  assert.match(styles, /\.setting-row \{\s*flex-wrap:\s*wrap;/);
+  // Mobile: every setting row stacks, option groups go full width.
+  const mobile = styles.slice(styles.lastIndexOf('@media (max-width: 640px)'));
+  assert.match(mobile, /\.setting-row \{[^}]*flex-direction:\s*column;/s);
+  assert.match(mobile, /\.setting-description \{[^}]*width:\s*100%;/s);
+  assert.match(mobile, /\.ui-scale-options \{[^}]*width:\s*100%;/s);
+  assert.match(styles, /\.dsha-fields-row \{[^}]*flex-direction:\s*column;/s);
+  assert.match(styles, /\.update-overlay \{[^}]*position:\s*fixed;[^}]*inset:\s*0;/s);
+});
+
+test('一键更新全屏遮罩：步骤进度条，完成后 2 秒倒计时可立即刷新', async () => {
+  updateAvailableFixture = true;
+  const user = await start();
+  await navigate(user, '设置');
+  await user.click(await screen.findByRole('button', { name: /检查更新/ }));
+  await user.click(await screen.findByRole('button', { name: /一键更新并自动重启/ }));
+  const overlay = await screen.findByRole('dialog', { name: '正在更新' });
+  assert.ok(overlay.classList.contains('update-overlay'));
+  assert.ok(within(overlay).getByRole('progressbar', { name: /更新进度/ }));
+  assert.ok(within(overlay).getByText(/进度按步骤估算/));
+  for (const label of ['检查更新', '拉取最新代码', '构建前端', '重启服务', '等待服务恢复'])
+    assert.ok(within(overlay).getAllByText(new RegExp(label)).length >= 1);
+  // Recovery detected -> countdown 2 then 1, with immediate refresh.
+  assert.ok(await within(overlay).findByText(/更新完成，2 秒后自动刷新/, {}, { timeout: 4000 }));
+  assert.ok(within(overlay).getByRole('button', { name: '立即刷新', exact: true }));
+  assert.equal(within(overlay).getByRole('progressbar').getAttribute('aria-valuenow'), '100');
+  assert.ok(await within(overlay).findByText(/更新完成，1 秒后自动刷新/, {}, { timeout: 3000 }));
+});
+
+test('一键更新失败遮罩显示错误与关闭，重启服务同样走遮罩', async () => {
+  updateAvailableFixture = true;
+  updateStreamFails = true;
+  const user = await start();
+  await navigate(user, '设置');
+  await user.click(await screen.findByRole('button', { name: /检查更新/ }));
+  await user.click(await screen.findByRole('button', { name: /一键更新并自动重启/ }));
+  const overlay = await screen.findByRole('dialog', { name: '正在更新' });
+  assert.ok(await within(overlay).findByText('更新失败', { exact: true }));
+  assert.ok(within(overlay).getByRole('alert'));
+  assert.match(within(overlay).getByRole('alert').textContent ?? '', /拉取失败/);
+  await user.click(within(overlay).getByRole('button', { name: '关闭', exact: true }));
+  assert.equal(screen.queryByRole('dialog', { name: '正在更新' }), null);
+  // Restart uses the same overlay and countdown.
+  await user.click(screen.getByRole('button', { name: /重启服务/ }));
+  const restartOverlay = await screen.findByRole('dialog', { name: '正在重启服务' });
+  assert.ok(within(restartOverlay).getByRole('progressbar', { name: /更新进度/ }));
+  assert.ok(
+    await within(restartOverlay).findByText(/重启完成，2 秒后自动刷新/, {}, { timeout: 4000 }),
+  );
+  assert.ok(within(restartOverlay).getByRole('button', { name: '立即刷新', exact: true }));
 });
 
 test('模型调用失败显示醒目错误条含上游状态与代码，可重试', async () => {

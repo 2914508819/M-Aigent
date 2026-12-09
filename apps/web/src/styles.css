@@ -6141,16 +6141,65 @@ select {
 }
 
 /* Attachments & media (0.1.6.0) */
-.attachment-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 8px; }
-.attachment-chip-name { display: inline-flex; flex-direction: column; line-height: 1.2; }
-.attachment-chip-name small { opacity: .65; font-size: 11px; }
-.attachment-uploading { font-size: 12px; opacity: .7; align-self: center; }
-.message-attachment-image { display: block; margin-top: 6px; }
-.message-attachment-image img { max-width: min(320px, 80vw); max-height: 320px; border-radius: 12px; display: block; }
-.md-video { max-width: min(480px, 100%); width: 100%; border-radius: 12px; display: block; margin-top: 6px; background: #000; }
-.md-audio { width: min(360px, 100%); display: block; margin-top: 6px; }
-.md-download-card { display: inline-flex; align-items: center; gap: 8px; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border, rgba(127,127,127,.35)); border-radius: 12px; text-decoration: none; color: inherit; }
-.md-download-card small { display: block; opacity: .65; font-size: 11px; }
+.attachment-thumb {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+.attachment-chip-name {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+.attachment-chip-name small {
+  opacity: 0.65;
+  font-size: 11px;
+}
+.attachment-uploading {
+  font-size: 12px;
+  opacity: 0.7;
+  align-self: center;
+}
+.message-attachment-image {
+  display: block;
+  margin-top: 6px;
+}
+.message-attachment-image img {
+  max-width: min(320px, 80vw);
+  max-height: 320px;
+  border-radius: 12px;
+  display: block;
+}
+.md-video {
+  max-width: min(480px, 100%);
+  width: 100%;
+  border-radius: 12px;
+  display: block;
+  margin-top: 6px;
+  background: #000;
+}
+.md-audio {
+  width: min(360px, 100%);
+  display: block;
+  margin-top: 6px;
+}
+.md-download-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
+  border-radius: 12px;
+  text-decoration: none;
+  color: inherit;
+}
+.md-download-card small {
+  display: block;
+  opacity: 0.65;
+  font-size: 11px;
+}
 
 /* Settled approval line in history segments (0.1.6.1) */
 .approval-history {
@@ -6165,4 +6214,148 @@ select {
 .approval-history small {
   opacity: 0.75;
   word-break: break-all;
+}
+
+/* Settings rows never squeeze text one char per line (0.1.6.2):
+   description keeps a readable basis and controls wrap below it. */
+.setting-row {
+  flex-wrap: wrap;
+}
+.setting-description {
+  flex: 1 1 240px;
+  min-width: min(240px, 100%);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.setting-description h3 {
+  flex-wrap: wrap;
+}
+.ui-scale-options {
+  flex-wrap: wrap;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.ui-scale-option {
+  white-space: nowrap;
+}
+.platform-note > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-section-heading {
+  flex-wrap: wrap;
+}
+.dsha-fields-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+.dsha-fields-row .setting-description {
+  width: 100%;
+  flex: none;
+}
+.dsha-fields-row .text-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+}
+.dsha-actions-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.dsha-actions-row > .button {
+  align-self: flex-start;
+}
+@media (max-width: 640px) {
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .setting-description {
+    width: 100%;
+    flex: none;
+  }
+  .setting-row > .switch,
+  .setting-row > .button {
+    align-self: flex-start;
+  }
+  .ui-scale-options {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    width: 100%;
+    border-radius: 14px;
+  }
+  .ui-scale-option {
+    padding: 8px 6px;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .theme-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .directory-setting-form {
+    max-width: none;
+  }
+}
+
+/* Full-screen update / restart overlay (0.1.6.2) */
+.update-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--bg, #111) 55%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.update-overlay-card {
+  width: min(420px, 100%);
+  box-sizing: border-box;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 24px;
+  box-shadow: 0 24px 60px #00000033;
+  display: grid;
+  gap: 14px;
+}
+.update-overlay-card h2 {
+  font-size: 17px;
+  margin: 0;
+}
+.update-overlay-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+.update-progress {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--soft);
+  overflow: hidden;
+}
+.update-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--purple);
+  transition: width 0.4s ease;
+}
+.update-progress-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.update-overlay-card .button {
+  justify-self: stretch;
+  justify-content: center;
 }

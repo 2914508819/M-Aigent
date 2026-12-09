@@ -136,12 +136,54 @@ async function waitForRestart(previousBootId?: string): Promise<boolean> {
   return false;
 }
 
+const UPDATE_OVERLAY_STEPS: Array<{ id: string; label: string }> = [
+  { id: 'check', label: '检查更新' },
+  { id: 'pull', label: '拉取最新代码' },
+  { id: 'deps', label: '安装依赖' },
+  { id: 'build', label: '构建前端' },
+  { id: 'restart', label: '重启服务' },
+  { id: 'wait', label: '等待服务恢复' },
+];
+const RESTART_OVERLAY_STEPS: Array<{ id: string; label: string }> = [
+  { id: 'restart', label: '重启服务' },
+  { id: 'wait', label: '等待服务恢复' },
+];
+type OverlayPhase = 'running' | 'failed' | 'done' | 'countdown';
+interface UpdateOverlay {
+  kind: 'update' | 'restart';
+  phase: OverlayPhase;
+  message: string;
+  countdown: number;
+}
+
 function AboutSection({ notify }: { notify: (text: string) => void }) {
   const [info, setInfo] = useState<AboutInfo | null>(null);
   const [busy, setBusy] = useState('');
   const [result, setResult] = useState<UpdateResult | null>(null);
   const [error, setError] = useState('');
   const [steps, setSteps] = useState<UpdateStep[]>([]);
+  const [overlay, setOverlay] = useState<UpdateOverlay | null>(null);
+  useEffect(() => {
+    if (overlay?.phase !== 'countdown') return;
+    if (overlay.countdown <= 0) {
+      try {
+        window.location.reload();
+      } catch {
+        /* reload unavailable (tests); countdown text already shown */
+      }
+      return;
+    }
+    const timer = setTimeout(
+      () =>
+        setOverlay((current) =>
+          current?.phase === 'countdown'
+            ? { ...current, countdown: current.countdown - 1 }
+            : current,
+        ),
+      1000,
+    );
+    return () => clearTimeout(timer);
+  }, [overlay?.phase, overlay?.countdown]);
   useEffect(() => {
     let cancelled = false;
     aboutRequest<AboutInfo>('/api/about', 'GET')
@@ -155,29 +197,68 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
       cancelled = true;
     };
   }, []);
-  async function afterRestart(value: UpdateResult) {
+  async function afterRestart(value: UpdateResult, kind: 'update' | 'restart') {
     setResult({
       ...value,
       message: '服务正在自动重启，正在等待恢复，恢复后页面将自动刷新…',
     });
+    setSteps((current) => {
+      const base =
+        kind === 'restart'
+          ? [
+              { id: 'restart', label: '重启服务', status: 'done' as const },
+              { id: 'wait', label: '等待服务恢复', status: 'running' as const },
+            ]
+          : [
+              ...current.filter((item) => item.id !== 'wait'),
+              { id: 'wait', label: '等待服务恢复', status: 'running' as const },
+            ];
+      return base;
+    });
+    setOverlay({
+      kind,
+      phase: 'running',
+      message: '正在等待服务恢复…',
+      countdown: 2,
+    });
     const recovered = await waitForRestart(value.bootId);
-    if (recovered) window.location.reload();
-    else
-      setError(
-        '服务 120 秒内未恢复。请查看数据目录 logs/server.log，或手动运行启动脚本（start.sh / start.bat）。',
+    if (recovered) {
+      setSteps((current) =>
+        current.map((item) => (item.id === 'wait' ? { ...item, status: 'done' as const } : item)),
       );
+      setOverlay({ kind, phase: 'countdown', message: value.message, countdown: 2 });
+    } else {
+      const message =
+        '服务 120 秒内未恢复。请查看数据目录 logs/server.log，或手动运行启动脚本（start.sh / start.bat）。';
+      setSteps((current) =>
+        current.map((item) => (item.id === 'wait' ? { ...item, status: 'failed' as const } : item)),
+      );
+      setError(message);
+      setOverlay({ kind, phase: 'failed', message, countdown: 2 });
+    }
   }
   async function run(action: string, path: string) {
     setBusy(action);
     setError('');
+    if (action === 'restart') {
+      setSteps([{ id: 'restart', label: '重启服务', status: 'running' }]);
+      setOverlay({ kind: 'restart', phase: 'running', message: '正在重启服务…', countdown: 2 });
+    }
     try {
       const value = await aboutRequest<UpdateResult>(path, 'POST');
       setResult(value);
       if (value.info) setInfo(value.info);
       notify(value.message);
-      if (value.restarting) await afterRestart(value);
+      if (value.restarting) await afterRestart(value, 'restart');
+      else if (action === 'restart')
+        setOverlay({ kind: 'restart', phase: 'done', message: value.message, countdown: 2 });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '操作失败。');
+      const message = failure instanceof Error ? failure.message : '操作失败。';
+      setError(message);
+      if (action === 'restart') {
+        setSteps([{ id: 'restart', label: '重启服务', status: 'failed' }]);
+        setOverlay({ kind: 'restart', phase: 'failed', message, countdown: 2 });
+      }
     } finally {
       setBusy('');
     }
@@ -185,7 +266,8 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
   async function runUpdate() {
     setBusy('app');
     setError('');
-    setSteps([]);
+    setSteps([{ id: 'check', label: '检查更新', status: 'running' }]);
+    setOverlay({ kind: 'update', phase: 'running', message: '正在更新…', countdown: 2 });
     try {
       const value = await streamAppUpdate((entry) =>
         setSteps((current) => {
@@ -199,9 +281,20 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
       if (value.steps) setSteps(value.steps);
       setResult(value);
       notify(value.message);
-      if (value.restarting) await afterRestart(value);
+      if (value.restarting) await afterRestart(value, 'update');
+      else if (value.updated)
+        setOverlay({ kind: 'update', phase: 'done', message: value.message, countdown: 2 });
+      else
+        setOverlay({
+          kind: 'update',
+          phase: value.steps?.some((item) => item.status === 'failed') ? 'failed' : 'done',
+          message: value.message,
+          countdown: 2,
+        });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '更新失败。');
+      const message = failure instanceof Error ? failure.message : '更新失败。';
+      setError(message);
+      setOverlay({ kind: 'update', phase: 'failed', message, countdown: 2 });
     } finally {
       setBusy('');
     }
@@ -221,8 +314,135 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
         ['数据目录', info.dataDirectory],
       ]
     : [];
+  const overlaySteps = overlay
+    ? (overlay.kind === 'update' ? UPDATE_OVERLAY_STEPS : RESTART_OVERLAY_STEPS).map((base) => {
+        const live = steps.find((item) => item.id === base.id);
+        return live
+          ? { ...live, label: live.label || base.label }
+          : { ...base, status: 'pending' as const };
+      })
+    : [];
+  const overlayProgress = overlay
+    ? overlay.phase === 'countdown' || overlay.phase === 'done'
+      ? 100
+      : Math.round(
+          (overlaySteps.reduce(
+            (sum, item) =>
+              sum +
+              (item.status === 'done' || item.status === 'skipped'
+                ? 1
+                : item.status === 'running'
+                  ? 0.5
+                  : 0),
+            0,
+          ) /
+            Math.max(overlaySteps.length, 1)) *
+            100,
+        )
+    : 0;
+  const overlayCurrent =
+    overlaySteps.find((item) => item.status === 'running')?.label ??
+    overlaySteps.find((item) => item.status === 'failed')?.label ??
+    '';
   return (
     <section className="settings-section">
+      {overlay && (
+        <div
+          className="update-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={overlay.kind === 'update' ? '正在更新' : '正在重启服务'}
+        >
+          <div className="update-overlay-card">
+            <h2>
+              {overlay.phase === 'failed'
+                ? overlay.kind === 'update'
+                  ? '更新失败'
+                  : '重启失败'
+                : overlay.phase === 'countdown'
+                  ? overlay.kind === 'update'
+                    ? '更新完成'
+                    : '重启完成'
+                  : overlay.phase === 'done'
+                    ? '已完成'
+                    : overlay.kind === 'update'
+                      ? '正在更新'
+                      : '正在重启服务'}
+            </h2>
+            {overlay.phase === 'countdown' ? (
+              <p className="update-overlay-message" role="status">
+                {overlay.kind === 'update' ? '更新完成' : '重启完成'}，{overlay.countdown}{' '}
+                秒后自动刷新
+              </p>
+            ) : (
+              <p
+                className="update-overlay-message"
+                role={overlay.phase === 'failed' ? 'alert' : 'status'}
+              >
+                {overlay.phase === 'running' && overlayCurrent
+                  ? `当前步骤：${overlayCurrent}`
+                  : overlay.message}
+              </p>
+            )}
+            <div
+              className="update-progress"
+              role="progressbar"
+              aria-label="更新进度（按步骤估算）"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={overlayProgress}
+            >
+              <div className="update-progress-bar" style={{ width: `${overlayProgress}%` }} />
+            </div>
+            <p className="update-progress-note">进度按步骤估算 · {overlayProgress}%</p>
+            <ol className="update-steps">
+              {overlaySteps.map((entry) => (
+                <li key={entry.id} data-status={entry.status}>
+                  <span className="update-step-mark">
+                    {entry.status === 'done'
+                      ? '✓'
+                      : entry.status === 'failed'
+                        ? '✕'
+                        : entry.status === 'skipped'
+                          ? '–'
+                          : entry.status === 'running'
+                            ? '…'
+                            : '·'}
+                  </span>
+                  {entry.label}
+                  {'detail' in entry && entry.detail ? (
+                    <span className="update-step-detail">{entry.detail}</span>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+            {(overlay.phase === 'failed' || overlay.phase === 'done') && (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => setOverlay(null)}
+              >
+                关闭
+              </button>
+            )}
+            {overlay.phase === 'countdown' && (
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => {
+                  try {
+                    window.location.reload();
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+              >
+                立即刷新
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       <div className="settings-section-heading">
         <span>
           <Info size={19} />
@@ -307,32 +527,6 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
             </button>
           </div>
         </div>
-        {steps.length > 0 && (
-          <div className="setting-row">
-            <div className="setting-description">
-              <h3>更新进度</h3>
-              <ol className="update-steps">
-                {steps.map((entry) => (
-                  <li key={entry.id} data-status={entry.status}>
-                    <span className="update-step-mark">
-                      {entry.status === 'done'
-                        ? '✓'
-                        : entry.status === 'failed'
-                          ? '✕'
-                          : entry.status === 'skipped'
-                            ? '–'
-                            : '…'}
-                    </span>
-                    {entry.label}
-                    {entry.detail ? (
-                      <span className="update-step-detail">{entry.detail}</span>
-                    ) : null}
-                  </li>
-                ))}
-              </ol>
-            </div>
-          </div>
-        )}
         {(result || error) && (
           <div className="platform-note about-result" role="status">
             <span>{error || result?.message}</span>
@@ -481,7 +675,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 </p>
               </div>
             </div>
-            <div className="setting-row">
+            <div className="setting-row dsha-fields-row">
               <label className="setting-description">
                 <h3>桥地址</h3>
                 <input
@@ -515,7 +709,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 />
               </label>
             </div>
-            <div className="setting-row">
+            <div className="setting-row dsha-actions-row">
               <div className="setting-description">
                 {dshaMessage && <p role="status">{dshaMessage}</p>}
               </div>

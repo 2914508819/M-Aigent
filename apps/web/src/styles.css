@@ -6763,3 +6763,83 @@ select {
   text-align: right;
   overflow-wrap: anywhere;
 }
+
+/* Popover overflow guard (0.1.7.6): every floating card is clamped
+ * to the viewport/container space instead of a fixed width anchored
+ * to a mid-row trigger. The stats card additionally flips alignment
+ * in JS (measured space on both sides of the pill); these clamps are
+ * the CSS floor so nothing can render wider than the screen, and
+ * long values (model names) wrap instead of stretching the card. */
+.message-stats-card {
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.message-stats-card.align-right {
+  left: auto;
+  right: 0;
+}
+.message-stats-row dd {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.permission-menu {
+  box-sizing: border-box;
+  width: min(280px, calc(100vw - 24px));
+  min-width: min(240px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.permission-menu-label {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.stat-popover {
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.stat-row span {
+  flex: none;
+}
+.stat-row strong {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chat-menu {
+  box-sizing: border-box;
+  width: min(270px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+}
+.item-menu {
+  box-sizing: border-box;
+  max-width: calc(100vw - 24px);
+}
+.composer-tools {
+  min-width: 0;
+}
+.model-picker {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.model-picker select {
+  min-width: 0;
+  width: 100%;
+  max-width: min(220px, 42vw);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@media (max-width: 640px) {
+  .stat-popover {
+    width: min(320px, calc(100vw - 24px));
+  }
+  .permission-menu {
+    min-width: min(240px, calc(100vw - 24px));
+  }
+  .model-picker select {
+    max-width: min(170px, 38vw);
+  }
+}

@@ -370,7 +370,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.5' },
+      app: { name: 'M-Aigent', version: '0.1.7.6' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -423,7 +423,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.5', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.6', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -3288,7 +3288,7 @@ test('Markdown 加强：公式/脚注/目录锚点/代码折叠与 diff/外链�
   // Stat popover card shrank one notch (320px cap, tighter padding/type).
   const { readFileSync } = await import('node:fs');
   const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
-  assert.match(styles, /\.stat-popover \{[^}]*width: min\(88vw, 320px\)/);
+  assert.ok(styles.includes('width: min(320px, calc(100vw - 24px))'));
   assert.match(styles, /\.stat-popover \{[^}]*padding: 14px 16px/);
   assert.match(styles, /\.stat-row \{[^}]*font-size: 13\.5px/);
   assert.doesNotMatch(styles, /width: min\(9[24]vw, 400px\)/);
@@ -3722,9 +3722,41 @@ test('消息底部输出数据与复制按钮（AI 与用户）', async () => {
   assert.match(cardRule, /bottom:\s*calc\(100% \+ 8px\)/);
   assert.doesNotMatch(cardRule, /animation|transition/);
   assert.match(styles, /\.message-stats-popover-wrap \{\s*position:\s*relative/);
+  // Overflow guard: card width is clamped to the viewport and the
+  // placement flips to right-alignment when the pill sits too far
+  // right for a 320px card to fit on its left-anchored side.
+  assert.ok(styles.includes('max-width: calc(100vw - 24px)'), '浮层宽度应 clamp 到视口内');
+  assert.match(styles, /\.message-stats-card\.align-right \{[^}]*right: 0/);
+  assert.ok(styles.includes('max-width: min(220px, 42vw)'), '模型选择应 clamp 防溢出');
+  const wrap = pill.parentElement as HTMLElement;
+  const originalRect = wrap.getBoundingClientRect.bind(wrap);
+  const originalWidth = Object.getOwnPropertyDescriptor(dom.window, 'innerWidth');
+  Object.defineProperty(dom.window, 'innerWidth', { value: 400, configurable: true });
+  Object.defineProperty(document.documentElement, 'clientWidth', {
+    value: 400,
+    configurable: true,
+  });
+  wrap.getBoundingClientRect = () =>
+    ({
+      left: 300,
+      right: 390,
+      top: 0,
+      bottom: 20,
+      width: 90,
+      height: 20,
+      x: 300,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
   const user = userEvent.setup({ document: dom.window.document });
   await user.click(pill);
-  const card = document.querySelector('.message-stats-card');
+  const card = document.querySelector('.message-stats-card') as HTMLElement;
+  assert.equal(card.dataset.align, 'right', '靠右时应翻转右对齐向左展开');
+  assert.ok(Number.parseFloat(card.style.width) <= 390 - 12, '卡片宽度应 clamp 到可用空间内');
+  wrap.getBoundingClientRect = originalRect;
+  if (originalWidth) Object.defineProperty(dom.window, 'innerWidth', originalWidth);
+  // @ts-expect-error test cleanup of the mocked viewport width
+  delete document.documentElement.clientWidth;
   assert.ok(card, '点击药丸应弹出数据卡片');
   assert.match(card!.textContent ?? '', /example\/model-x/);
   assert.match(card!.textContent ?? '', /输入100 tok/);

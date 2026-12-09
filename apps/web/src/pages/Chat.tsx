@@ -140,9 +140,37 @@ function MessageStatsPill({
   estimateTokens: (text: string) => number;
 }) {
   const [open, setOpen] = useState(false);
+  // Popover placement is measured against the real container space:
+  // the pill sits mid-row (after 重写 / 复制), so a fixed-width card
+  // anchored to its left edge runs off the right of the screen. On
+  // open (and on resize while open) measure the space on both sides,
+  // flip to right-alignment when the right side is too narrow, and
+  // clamp the card width to the space actually available.
+  const [placement, setPlacement] = useState<{ align: 'left' | 'right'; width: number }>({
+    align: 'left',
+    width: 320,
+  });
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const measurePlacement = () => {
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const viewport = document.documentElement.clientWidth || window.innerWidth;
+    const margin = 12;
+    const desired = 320;
+    const spaceRight = Math.max(0, viewport - margin - rect.left);
+    const spaceLeft = Math.max(0, rect.right - margin);
+    if (spaceRight >= desired || spaceRight >= spaceLeft) {
+      setPlacement({ align: 'left', width: Math.min(desired, spaceRight) });
+    } else {
+      setPlacement({ align: 'right', width: Math.min(desired, spaceLeft) });
+    }
+  };
   useEffect(() => {
     if (!open) return;
+    measurePlacement();
+    window.addEventListener('resize', measurePlacement);
+    window.visualViewport?.addEventListener('resize', measurePlacement);
     const onPointerDown = (event: PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false);
     };
@@ -152,6 +180,8 @@ function MessageStatsPill({
     document.addEventListener('pointerdown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     return () => {
+      window.removeEventListener('resize', measurePlacement);
+      window.visualViewport?.removeEventListener('resize', measurePlacement);
       document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
@@ -186,14 +216,23 @@ function MessageStatsPill({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={open ? '收起输出数据' : '展开输出数据'}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => {
+          if (!open) measurePlacement();
+          setOpen((value) => !value);
+        }}
       >
         <Clock size={12} aria-hidden="true" />
         {label}
         {open ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
       </button>
       {open && (
-        <dl className="message-stats-card" role="dialog" aria-label="输出数据详情">
+        <dl
+          className={`message-stats-card align-${placement.align}`}
+          data-align={placement.align}
+          style={{ width: placement.width }}
+          role="dialog"
+          aria-label="输出数据详情"
+        >
           {rows.map(([name, value]) => (
             <div key={name} className="message-stats-row">
               <dt>{name}</dt>

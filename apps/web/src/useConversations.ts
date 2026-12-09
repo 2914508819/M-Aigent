@@ -23,6 +23,35 @@ import {
 } from './conversation-runtime';
 
 export const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
+
+// Per-conversation session/usage totals for the dsh-style stat pills.
+// Persisted locally; older records without the newer fields read as 0.
+export interface UsageStats {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  cacheReported: boolean;
+  lastDurationMs: number | null;
+  modelMs: number;
+  toolMs: number;
+  ttftTotalMs: number;
+  ttftCount: number;
+  reported: boolean;
+}
+export const emptyUsageStats = (): UsageStats => ({
+  promptTokens: 0,
+  completionTokens: 0,
+  totalTokens: 0,
+  cachedTokens: 0,
+  cacheReported: false,
+  lastDurationMs: null,
+  modelMs: 0,
+  toolMs: 0,
+  ttftTotalMs: 0,
+  ttftCount: 0,
+  reported: false,
+});
 const CREATE_KEY = 'm-aigent.conversation-create.v1';
 function initialOutbox(): { items: PendingMessage[]; error: string } {
   try {
@@ -90,18 +119,7 @@ export function useConversations({
   );
   // Per-conversation usage totals (upstream usage when reported), kept
   // locally for the composer stats line.
-  const [usageStats, setUsageStats] = useState<
-    Record<
-      string,
-      {
-        promptTokens: number;
-        completionTokens: number;
-        totalTokens: number;
-        lastDurationMs: number | null;
-        reported: boolean;
-      }
-    >
-  >(() => {
+  const [usageStats, setUsageStats] = useState<Record<string, UsageStats>>(() => {
     try {
       return JSON.parse(localStorage.getItem('m-aigent.usage-stats') ?? '{}');
     } catch {
@@ -492,13 +510,7 @@ export function useConversations({
         apply([result.conversation]);
         if (alive.current && (result.usage || result.durationMs != null)) {
           setUsageStats((current) => {
-            const prior = current[pending.conversationId] ?? {
-              promptTokens: 0,
-              completionTokens: 0,
-              totalTokens: 0,
-              lastDurationMs: null,
-              reported: false,
-            };
+            const prior = { ...emptyUsageStats(), ...current[pending.conversationId] };
             const next = {
               ...current,
               [pending.conversationId]: {
@@ -508,7 +520,13 @@ export function useConversations({
                   prior.totalTokens +
                   (result.usage?.totalTokens ??
                     (result.usage?.promptTokens ?? 0) + (result.usage?.completionTokens ?? 0)),
+                cachedTokens: prior.cachedTokens + (result.usage?.cachedTokens ?? 0),
+                cacheReported: prior.cacheReported || result.usage?.cachedTokens != null,
                 lastDurationMs: result.durationMs ?? prior.lastDurationMs,
+                modelMs: prior.modelMs + (result.durationMs ?? 0),
+                toolMs: prior.toolMs,
+                ttftTotalMs: prior.ttftTotalMs + (result.ttftMs ?? 0),
+                ttftCount: prior.ttftCount + (result.ttftMs != null ? 1 : 0),
                 reported: prior.reported || !!result.usage,
               },
             };

@@ -4,7 +4,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, mkdir, rm, writeFile, readFile, stat } from 'node:fs/promises';
-import { directChatStream, DirectProviderStore } from '../apps/server/direct-providers.mjs';
+import {
+  directChatStream,
+  DirectProviderStore,
+  usageOf,
+} from '../apps/server/direct-providers.mjs';
 import { createApp } from '../apps/server/app.mjs';
 import { ROOT_CONVERSATION_ID } from '../apps/shared/chat-contract.mjs';
 
@@ -122,6 +126,7 @@ test('SSE 接口：增量事件、心跳字段与最终落库', async (t) => {
       close: async () => {},
       chat: async () => ({ model: 'fake/m1', content: 'unused' }),
       chatStream: async (value, { onDelta, onReasoning }) => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
         onReasoning('想');
         onDelta('流');
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -156,6 +161,10 @@ test('SSE 接口：增量事件、心跳字段与最终落库', async (t) => {
   assert.equal(done.model, 'fake/m1');
   assert.equal(done.usage.totalTokens, 5);
   assert.equal(typeof done.durationMs, 'number');
+  // TTFT is measured server-side: first token after ~30ms, before done.
+  assert.equal(typeof done.ttftMs, 'number');
+  assert.ok(done.ttftMs >= 20, `ttftMs=${done.ttftMs}`);
+  assert.ok(done.ttftMs <= done.durationMs);
 });
 
 test('直连自动同步：完整界面添加的供应商镜像进直连配置并流式', async (t) => {
@@ -210,4 +219,29 @@ test('直连自动同步：完整界面添加的供应商镜像进直连配置�
   await writeFile(magpieFile, JSON.stringify({ providers: [] }));
   await store.syncFromMagpieFile(magpieFile);
   assert.equal(await store.get('full-ui'), null);
+});
+
+test('usage 缓存字段解析：responses/chat 两种形状与无缓存', () => {
+  assert.equal(
+    usageOf({
+      input_tokens: 1000,
+      output_tokens: 50,
+      total_tokens: 1050,
+      input_tokens_details: { cached_tokens: 960 },
+    }).cachedTokens,
+    960,
+  );
+  assert.equal(
+    usageOf({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      total_tokens: 1050,
+      prompt_tokens_details: { cached_tokens: 800 },
+    }).cachedTokens,
+    800,
+  );
+  assert.equal(usageOf({ prompt_tokens: 10, prompt_cache_hit_tokens: 7 }).cachedTokens, 7);
+  // No cache data reported -> null, UI must not invent a hit rate.
+  assert.equal(usageOf({ input_tokens: 3, output_tokens: 2, total_tokens: 5 }).cachedTokens, null);
+  assert.equal(usageOf(null), null);
 });

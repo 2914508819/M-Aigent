@@ -267,6 +267,29 @@ function directRequest(entry, modelName, messages, stream) {
   return { useResponses, url, headers, payload };
 }
 
+// Normalize upstream usage, including prompt-cache fields across the
+// Responses (input_tokens_details.cached_tokens) and Chat
+// (prompt_tokens_details.cached_tokens) shapes plus common aliases.
+// cachedTokens stays null when the upstream reports no cache data, so
+// the UI never invents a hit rate.
+export function usageOf(usage) {
+  if (!record(usage)) return null;
+  const number = (value) => (Number.isFinite(value) ? value : null);
+  const cached =
+    usage.input_tokens_details?.cached_tokens ??
+    usage.prompt_tokens_details?.cached_tokens ??
+    usage.cached_tokens ??
+    usage.cache_read_input_tokens ??
+    usage.prompt_cache_hit_tokens ??
+    null;
+  return {
+    promptTokens: number(usage.input_tokens ?? usage.prompt_tokens),
+    completionTokens: number(usage.output_tokens ?? usage.completion_tokens),
+    totalTokens: number(usage.total_tokens),
+    cachedTokens: number(cached),
+  };
+}
+
 function parsedReply(parsed, useResponses, modelName) {
   if (!record(parsed)) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
   let content = null;
@@ -285,18 +308,10 @@ function parsedReply(parsed, useResponses, modelName) {
   }
   if (typeof content !== 'string' || !content.trim())
     throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
-  const usage = record(parsed.usage) ? parsed.usage : null;
-  const number = (value) => (Number.isFinite(value) ? value : null);
   return {
     model: typeof parsed.model === 'string' ? parsed.model : modelName,
     content: content.slice(0, 100_000),
-    usage: usage
-      ? {
-          promptTokens: number(usage.input_tokens ?? usage.prompt_tokens),
-          completionTokens: number(usage.output_tokens ?? usage.completion_tokens),
-          totalTokens: number(usage.total_tokens),
-        }
-      : null,
+    usage: usageOf(parsed.usage),
   };
 }
 
@@ -477,16 +492,9 @@ export async function directChatStream(entry, modelName, messages, options = {})
     signal?.removeEventListener('abort', onAbort);
   }
   if (!content.trim()) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
-  const number = (value) => (Number.isFinite(value) ? value : null);
   return {
     model,
     content: content.slice(0, 100_000),
-    usage: usage
-      ? {
-          promptTokens: number(usage.input_tokens ?? usage.prompt_tokens),
-          completionTokens: number(usage.output_tokens ?? usage.completion_tokens),
-          totalTokens: number(usage.total_tokens),
-        }
-      : null,
+    usage: usageOf(usage),
   };
 }

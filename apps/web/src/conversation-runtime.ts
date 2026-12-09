@@ -323,8 +323,10 @@ export async function appendMessageStream(
     promptTokens: number | null;
     completionTokens: number | null;
     totalTokens: number | null;
+    cachedTokens?: number | null;
   } | null;
   durationMs?: number | null;
+  ttftMs?: number | null;
 }> {
   const controller = new AbortController();
   const idleMs = 90_000;
@@ -429,6 +431,7 @@ export async function appendMessageStream(
       stopped: final.stopped,
       usage: final.usage ?? null,
       durationMs: typeof final.durationMs === 'number' ? final.durationMs : null,
+      ttftMs: typeof final.ttftMs === 'number' ? final.ttftMs : null,
     };
   } finally {
     clearTimeout(idleTimer);

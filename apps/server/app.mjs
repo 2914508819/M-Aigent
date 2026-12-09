@@ -726,6 +726,8 @@ export async function createApp(options = {}) {
             response.on('close', () => {
               if (!finished) controller.abort();
             });
+            let startedAt = Date.now();
+            let firstDeltaAt = null;
             try {
               const selectedModel =
                 typeof payload.model === 'string' && payload.model
@@ -735,18 +737,27 @@ export async function createApp(options = {}) {
                 ...(selectedModel ? { model: selectedModel } : {}),
                 messages: history,
               };
-              const startedAt = Date.now();
+              startedAt = Date.now();
+              // TTFT: send -> first streamed token (reasoning or text).
+              const markFirstDelta = () => {
+                if (firstDeltaAt === null) firstDeltaAt = Date.now();
+              };
               const reply =
                 typeof modelGateway.chatStream === 'function'
                   ? await modelGateway.chatStream(chatInput, {
                       signal: controller.signal,
                       onDelta: (text) => {
+                        markFirstDelta();
                         partial += text;
                         sendEvent('delta', { text });
                       },
-                      onReasoning: (text) => sendEvent('reasoning', { text }),
+                      onReasoning: (text) => {
+                        markFirstDelta();
+                        sendEvent('reasoning', { text });
+                      },
                     })
                   : await modelGateway.chat(chatInput).then((result) => {
+                      markFirstDelta();
                       partial = result.content;
                       sendEvent('delta', { text: result.content });
                       return result;
@@ -759,6 +770,7 @@ export async function createApp(options = {}) {
                 model: reply.model,
                 usage: reply.usage ?? null,
                 durationMs: Date.now() - startedAt,
+                ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
               });
             } catch (error) {
               finished = true;
@@ -788,6 +800,8 @@ export async function createApp(options = {}) {
                   replayed: saved.replayed,
                   modelError,
                   stopped,
+                  durationMs: Date.now() - startedAt,
+                  ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
                 });
               } catch {
                 sendEvent('error', { modelError, stopped });

@@ -6,6 +6,8 @@ import {
   ChevronDown,
   FileText,
   Folder,
+  Gauge,
+  Database,
   Square,
   Paperclip,
   Plus,
@@ -19,6 +21,7 @@ import {
 import { Badge, IconButton } from '../components';
 import type { ChatMessage, Conversation, Project } from '../domain/types';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
+import type { UsageStats } from '../useConversations';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
@@ -31,6 +34,22 @@ function messageTime(message: ChatMessage) {
   if (Number.isNaN(date.getTime())) return '';
   return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
+
+// dsh-style stat formatting: 10.6M tok in the pill, thousands separators
+// in the popover, durations as X分Y秒.
+export function formatCompactTokens(value: number) {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  return `${Math.round(value)}`;
+}
+export function formatDurationMs(ms: number) {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}分 ${seconds % 60}秒`;
+  return `${Math.floor(minutes / 60)}时 ${minutes % 60}分`;
+}
+const formatCount = (value: number) => Math.round(value).toLocaleString('en-US');
 
 export function ChatPage({
   project,
@@ -56,13 +75,7 @@ export function ChatPage({
   chatReady: boolean;
   sending: boolean;
   streaming?: { text: string; reasoning: string };
-  usageStats?: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-    lastDurationMs: number | null;
-    reported: boolean;
-  };
+  usageStats?: UsageStats;
   stopStreaming?: () => void;
   sendMessage: (
     project: Project,
@@ -76,6 +89,7 @@ export function ChatPage({
   openStatus: () => void;
 }) {
   const [draft, setDraft] = useState('');
+  const [openStat, setOpenStat] = useState<'session' | 'usage' | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
   // Model selection comes straight from Magpie's service interface
   // (/v1/models via the gateway client); the choice persists locally.
@@ -119,7 +133,16 @@ export function ChatPage({
   useEffect(() => {
     setDraft('');
     setAttachments([]);
+    setOpenStat(null);
   }, [conversation.id]);
+  useEffect(() => {
+    if (!openStat) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpenStat(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [openStat]);
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [conversation.messages.length, streaming?.text]);
@@ -162,9 +185,11 @@ export function ChatPage({
     if (previous) void deliver(previous.text, previous.attachments ?? []);
   }
 
-  // Composer stats line (dsh data-composer-stats / turn-tail idea):
-  // session counts, draft size, estimated tokens, last turn duration and
-  // cumulative upstream usage when reported (estimated otherwise).
+  // dsh-style session/usage stat pills under the composer. Turns are
+  // user rounds, steps are assistant messages (tool steps join later),
+  // TPS = output tokens / cumulative model time, TTFT is averaged from
+  // the server-measured first-delta time. Cache rows only appear when
+  // the upstream actually reported cached tokens.
   const estimateTokens = (text: string) => {
     let cjk = 0;
     for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
@@ -172,20 +197,25 @@ export function ChatPage({
   };
   const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt');
   const turns = visibleMessages.filter((m) => m.role === 'user').length;
-  const sessionTokens = visibleMessages.reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
-  const statsLine = [
-    `${visibleMessages.length} 条 · ${turns} 轮`,
-    `输入 ${draft.length} 字`,
-    `会话约 ${sessionTokens} tokens`,
-    usageStats?.lastDurationMs != null
-      ? `本轮 ${(usageStats.lastDurationMs / 1000).toFixed(1)}s`
-      : null,
-    usageStats?.reported
-      ? `累计用量 ${usageStats.totalTokens}（输入 ${usageStats.promptTokens} / 输出 ${usageStats.completionTokens}）`
-      : '累计用量估算中',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const steps = visibleMessages.filter((m) => m.role === 'assistant').length;
+  const estimatedInput = visibleMessages
+    .filter((m) => m.role === 'user')
+    .reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
+  const estimatedOutput = visibleMessages
+    .filter((m) => m.role === 'assistant')
+    .reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
+  const reported = !!usageStats?.reported;
+  const inputTokens = reported ? usageStats.promptTokens : estimatedInput;
+  const outputTokens = reported ? usageStats.completionTokens : estimatedOutput;
+  const totalTokens = reported ? usageStats.totalTokens : estimatedInput + estimatedOutput;
+  const cachedTokens = usageStats?.cachedTokens ?? 0;
+  const cacheReported = !!usageStats?.cacheReported;
+  const cacheHit =
+    cacheReported && inputTokens > 0 ? Math.round((cachedTokens / inputTokens) * 100) : null;
+  const modelMs = usageStats?.modelMs ?? 0;
+  const tps = modelMs > 0 && outputTokens > 0 ? outputTokens / (modelMs / 1000) : null;
+  const ttftAvgMs =
+    usageStats && usageStats.ttftCount > 0 ? usageStats.ttftTotalMs / usageStats.ttftCount : null;
 
   return (
     <div className="chat-layout">
@@ -458,21 +488,138 @@ export function ChatPage({
             </div>
           </form>
           <div className="composer-footnote">
-            <ShieldCheck size={12} />
             {conversation.storage === 'server' ? (
-              <span className="composer-stats" data-composer-stats title={statsLine}>
-                {statsLine}
-              </span>
+              <div className="composer-stats" data-composer-stats>
+                {openStat && (
+                  <button
+                    type="button"
+                    className="stat-popover-backdrop"
+                    aria-label="关闭统计"
+                    onClick={() => setOpenStat(null)}
+                  />
+                )}
+                <button
+                  type="button"
+                  className={`stat-pill${openStat === 'session' ? ' active' : ''}`}
+                  aria-label="会话统计"
+                  aria-expanded={openStat === 'session'}
+                  onClick={() => setOpenStat(openStat === 'session' ? null : 'session')}
+                >
+                  <Gauge size={15} aria-hidden="true" />
+                  {turns} 轮 {steps} 步 · {tps != null ? Math.round(tps) : '—'} tok/s
+                </button>
+                <button
+                  type="button"
+                  className={`stat-pill${openStat === 'usage' ? ' active' : ''}`}
+                  aria-label="Token 用量"
+                  aria-expanded={openStat === 'usage'}
+                  onClick={() => setOpenStat(openStat === 'usage' ? null : 'usage')}
+                >
+                  <Database size={15} aria-hidden="true" />
+                  {reported ? '' : '约 '}
+                  {formatCompactTokens(totalTokens)} tok
+                  {cacheHit != null ? ` · 缓存命中 ${cacheHit}%` : ''}
+                </button>
+                {openStat === 'session' && (
+                  <div
+                    className="stat-popover stat-popover-left"
+                    role="dialog"
+                    aria-label="会话统计详情"
+                  >
+                    <div className="stat-popover-title">
+                      <Gauge size={18} aria-hidden="true" />
+                      会话统计
+                    </div>
+                    <div className="stat-rows">
+                      <div className="stat-row">
+                        <span>模型用时</span>
+                        <strong>{modelMs > 0 ? formatDurationMs(modelMs) : '—'}</strong>
+                      </div>
+                      <div className="stat-row">
+                        <span>工具调用用时</span>
+                        <strong>
+                          {usageStats?.toolMs ? formatDurationMs(usageStats.toolMs) : '0 秒'}
+                        </strong>
+                      </div>
+                      <div className="stat-row">
+                        <span>首 token 平均（TTFT）</span>
+                        <strong>
+                          {ttftAvgMs != null ? `${(ttftAvgMs / 1000).toFixed(1)} 秒` : '—'}
+                        </strong>
+                      </div>
+                      <div className="stat-row">
+                        <span>输出速度（TPS）</span>
+                        <strong>{tps != null ? `${Math.round(tps)} tok/s` : '—'}</strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {openStat === 'usage' && (
+                  <div
+                    className="stat-popover stat-popover-right"
+                    role="dialog"
+                    aria-label="Token 用量详情"
+                  >
+                    <div className="stat-popover-title">
+                      <span className="stat-popover-title-main">
+                        <Database size={18} aria-hidden="true" />
+                        Token 用量
+                      </span>
+                      <strong>
+                        {reported ? '' : '约 '}
+                        {formatCount(totalTokens)} tok
+                      </strong>
+                    </div>
+                    <div className="stat-rows">
+                      {cacheReported ? (
+                        <>
+                          <div className="stat-row">
+                            <span>缓存命中</span>
+                            <strong>{cacheHit != null ? `${cacheHit}%` : '—'}</strong>
+                          </div>
+                          <div className="stat-row">
+                            <span>未缓存输入</span>
+                            <strong>
+                              {formatCount(Math.max(0, inputTokens - cachedTokens))} tok
+                            </strong>
+                          </div>
+                          <div className="stat-row">
+                            <span>缓存读取</span>
+                            <strong>{formatCount(cachedTokens)} tok</strong>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="stat-row">
+                          <span>{reported ? '输入' : '输入（估算）'}</span>
+                          <strong>{formatCount(inputTokens)} tok</strong>
+                        </div>
+                      )}
+                      <div className="stat-row">
+                        <span>{reported ? '输出' : '输出（估算）'}</span>
+                        <strong>{formatCount(outputTokens)} tok</strong>
+                      </div>
+                    </div>
+                    {!cacheReported && (
+                      <p className="stat-popover-note">
+                        {reported ? '上游未返回缓存数据。' : '上游未返回用量，按文本估算。'}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
             ) : (
-              <button
-                type="button"
-                className="composer-history-link"
-                aria-label="在设置中管理旧会话"
-                title="旧记录保持只读，可在设置中迁移后继续发送"
-                onClick={openMigration}
-              >
-                只读记录
-              </button>
+              <>
+                <ShieldCheck size={12} />
+                <button
+                  type="button"
+                  className="composer-history-link"
+                  aria-label="在设置中管理旧会话"
+                  title="旧记录保持只读，可在设置中迁移后继续发送"
+                  onClick={openMigration}
+                >
+                  只读记录
+                </button>
+              </>
             )}
           </div>
         </div>

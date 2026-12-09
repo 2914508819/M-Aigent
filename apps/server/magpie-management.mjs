@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { AppError } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
-import { DirectProviderStore, directChat, directChatStream } from './direct-providers.mjs';
+import {
+  DirectProviderStore,
+  directChat,
+  directChatStream,
+  usageOf as normalizeUsage,
+} from './direct-providers.mjs';
 
 const MAX_ITEMS = 5_000;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -1033,22 +1038,7 @@ export class EmbeddedMagpieManagement {
     return {
       model: typeof body.model === 'string' ? body.model : model,
       content: content.slice(0, 100_000),
-      usage:
-        body.usage && typeof body.usage === 'object'
-          ? {
-              promptTokens: Number.isFinite(body.usage.input_tokens ?? body.usage.prompt_tokens)
-                ? (body.usage.input_tokens ?? body.usage.prompt_tokens)
-                : null,
-              completionTokens: Number.isFinite(
-                body.usage.output_tokens ?? body.usage.completion_tokens,
-              )
-                ? (body.usage.output_tokens ?? body.usage.completion_tokens)
-                : null,
-              totalTokens: Number.isFinite(body.usage.total_tokens)
-                ? body.usage.total_tokens
-                : null,
-            }
-          : null,
+      usage: normalizeUsage(body.usage),
     };
   }
   async usage(value = {}) {

@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.4.1' },
+      app: { name: 'M-Aigent', version: '0.1.4.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.4.1', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.4.2', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -617,10 +617,13 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   // Model picker has a single expand arrow (custom icon; native hidden
   // via appearance:none in styles.css).
   assert.equal(modelPicker.closest('.model-picker')?.querySelectorAll('svg').length, 1);
-  // Composer footnote is session/usage stats, not the old hint text.
+  // Composer footnote is dsh-style stat pills, not the old hint text.
   assert.equal(screen.queryByText(/会话保存在服务端/), null);
-  assert.match(document.querySelector('.composer-stats')?.textContent ?? '', /条 · .*轮/);
-  assert.match(document.querySelector('.composer-stats')?.textContent ?? '', /tokens/);
+  const sessionPill = screen.getByRole('button', { name: '会话统计', exact: true });
+  const usagePill = screen.getByRole('button', { name: 'Token 用量', exact: true });
+  assert.match(sessionPill.textContent ?? '', /0 轮 0 步 · — tok\/s/);
+  assert.match(usagePill.textContent ?? '', /约 0 tok/);
+  assert.doesNotMatch(usagePill.textContent ?? '', /缓存命中/);
   assert.equal(topbar.querySelector('.chat-topbar-project')?.textContent, '默认对话');
   assert.equal(
     drawerButton.compareDocumentPosition(topbar.querySelector('.chat-topbar-folder')!) &
@@ -678,6 +681,91 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   assert.equal(serverConversations.get(ROOT_CONVERSATION)?.projectId, ROOT_PROJECT);
   assert.equal(serverConversations.get(ROOT_CONVERSATION)?.messages[0].text, '测试');
   assert.equal(postCount, 0);
+});
+
+test('dsh 样式统计药丸：会话统计与 Token 用量弹窗、TTFT/TPS 与缓存命中', async () => {
+  const now = new Date().toISOString();
+  const chat = conversationRecord(ROOT_CONVERSATION);
+  chat.messages = [
+    {
+      id: 'u1',
+      role: 'user',
+      text: '你好',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: '你好！',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'u2',
+      role: 'user',
+      text: '继续',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'a2',
+      role: 'assistant',
+      text: '好的',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  serverConversations.set(ROOT_CONVERSATION, chat);
+  localStorage.setItem(
+    'm-aigent.usage-stats',
+    JSON.stringify({
+      [ROOT_CONVERSATION]: {
+        promptTokens: 1000000,
+        completionTokens: 46800,
+        totalTokens: 1046800,
+        cachedTokens: 960000,
+        cacheReported: true,
+        lastDurationMs: 2000,
+        modelMs: 200000,
+        toolMs: 0,
+        ttftTotalMs: 13800,
+        ttftCount: 2,
+        reported: true,
+      },
+    }),
+  );
+  const user = await start();
+  const sessionPill = await screen.findByRole('button', { name: '会话统计', exact: true });
+  // 2 turns, 2 steps, TPS = 46800 / 200s = 234 tok/s.
+  assert.match(sessionPill.textContent ?? '', /2 轮 2 步 · 234 tok\/s/);
+  const usagePill = screen.getByRole('button', { name: 'Token 用量', exact: true });
+  assert.match(usagePill.textContent ?? '', /1M tok · 缓存命中 96%/);
+  await user.click(sessionPill);
+  const sessionCard = screen.getByRole('dialog', { name: '会话统计详情' });
+  assert.match(sessionCard.textContent ?? '', /模型用时\s*3分 20秒/);
+  assert.match(sessionCard.textContent ?? '', /工具调用用时\s*0 秒/);
+  assert.match(sessionCard.textContent ?? '', /首 token 平均（TTFT）\s*6\.9 秒/);
+  assert.match(sessionCard.textContent ?? '', /输出速度（TPS）\s*234 tok\/s/);
+  await user.click(usagePill);
+  assert.equal(screen.queryByRole('dialog', { name: '会话统计详情' }), null);
+  const usageCard = screen.getByRole('dialog', { name: 'Token 用量详情' });
+  assert.match(usageCard.textContent ?? '', /Token 用量\s*1,046,800 tok/);
+  assert.match(usageCard.textContent ?? '', /缓存命中\s*96%/);
+  assert.match(usageCard.textContent ?? '', /未缓存输入\s*40,000 tok/);
+  assert.match(usageCard.textContent ?? '', /缓存读取\s*960,000 tok/);
+  assert.match(usageCard.textContent ?? '', /输出\s*46,800 tok/);
+  // Click outside closes the popover.
+  await user.click(screen.getByRole('button', { name: '关闭统计', exact: true }));
+  assert.equal(screen.queryByRole('dialog', { name: 'Token 用量详情' }), null);
 });
 
 test('非对话页顶栏同样无 ? 与已连接，右侧为新建会话加日月模式', async () => {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Project, Conversation, UpdateWorkspace, WorkspaceState } from './domain/types';
 import { ROOT_PROJECT_ID, uid } from './domain/project';
+import { ROOT_CONVERSATION_ID } from '../../shared/chat-contract.mjs';
 import { ApiError, type WorkspaceSnapshot } from './runtime';
 import {
   appendMessage,
@@ -132,9 +133,11 @@ export function useConversations({
       try {
         const result = await loadConversations();
         const records = [...result.conversations];
-        // Never silently create a root conversation: chat belongs to a
-        // project the user created or picked. Root history, when it
-        // already exists on the server, is loaded as-is below.
+        // The root/default project is a real place to chat: make sure it
+        // has a conversation so the user can send right away without
+        // being forced to create a project first.
+        if (!records.some((conversation) => conversation.projectId === ROOT_PROJECT_ID))
+          records.push(await createConversation(ROOT_CONVERSATION_ID, ROOT_PROJECT_ID));
         for (const projectId of snapshot.projects.map((project) => project.id)) {
           if (!records.some((conversation) => conversation.projectId === projectId))
             records.push(await createConversation(`conversation-${projectId}-first`, projectId));
@@ -188,10 +191,6 @@ export function useConversations({
         context.current.notify('会话服务尚未连接，新建会话未创建；请先重新连接。');
         return;
       }
-      if (projectId === ROOT_PROJECT_ID) {
-        context.current.notify('先创建或选择一个项目，再开始新对话。');
-        return;
-      }
       creating.current = true;
       setCreateBusy(true);
       try {
@@ -236,7 +235,11 @@ export function useConversations({
           (project) => project.id === projectId,
         )?.name;
         context.current.notify(
-          projectName ? `已在项目「${projectName}」新建会话。` : '已新建会话。',
+          projectId === ROOT_PROJECT_ID
+            ? '已新建对话。'
+            : projectName
+              ? `已在项目「${projectName}」新建会话。`
+              : '已新建会话。',
         );
       } catch (failure) {
         if (failure instanceof ApiError && [400, 409, 422].includes(failure.status))
@@ -320,8 +323,8 @@ export function useConversations({
       attachments: string[],
       model?: string,
     ) => {
-      if (project.kind !== 'project') {
-        context.current.notify('先创建或选择一个项目，再开始对话。');
+      if (project.kind !== 'project' && project.kind !== 'root') {
+        context.current.notify('旧版记录只读，可在设置中迁移后继续发送。');
         return false;
       }
       if (!context.current.ready || conversation.storage !== 'server') {

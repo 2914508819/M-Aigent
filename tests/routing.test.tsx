@@ -110,4 +110,23 @@ test('路由页高度链不被移动端样式打断，iframe 铺满内容区', (
   assert.match(css, /\.routing-page \{[^}]*flex: 1;[^}]*height: 100%;[^}]*min-height: 0;/s);
   assert.match(css, /\.routing-magpie-frame \{[^}]*height: 100%;[^}]*min-height: 0;/s);
   assert.doesNotMatch(css, /\.routing-page \{[^}]*height: auto;/s);
+  // Floating frosted pill menu at every resolution, content kept clear of it.
+  assert.match(css, /\.floating-nav \{[^}]*position: fixed;[^}]*border-radius: 999px;/s);
+  assert.match(css, /\.floating-nav \{[^}]*backdrop-filter: blur\(18px\) saturate\(1\.5\);/s);
+  assert.match(
+    css,
+    /\.floating-nav \{[^}]*bottom: calc\(13px \+ env\(safe-area-inset-bottom\)\);/s,
+  );
+  assert.match(css, /\.routing-main \{[^}]*padding-bottom: var\(--floating-nav-space\);/s);
+  assert.match(
+    css,
+    /\.composer-area \{[^}]*padding-bottom: calc\(10px \+ var\(--floating-nav-space\)\);/s,
+  );
+  assert.doesNotMatch(css, /\.mobile-nav/);
+  // UI scale via CSS variables / root font size, default one notch smaller.
+  assert.match(css, /--ui-scale: 0\.9;/);
+  assert.match(css, /:root\[data-ui-scale='standard'\] \{[^}]*--ui-scale: 1;/s);
+  assert.match(css, /:root\[data-ui-scale='large'\] \{[^}]*--ui-scale: 1\.1;/s);
+  assert.match(css, /font-size: calc\(16px \* var\(--ui-scale\)\);/);
+  assert.doesNotMatch(css, /\.app-shell[^}]*transform: scale\(/s);
 });

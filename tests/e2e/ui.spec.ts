@@ -33,9 +33,8 @@ async function browserStorage(page: Page) {
 }
 
 async function navigate(page: Page, label: string) {
-  const mobile = page.viewportSize()!.width <= 760;
   await page
-    .getByRole('navigation', { name: mobile ? '移动端导航' : '主导航', exact: true })
+    .getByRole('navigation', { name: '主导航', exact: true })
     .getByRole('button', { name: new RegExp(`^${label}`) })
     .click();
 }
@@ -109,7 +108,8 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/');
-  await expect(page.getByText(/先创建.*项目|先选择一个项目|开始对话/)).toBeVisible();
+  await expect(page.getByText('直接开始对话', { exact: true })).toBeVisible();
+  await expect(page.locator('.floating-nav')).toBeVisible();
   await expect(
     page.locator('.welcome-visual, .welcome-description, .build-note, .eyebrow'),
   ).toHaveCount(0);
@@ -121,7 +121,7 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
     0,
   );
   await expect(page.getByText('服务端已保存', { exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeDisabled();
+  await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeEnabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(errors).toEqual([]);
 });
@@ -333,8 +333,9 @@ test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏且窄屏不
       mainBottom: main.bottom,
     };
   });
-  expect(Math.abs(heights.frame - heights.main)).toBeLessThanOrEqual(1);
-  expect(Math.abs(heights.frameBottom - heights.mainBottom)).toBeLessThanOrEqual(1);
+  // Iframe fills the content area above the floating menu clearance.
+  expect(heights.frame).toBeLessThan(heights.main);
+  expect(heights.mainBottom - heights.frameBottom).toBeGreaterThanOrEqual(70);
 });
 
 test('主题、紧凑布局、数据导出与重置确认', async ({ page }) => {
@@ -359,5 +360,5 @@ test('主题、紧凑布局、数据导出与重置确认', async ({ page }) => 
 test('损坏的浏览器缓存可恢复，不使页面白屏', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('m-aigent.ui-preview.v1', '{broken-json'));
   await page.goto('/');
-  await expect(page.getByText(/先创建.*项目|先选择一个项目/)).toBeVisible();
+  await expect(page.getByText('直接开始对话', { exact: true })).toBeVisible();
 });

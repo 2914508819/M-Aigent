@@ -47,6 +47,7 @@ export function ChatPage({
   openNewProject,
   newConversation,
   selectProject,
+  selectConversation,
   openContinue,
   openStatus,
 }: {
@@ -71,6 +72,7 @@ export function ChatPage({
   openNewProject: () => void;
   newConversation: () => void;
   selectProject: (project: Project) => void;
+  selectConversation: (conversationId: string) => void;
   openContinue: () => void;
   openStatus: () => void;
 }) {
@@ -127,9 +129,9 @@ export function ChatPage({
   const isRoot = project.kind === 'root';
   const isProject = project.kind === 'project';
   const sendLock = useRef(false);
-  // Chat only happens inside a real project. The root/default conversation
-  // is kept for history compatibility and stays read-only here.
-  const writable = isProject && conversation.storage === 'server' && chatReady;
+  // No forced project creation: the root/default project is a normal
+  // place to chat. Creating a project is an optional entry, not a gate.
+  const writable = (isRoot || isProject) && conversation.storage === 'server' && chatReady;
 
   async function deliver(text: string, files: string[]) {
     if (sendLock.current || sending || !writable || (!text.trim() && files.length === 0))
@@ -162,55 +164,6 @@ export function ChatPage({
     if (previous) void deliver(previous.text, previous.attachments ?? []);
   }
 
-  const guide = (
-    <div className="project-guide" role="note" aria-label="先选择项目">
-      <span className="project-guide-icon">
-        <FolderPlus size={20} />
-      </span>
-      <div className="project-guide-text">
-        <strong>{realProjects.length ? '先选择一个项目再聊天' : '先创建一个项目再聊天'}</strong>
-        <span>
-          {realProjects.length
-            ? '对话归属于项目，不会再建到默认目录里。'
-            : '每个项目有自己的目录和对话，创建后就能直接开聊。'}
-          {conversation.messages.length > 0 && '下面的默认对话历史保留可看，不会被删。'}
-        </span>
-      </div>
-      <div className="project-guide-actions">
-        <button
-          type="button"
-          className="button button-primary"
-          aria-label="新建项目"
-          onClick={openNewProject}
-        >
-          <FolderPlus size={15} />
-          创建项目
-        </button>
-        {realProjects.length > 0 && (
-          <button type="button" className="button button-secondary" onClick={openContinue}>
-            选择已有项目
-          </button>
-        )}
-      </div>
-      {realProjects.length > 0 && (
-        <div className="project-guide-list">
-          {realProjects.map((item) => (
-            <button
-              type="button"
-              key={item.id}
-              className="project-guide-item"
-              onClick={() => selectProject(item)}
-            >
-              <Folder size={15} className={`folder-${item.color}`} />
-              <span>{item.name}</span>
-              <small>{item.conversations.length} 个对话</small>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-
   return (
     <div className="chat-layout">
       <section className="conversation-panel" aria-label="项目对话">
@@ -220,9 +173,9 @@ export function ChatPage({
               <Folder size={18} />
             </span>
             <div className="conversation-header-titles">
-              <h2>{isRoot ? '默认对话（历史）' : project.name}</h2>
+              <h2>{project.name}</h2>
               <span className="conversation-directory" title={project.directory}>
-                {isRoot ? '未选择项目' : `${conversation.title} · ${project.directory}`}
+                {`${conversation.title} · ${project.directory}`}
               </span>
             </div>
           </div>
@@ -241,7 +194,7 @@ export function ChatPage({
                   .filter((item) => item.kind === 'root')
                   .map((item) => (
                     <option key={item.id} value={item.id}>
-                      默认对话（历史）
+                      默认对话
                     </option>
                   ))}
                 {realProjects.map((item) => (
@@ -255,12 +208,29 @@ export function ChatPage({
               </select>
               <ChevronDown size={12} />
             </label>
-            {isProject && (
-              <IconButton
-                icon={MessageCirclePlus}
-                label="在当前项目新建会话"
-                onClick={newConversation}
-              />
+            {project.conversations.length > 1 && (
+              <label className="project-switcher" title="切换对话">
+                <select
+                  aria-label="切换对话"
+                  value={conversation.id}
+                  onChange={(event) => selectConversation(event.target.value)}
+                >
+                  {project.conversations.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.title}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown size={12} />
+              </label>
+            )}
+            {(isProject || isRoot) && (
+              <IconButton icon={MessageCirclePlus} label="新建会话" onClick={newConversation} />
+            )}
+            {isRoot && realProjects.length > 0 && (
+              <button type="button" className="header-text-button" onClick={openContinue}>
+                选择已有项目
+              </button>
             )}
             <IconButton icon={FolderPlus} label="创建新项目" onClick={openNewProject} />
             {isProject && (
@@ -282,7 +252,15 @@ export function ChatPage({
         </div>
         <div className="conversation-body has-messages">
           <div className="messages" aria-live="polite">
-            {isRoot && guide}
+            {isRoot && conversation.messages.length === 0 && (
+              <div className="chat-empty">
+                <span className="chat-empty-icon">
+                  <Sparkles size={20} />
+                </span>
+                <strong>直接开始对话</strong>
+                {hints && <span>下面输入就能聊，对话保存在默认项目里；想分开管理可创建项目。</span>}
+              </div>
+            )}
             {isProject && conversation.messages.length === 0 && (
               <div className="chat-empty">
                 <span className="chat-empty-icon">
@@ -324,7 +302,7 @@ export function ChatPage({
                             {message.text.replace(/^模型调用失败[：:]/, '') || '上游没有返回。'}
                           </span>
                         </div>
-                        {isProject && (
+                        {(isProject || isRoot) && (
                           <button
                             type="button"
                             className="message-retry"
@@ -412,9 +390,7 @@ export function ChatPage({
             <textarea
               ref={textarea}
               aria-label="消息内容"
-              placeholder={
-                isRoot ? '先创建或选择一个项目，再开始对话' : `在「${project.name}」里聊聊…`
-              }
+              placeholder={isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}
               maxLength={4000}
               disabled={!writable}
               value={draft}
@@ -497,20 +473,7 @@ export function ChatPage({
           </form>
           <div className="composer-footnote">
             <ShieldCheck size={12} />
-            {isRoot ? (
-              <>
-                <span>默认对话只保留历史，新对话请先选项目</span>
-                <button
-                  type="button"
-                  className="composer-history-link"
-                  aria-label="在设置中管理旧会话"
-                  title="旧记录保持只读，可在设置中迁移后继续发送"
-                  onClick={openMigration}
-                >
-                  只读记录
-                </button>
-              </>
-            ) : conversation.storage === 'server' ? (
+            {conversation.storage === 'server' ? (
               <span>会话保存在服务端 · Enter 发送，Shift + Enter 换行</span>
             ) : (
               <button
@@ -538,23 +501,23 @@ export function ChatPage({
               <Check size={11} />
             </span>
           </div>
-          <h4>{isRoot ? '尚未选择项目' : project.name}</h4>
+          <h4>{project.name}</h4>
           <p className="context-description">
-            {isRoot ? '创建或选择项目后，对话会归到项目目录里。' : '一个项目，一个独立文件夹。'}
+            {isRoot ? '默认项目，直接开聊；创建项目可分开管理。' : '一个项目，一个独立文件夹。'}
             <br />
             {conversation.storage === 'server'
               ? '会话和消息由 Node 主脑保存。'
               : '旧版记录保存在当前浏览器。'}
           </p>
-          {!isRoot && (
+          {
             <div className="context-directory">
               <Folder size={13} />
               <code>{project.directory}</code>
             </div>
-          )}
+          }
           <span className="directory-note">
             {isRoot
-              ? '默认对话历史保留，不再新建'
+              ? '默认项目 · 直接开聊'
               : project.directoryStatus === 'ready'
                 ? '真实项目目录 · 已就绪'
                 : project.directoryStatus === 'missing'

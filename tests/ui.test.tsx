@@ -140,7 +140,13 @@ function rootConversation() {
   }
 }
 async function ensureChatProject(user: ReturnType<typeof userEvent.setup>) {
-  if (!screen.queryByText(/先创建.*项目|先选择一个项目/)) return;
+  // Direct chat in root is allowed now; tests that want a real project
+  // create one explicitly through the optional entry.
+  try {
+    if (state().activeProjectId !== ROOT_PROJECT) return;
+  } catch {
+    return;
+  }
   await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
   await user.type(screen.getByLabelText('项目名称', { exact: true }), '测试项目');
   await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
@@ -449,30 +455,38 @@ afterEach(async () => {
   cleanup();
 });
 
-test('初始界面先引导创建项目，不在默认目录偷偷开聊', async () => {
-  await start();
-  assert.equal(
-    within(screen.getByRole('navigation', { name: '主导航' })).getAllByRole('button').length,
-    5,
-  );
-  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
-  assert.ok(screen.getByRole('button', { name: '新建项目', exact: true }));
-  assert.equal(screen.queryByRole('button', { name: '在 root 目录新建会话', exact: true }), null);
-  assert.equal(
-    (screen.getByRole('textbox', { name: '消息内容', exact: true }) as HTMLTextAreaElement)
-      .disabled,
-    true,
-  );
-  assert.ok(screen.getByText('默认对话只保留历史，新对话请先选项目', { exact: true }));
+test('初始界面可直接在默认项目聊天，不强求创建项目', async () => {
+  const user = await start();
+  const nav = screen.getByRole('navigation', { name: '主导航' });
+  assert.ok(nav.classList.contains('floating-nav'));
+  assert.equal(within(nav).getAllByRole('button').length, 5);
+  assert.ok(screen.getByText('直接开始对话', { exact: true }));
+  assert.equal(screen.queryByText(/先创建.*项目再聊天|先选择一个项目再聊天/), null);
+  const textbox = screen.getByRole('textbox', {
+    name: '消息内容',
+    exact: true,
+  }) as HTMLTextAreaElement;
+  assert.equal(textbox.disabled, false);
   const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
   assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
   assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
-  assert.equal(conversationPosts.length, 0);
-  assert.equal(
-    (screen.getByRole('button', { name: '发送消息', exact: true }) as HTMLButtonElement).disabled,
-    true,
-  );
+  // Sidebar is just the project list plus the new-project entry.
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  assert.equal(sidebar.querySelector('.conversation-list'), null);
+  assert.equal(sidebar.querySelector('.primary-nav'), null);
+  assert.equal(sidebar.querySelector('.workspace-selector'), null);
+  assert.equal(sidebar.querySelector('.user-profile'), null);
+  assert.ok(within(sidebar).getByRole('button', { name: '默认对话', exact: true }));
+  assert.ok(within(sidebar).getByRole('button', { name: '新建项目', exact: true }));
+  // Sending directly chats in the root/default project.
+  await user.type(textbox, '测试');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('测试');
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  assert.equal(serverConversations.get(ROOT_CONVERSATION)?.projectId, ROOT_PROJECT);
+  assert.equal(serverConversations.get(ROOT_CONVERSATION)?.messages[0].text, '测试');
+  assert.equal(postCount, 0);
 });
 
 test('原型说明明确默认 Magpie 精简门面，区分管理写入与待接推理', async () => {
@@ -624,7 +638,7 @@ test('清空浏览器缓存后从服务端恢复同一对话和消息，不重�
   localStorage.clear();
   sessionStorage.clear();
   const again = await start();
-  await again.click(await screen.findByRole('button', { name: /测试项目.*个对话/ }));
+  await again.click(await screen.findByRole('button', { name: '测试项目', exact: true }));
   await waitForSaved('跨浏览器继续这条服务端记录');
   assert.equal(state().activeConversationId, saved.id);
   assert.equal(localConversation().storage, 'server');
@@ -756,18 +770,32 @@ test('新建会话与快捷键都留在当前项目，不回到 root', async () 
   assert.ok(conversationPosts.every(({ projectId: owner }) => owner === projectId));
 });
 
-test('无项目时对话页引导创建项目，不在 root 新建会话', async () => {
+test('无项目时直接发送就在 root 项目创建对话，创建项目只是可选入口', async () => {
   const user = await start();
-  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
-  assert.equal(
-    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
-    true,
+  assert.equal(screen.queryByText(/先创建.*项目再聊天|先选择一个项目再聊天/), null);
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.disabled, false);
+  await user.type(textbox, '测试');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('测试');
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  assert.equal(messagePosts.length, 1);
+  assert.equal(messagePosts[0].conversationId, ROOT_CONVERSATION);
+  assert.equal(postCount, 0);
+  // New conversation also stays in root without forcing a project.
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.find((project: any) => project.id === ROOT_PROJECT).conversations.length,
+      2,
+    ),
   );
-  assert.equal(conversationPosts.length, 0);
-  assert.equal(serverConversations.size, 1);
-  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
-  assert.ok(screen.getByRole('dialog'));
-  assert.equal(conversationPosts.length, 0);
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  assert.ok(conversationPosts.some(({ projectId }) => projectId === ROOT_PROJECT));
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第二段');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('第二段');
+  assert.equal(postCount, 0);
 });
 
 test('继续推进弹窗展示目录，选择项目恢复已有对话而不另建', async () => {
@@ -1098,7 +1126,10 @@ test('旧对话仅在明确确认后迁移，示例与未登记项目映射 root
   assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
   await navigate(user, /^对话/);
   await user.click(screen.getByRole('button', { name: '默认对话', exact: true }));
-  await user.click(screen.getByRole('button', { name: sample.title, exact: true }));
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: '切换对话', exact: true }),
+    sample.id,
+  );
   assert.ok(screen.getByText('旧版记录', { exact: true }));
   assert.equal(screen.queryByText('存储回执', { exact: true }), null);
   await waitForSaved('旧浏览器里的想法');
@@ -1252,7 +1283,7 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
   cleanup();
   localStorage.clear();
   const again = await start();
-  await again.click(await screen.findByRole('button', { name: /测试项目.*个对话/ }));
+  await again.click(await screen.findByRole('button', { name: '测试项目', exact: true }));
   await waitForSaved('重置以后仍在服务端');
   assert.equal(messagePosts.length, 1);
 });
@@ -1410,14 +1441,14 @@ test('字段损坏但 JSON 有效的缓存也能恢复默认', async () => {
   saved.projects[0].conversations[0].messages = [{ id: 'bad', role: 'user', text: 123 }];
   localStorage.setItem(KEY, JSON.stringify(saved));
   await start();
-  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  assert.ok(screen.getByText('直接开始对话', { exact: true }));
   await waitFor(() => assert.deepEqual(state().projects[0].conversations[0].messages, []));
 });
 
 test('损坏本地缓存恢复默认，页面不白屏', async () => {
   localStorage.setItem(KEY, '{broken');
   await start();
-  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  assert.ok(screen.getByText('直接开始对话', { exact: true }));
   await waitFor(() => assert.equal(state().schemaVersion, 1));
 });
 
@@ -1470,7 +1501,7 @@ test('模型调用失败显示醒目错误条含上游状态与代码，可重�
   assert.ok(await screen.findByText('存储回执', { exact: true }));
 });
 
-test('root 历史保留可看，但引导选项目且不能直接发新消息', async () => {
+test('root 历史保留可看，且可直接继续发新消息', async () => {
   const root = serverConversations.get(ROOT_CONVERSATION)!;
   const now = new Date().toISOString();
   root.messages.push(
@@ -1493,14 +1524,44 @@ test('root 历史保留可看，但引导选项目且不能直接发新消息', 
       updatedAt: now,
     },
   );
-  await start();
-  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  const user = await start();
+  assert.equal(screen.queryByText(/先创建.*项目再聊天|先选择一个项目再聊天/), null);
   assert.ok(screen.getByText('旧的默认对话消息', { exact: true }));
-  assert.match(screen.getByRole('alert').textContent ?? '', /MODEL_NOT_CONFIGURED/);
+  const banner = screen.getByRole('alert');
+  assert.match(banner.textContent ?? '', /MODEL_NOT_CONFIGURED/);
+  assert.ok(within(banner).getByRole('button', { name: '重试这条消息', exact: true }));
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.disabled, false);
+  await user.type(textbox, '继续聊');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('继续聊');
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  assert.equal(messagePosts.length, 1);
+});
+
+test('界面缩放默认小一档，设置里可调且持久化', async () => {
+  const user = await start();
+  assert.equal(document.documentElement.dataset.uiScale, 'small');
+  assert.ok(document.querySelector('.app-shell.ui-scale-small'));
+  await navigate(user, '设置');
+  const group = screen.getByRole('radiogroup', { name: '界面缩放', exact: true });
   assert.equal(
-    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
-    true,
+    within(group).getByRole('radio', { name: '小', exact: true }).getAttribute('aria-checked'),
+    'true',
   );
-  assert.equal(conversationPosts.length, 0);
-  assert.equal(messagePosts.length, 0);
+  await user.click(within(group).getByRole('radio', { name: '大', exact: true }));
+  assert.equal(document.documentElement.dataset.uiScale, 'large');
+  assert.ok(document.querySelector('.app-shell.ui-scale-large'));
+  assert.equal(state().settings.uiScale, 'large');
+  cleanup();
+  await start();
+  assert.equal(document.documentElement.dataset.uiScale, 'large');
+  await navigate(user, '设置');
+  const restored = screen.getByRole('radiogroup', { name: '界面缩放', exact: true });
+  assert.equal(
+    within(restored).getByRole('radio', { name: '大', exact: true }).getAttribute('aria-checked'),
+    'true',
+  );
+  await user.click(within(restored).getByRole('radio', { name: '标准', exact: true }));
+  assert.equal(state().settings.uiScale, 'standard');
 });

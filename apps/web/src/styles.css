@@ -578,8 +578,7 @@ select {
 .topbar-right .icon-button {
   color: var(--muted);
 }
-.mobile-menu,
-.mobile-nav {
+.mobile-menu {
   display: none;
 }
 .main-content {
@@ -3325,33 +3324,6 @@ select {
   .desktop-only {
     display: none !important;
   }
-  .mobile-nav {
-    display: flex;
-    align-items: center;
-    justify-content: space-around;
-    flex-shrink: 0;
-    height: calc(65px + env(safe-area-inset-bottom));
-    padding: 5px 9px calc(5px + env(safe-area-inset-bottom));
-    border-top: 1px solid var(--line);
-    background: var(--surface);
-    z-index: 20;
-  }
-  .mobile-nav > button {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    font-size: 9px;
-    color: var(--muted);
-    height: 52px;
-    flex: 1;
-    border-radius: 9px;
-  }
-  .mobile-nav > button.active {
-    color: var(--purple);
-    background: linear-gradient(180deg, var(--purple-soft), transparent);
-  }
   .conversation-header {
     height: 72px;
     padding: 0 20px;
@@ -3959,14 +3931,6 @@ select {
     padding-top: 7px;
     padding-bottom: 8px;
   }
-  .mobile-nav {
-    height: 60px;
-    padding-top: 3px;
-    padding-bottom: 3px;
-  }
-  .mobile-nav > button {
-    height: 50px;
-  }
 }
 /* Keep Chinese UI comfortably readable on handheld screens. */
 @media (max-width: 760px) {
@@ -4002,9 +3966,6 @@ select {
   }
   .composer-footnote {
     font-size: 8px;
-  }
-  .mobile-nav > button {
-    font-size: 10px;
   }
   .tab {
     font-size: 12px;
@@ -4583,4 +4544,203 @@ select {
 .message-receipt-text span {
   font-weight: 600;
   margin-right: 6px;
+}
+
+/* Floating frosted nav, clean sidebar, UI scale (default one notch smaller) */
+:root {
+  --ui-scale: 0.9;
+  --sidebar-width: 246px;
+  --floating-nav-height: 58px;
+  --floating-nav-space: calc(var(--floating-nav-height) + 26px + env(safe-area-inset-bottom));
+  font-size: calc(16px * var(--ui-scale));
+}
+:root[data-ui-scale='standard'] {
+  --ui-scale: 1;
+}
+:root[data-ui-scale='large'] {
+  --ui-scale: 1.1;
+}
+.app-shell {
+  grid-template-columns: calc(var(--sidebar-width) * var(--ui-scale)) minmax(0, 1fr);
+  font-size: calc(14px * var(--ui-scale));
+}
+.sidebar {
+  padding: calc(20px * var(--ui-scale)) calc(14px * var(--ui-scale)) 12px;
+}
+.brand {
+  margin: 0 8px calc(18px * var(--ui-scale));
+}
+.brand-name {
+  font-size: calc(19px * var(--ui-scale));
+}
+.sidebar-projects {
+  padding-top: calc(6px * var(--ui-scale));
+}
+.project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+}
+.project-item {
+  padding: calc(9px * var(--ui-scale)) 10px;
+  font-size: calc(13px * var(--ui-scale));
+  border-radius: 9px;
+}
+.project-item.selected {
+  background: var(--purple-soft);
+  color: var(--purple-text);
+}
+.new-project-button {
+  margin-top: 12px;
+  font-size: calc(12px * var(--ui-scale));
+  padding: calc(9px * var(--ui-scale)) 11px;
+}
+.topbar {
+  height: calc(58px * var(--ui-scale));
+  padding: 0 calc(24px * var(--ui-scale));
+}
+.conversation-header {
+  min-height: calc(56px * var(--ui-scale));
+  padding: calc(8px * var(--ui-scale)) calc(18px * var(--ui-scale));
+}
+.conversation-header h2 {
+  font-size: calc(15px * var(--ui-scale));
+}
+.messages {
+  padding-top: calc(16px * var(--ui-scale));
+}
+.message {
+  margin-bottom: calc(16px * var(--ui-scale));
+}
+.message-content > p {
+  font-size: calc(14px * var(--ui-scale));
+}
+.message-user .message-content > p {
+  padding: calc(9px * var(--ui-scale)) calc(13px * var(--ui-scale));
+}
+.composer-area {
+  padding-bottom: calc(10px + var(--floating-nav-space));
+}
+.composer textarea {
+  font-size: calc(14px * var(--ui-scale));
+}
+.page-container {
+  padding: calc(22px * var(--ui-scale)) calc(36px * var(--ui-scale))
+    calc(24px + var(--floating-nav-space));
+}
+.setting-row,
+.permission-row {
+  padding-top: calc(18px * var(--ui-scale));
+  padding-bottom: calc(18px * var(--ui-scale));
+}
+.setting-description h3 {
+  font-size: calc(13px * var(--ui-scale));
+}
+.setting-description p {
+  font-size: calc(12px * var(--ui-scale));
+}
+.header-text-button {
+  font-size: 12px;
+  color: var(--purple-text);
+  white-space: nowrap;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+.header-text-button:hover {
+  background: var(--purple-soft);
+}
+.ui-scale-options {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  flex-shrink: 0;
+}
+.ui-scale-option {
+  padding: 6px 16px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+.ui-scale-option.selected {
+  background: var(--surface);
+  color: var(--purple-text);
+  font-weight: 600;
+  box-shadow: 0 1px 5px #302b5818;
+}
+/* Floating frosted-glass pill menu at every resolution */
+.floating-nav {
+  position: fixed;
+  left: calc(50% + (var(--sidebar-width) * var(--ui-scale)) / 2);
+  transform: translateX(-50%);
+  bottom: calc(13px + env(safe-area-inset-bottom));
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--floating-nav-height);
+  padding: 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  background: color-mix(in srgb, var(--surface) 68%, transparent);
+  backdrop-filter: blur(18px) saturate(1.5);
+  -webkit-backdrop-filter: blur(18px) saturate(1.5);
+  box-shadow: 0 12px 34px #302b5826;
+}
+.floating-nav > button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 60px;
+  height: 100%;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.floating-nav > button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--soft) 70%, transparent);
+}
+.floating-nav > button.active {
+  color: var(--purple-text);
+  background: color-mix(in srgb, var(--purple-soft) 82%, transparent);
+  font-weight: 600;
+}
+/* Keep content clear of the floating menu, Magpie iframe included */
+.routing-main {
+  padding-bottom: var(--floating-nav-space);
+}
+.toast {
+  bottom: calc(16px + var(--floating-nav-space));
+}
+@media (max-width: 1280px) {
+  :root {
+    --sidebar-width: 222px;
+  }
+}
+@media (max-width: 760px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .floating-nav {
+    left: 50%;
+    max-width: calc(100vw - 20px);
+  }
+  .floating-nav > button {
+    min-width: 54px;
+    padding: 0 6px;
+  }
+  .page-container {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+  .composer-area {
+    padding-bottom: calc(8px + var(--floating-nav-space));
+  }
 }

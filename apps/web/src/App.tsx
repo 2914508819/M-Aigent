@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   Check,
-  ChevronDown,
   ChevronRight,
   CircleHelp,
   Command,
@@ -13,9 +12,7 @@ import {
   MessageCircle,
   Network,
   Plus,
-  Search,
   Settings2,
-  Sparkles,
   Sun,
   Moon,
   X,
@@ -77,7 +74,6 @@ export function App() {
     useWorkspace();
   const [page, setPage] = useState<Page>(currentPage);
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [search, setSearch] = useState('');
   const [statusTab, setStatusTab] = useState<StatusTab>('tasks');
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -102,7 +98,6 @@ export function App() {
     legacyArchive,
     saveLegacyArchive,
   });
-  const searchRef = useRef<HTMLInputElement>(null);
   const activeProject = state.projects.find((project) => project.id === state.activeProjectId)!;
   const activeConversation = activeProject.conversations.find(
     (conversation) => conversation.id === state.activeConversationId,
@@ -143,7 +138,6 @@ export function App() {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setSidebarOpen(true);
-        setTimeout(() => searchRef.current?.focus(), 0);
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'j') {
         event.preventDefault();
@@ -173,6 +167,9 @@ export function App() {
     return () => media.removeEventListener('change', apply);
   }, [state.settings.theme]);
   useEffect(() => {
+    document.documentElement.dataset.uiScale = state.settings.uiScale ?? 'small';
+  }, [state.settings.uiScale]);
+  useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => setToast(''), 4300);
     return () => clearTimeout(timer);
@@ -199,12 +196,10 @@ export function App() {
     navigate('chat');
   }
   function newConversation() {
-    if (activeProject.kind === 'project') {
+    if (activeProject.kind === 'project' || activeProject.kind === 'root') {
       void chats.createInProject(activeProject.id);
       navigate('chat');
     } else {
-      // No project selected yet: guide to creating one instead of
-      // silently starting a conversation in the root directory.
       openNewProject();
     }
   }
@@ -367,11 +362,11 @@ export function App() {
     }
   }
 
-  const filteredProjects = state.projects.filter((project) =>
-    project.name.toLowerCase().includes(search.toLowerCase()),
-  );
+  const sidebarProjects = state.projects;
   return (
-    <div className={`app-shell ${state.settings.compact ? 'is-compact' : ''}`}>
+    <div
+      className={`app-shell ${state.settings.compact ? 'is-compact' : ''} ui-scale-${state.settings.uiScale ?? 'small'}`}
+    >
       {sidebarOpen && (
         <button
           className="sidebar-scrim"
@@ -391,110 +386,34 @@ export function App() {
           </span>
           <span className="brand-name">M·Aigent</span>
         </a>
-        <button className="workspace-selector" type="button" onClick={() => setAboutOpen(true)}>
-          <span className="workspace-avatar">
-            <Sparkles size={17} />
-          </span>
-          <span>
-            我的工作空间<small>本地工作空间</small>
-          </span>
-          <ChevronDown size={14} />
-        </button>
-        <nav className="primary-nav" aria-label="主导航">
-          {navigation.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              className={`nav-item ${page === id ? 'active' : ''}`}
-              aria-current={page === id ? 'page' : undefined}
-              onClick={() => navigate(id)}
-            >
-              <Icon size={19} strokeWidth={1.7} />
-              <span>{label}</span>
-              {id === 'chat' && <span className="nav-shortcut">⌘ J</span>}
-            </button>
-          ))}
-        </nav>
         <div className="sidebar-projects">
           <div className="section-label">
-            <span>我的项目</span>
+            <span>项目</span>
             <IconButton icon={Plus} label="添加项目" onClick={openNewProject} />
           </div>
-          <label className="project-search">
-            <Search size={14} />
-            <input
-              ref={searchRef}
-              aria-label="搜索项目"
-              placeholder="搜索项目…"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-            />
-            <kbd>⌘ K</kbd>
-          </label>
           <div className="project-list">
-            {filteredProjects.map((project) => (
-              <div className="project-group" key={project.id}>
-                <button
-                  type="button"
-                  className={`project-item ${activeProject.id === project.id ? 'selected' : ''}`}
-                  onClick={() => selectProject(project)}
-                >
-                  <Folder size={16} className={`folder-${project.color}`} />
-                  <span>{project.name}</span>
-                  {activeProject.id === project.id ? (
-                    <ChevronDown size={13} />
-                  ) : (
-                    <ChevronRight size={13} />
-                  )}
-                </button>
-                {activeProject.id === project.id && (
-                  <div className="conversation-list">
-                    {project.conversations.map((conversation) => (
-                      <button
-                        type="button"
-                        key={conversation.id}
-                        className={activeConversation.id === conversation.id ? 'selected' : ''}
-                        onClick={() => selectProject(project, conversation.id)}
-                      >
-                        <span className="conversation-dot" />
-                        {conversation.title}
-                      </button>
-                    ))}
-                    {project.kind === 'project' ? (
-                      <button
-                        type="button"
-                        className="new-conversation"
-                        disabled={chats.createBusy}
-                        onClick={newConversation}
-                      >
-                        <Plus size={13} />
-                        新建会话
-                      </button>
-                    ) : (
-                      <button type="button" className="new-conversation" onClick={openNewProject}>
-                        <FolderPlus size={13} />
-                        创建项目后聊天
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
+            {sidebarProjects.map((project) => (
+              <button
+                type="button"
+                key={project.id}
+                className={`project-item ${activeProject.id === project.id ? 'selected' : ''}`}
+                aria-current={activeProject.id === project.id ? 'true' : undefined}
+                onClick={() => selectProject(project)}
+              >
+                <Folder size={16} className={`folder-${project.color}`} />
+                <span>{project.name}</span>
+              </button>
             ))}
-            {filteredProjects.length === 0 && <p className="sidebar-empty">还没有找到这个项目</p>}
           </div>
-          <button type="button" className="new-project-button" onClick={openNewProject}>
+          <button
+            type="button"
+            className="new-project-button"
+            aria-label="新建项目"
+            onClick={openNewProject}
+          >
             <FolderPlus size={16} />
             创建新项目
             <Plus size={14} />
-          </button>
-        </div>
-        <div className="sidebar-bottom">
-          <button type="button" className="user-profile" onClick={() => navigate('settings')}>
-            <span className="user-avatar">Y</span>
-            <span>
-              YG<small>个人工作空间</small>
-            </span>
-            <Settings2 size={16} />
           </button>
         </div>
       </aside>
@@ -590,6 +509,7 @@ export function App() {
               openNewProject={openNewProject}
               newConversation={newConversation}
               selectProject={(project) => selectProject(project)}
+              selectConversation={(conversationId) => selectProject(activeProject, conversationId)}
               openContinue={openContinue}
               openStatus={() => {
                 setStatusTab('devices');
@@ -639,7 +559,7 @@ export function App() {
             />
           )}
         </main>
-        <nav className="mobile-nav" aria-label="移动端导航">
+        <nav className="floating-nav" aria-label="主导航">
           {navigation.map(({ id, label, icon: Icon }) => (
             <button
               type="button"

@@ -159,7 +159,7 @@ export const initialState: WorkspaceState = {
     },
   ],
   permissions: { files: true, network: true, shell: false, devices: false },
-  settings: { theme: 'light', compact: false, hints: true, projectRoot: '/root' },
+  settings: { theme: 'light', compact: false, hints: true, projectRoot: '/root', uiScale: 'small' },
 };
 
 export function freshState(): WorkspaceState {

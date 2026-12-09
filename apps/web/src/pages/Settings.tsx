@@ -15,7 +15,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { Badge, Modal, Switch } from '../components';
-import type { Settings, Theme, UpdateWorkspace, WorkspaceState } from '../domain/types';
+import type { Settings, Theme, UiScale, UpdateWorkspace, WorkspaceState } from '../domain/types';
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
 
@@ -284,6 +284,32 @@ export function SettingsPage({
                     {label}
                     {state.settings.theme === id && <Check size={14} />}
                   </span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>界面缩放</h3>
+              <p>调节整体字号与间距密度，默认小一档；选择会保存在此浏览器。</p>
+            </div>
+            <div className="ui-scale-options" role="radiogroup" aria-label="界面缩放">
+              {(
+                [
+                  { id: 'small', label: '小' },
+                  { id: 'standard', label: '标准' },
+                  { id: 'large', label: '大' },
+                ] as Array<{ id: UiScale; label: string }>
+              ).map(({ id, label }) => (
+                <button
+                  type="button"
+                  key={id}
+                  role="radio"
+                  aria-checked={(state.settings.uiScale ?? 'small') === id}
+                  className={`ui-scale-option ${(state.settings.uiScale ?? 'small') === id ? 'selected' : ''}`}
+                  onClick={() => setSetting('uiScale', id)}
+                >
+                  {label}
                 </button>
               ))}
             </div>

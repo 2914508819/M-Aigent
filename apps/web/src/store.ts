@@ -95,7 +95,9 @@ function isWorkspace(value: unknown): value is WorkspaceState {
     ['light', 'dark', 'system'].includes(state.settings.theme) &&
     typeof state.settings.projectRoot === 'string' &&
     typeof state.settings.compact === 'boolean' &&
-    typeof state.settings.hints === 'boolean'
+    typeof state.settings.hints === 'boolean' &&
+    (state.settings.uiScale === undefined ||
+      ['small', 'standard', 'large'].includes(state.settings.uiScale))
   );
 }
 
@@ -103,6 +105,13 @@ function withRootProject(state: WorkspaceState): WorkspaceState {
   const root = state.projects.find((project) => project.id === ROOT_PROJECT_ID);
   return {
     ...state,
+    // Older caches predate the UI scale setting; default one notch smaller.
+    settings: {
+      ...state.settings,
+      uiScale: ['small', 'standard', 'large'].includes(state.settings.uiScale)
+        ? state.settings.uiScale
+        : 'small',
+    },
     projects: root
       ? state.projects.map((project) => ({
           ...project,

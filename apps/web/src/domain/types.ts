@@ -58,11 +58,13 @@ export interface Memory {
   content: string;
   category: '偏好' | '项目' | '习惯';
 }
+export type UiScale = 'small' | 'standard' | 'large';
 export interface Settings {
   theme: Theme;
   compact: boolean;
   hints: boolean;
   projectRoot: string;
+  uiScale: UiScale;
 }
 export interface WorkspaceState {
   schemaVersion: 1;

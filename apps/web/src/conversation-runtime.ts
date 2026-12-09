@@ -210,6 +210,28 @@ export async function deleteConversation(id: string) {
     throw new ApiError('删除会话结果格式有误。');
   return result;
 }
+/** Long-press 分支: new conversation with only the messages up to
+ * this user message; the original is untouched. */
+export async function branchConversationAtMessage(conversationId: string, messageId: string) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/branch`,
+      {},
+    ),
+  );
+}
+
+/** Long-press 删除: roll back to the previous turn, deleting this
+ * user message and everything after it. */
+export async function rollbackConversationMessage(conversationId: string, messageId: string) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/rollback`,
+      {},
+    ),
+  );
+}
+
 export async function selectMessageVersion(
   conversationId: string,
   messageId: string,
@@ -290,6 +312,11 @@ export function mergeConversations(
   incoming: ServerConversation[],
   outbox: PendingMessage[] = [],
   snapshotStartedAt?: string,
+  // Conversations whose server copy is authoritative down to the
+  // message list (rollback/edit truncation): locally confirmed
+  // messages missing from it were deleted on purpose and must not
+  // be resurrected by the overlap protection below.
+  authoritativeIds?: ReadonlySet<string>,
 ): WorkspaceState {
   const projects = state.projects.map((project) => {
     if (!project.kind) return project;
@@ -303,8 +330,10 @@ export function mergeConversations(
       const current = previous.get(conversation.id);
       previous.delete(conversation.id);
       const messages: ChatMessage[] = [...conversation.messages];
-      // There is no deletion endpoint in v1. Keep records confirmed by a newer request.
-      for (const message of current?.messages ?? [])
+      // Keep records confirmed by a newer request that an older
+      // overlapping snapshot cannot know about yet — unless this
+      // conversation was truncated authoritatively (rollback/edit).
+      for (const message of authoritativeIds?.has(conversation.id) ? [] : (current?.messages ?? []))
         if (
           (message.status === 'completed' ||
             (message.role === 'assistant' && message.status === 'failed')) &&
@@ -446,11 +475,41 @@ export async function regenerateMessageStream(
   );
 }
 
+/** Long-press 编辑: rewrite this user message, drop everything after
+ * its reply, stream the regenerated reply as a new version. The
+ * final event may carry the 「编辑前」 backup branch conversation. */
+export async function editMessageStream(
+  conversationId: string,
+  messageId: string,
+  input: {
+    text: string;
+    attachments: MessageInput['attachments'];
+    model?: string;
+    permissionMode?: PermissionMode;
+  },
+  handlers: StreamHandlers = {},
+) {
+  return streamReply(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/edit/stream`,
+    input,
+    handlers,
+  );
+}
+
 async function streamReply(
   path: string,
-  input: MessageInput | { model?: string; permissionMode?: PermissionMode },
+  input:
+    | MessageInput
+    | { model?: string; permissionMode?: PermissionMode }
+    | {
+        text: string;
+        attachments: MessageInput['attachments'];
+        model?: string;
+        permissionMode?: PermissionMode;
+      },
   handlers: StreamHandlers = {},
 ): Promise<{
+  backupConversation?: ServerConversation;
   conversation: ServerConversation;
   modelError?: ModelError;
   stopped?: boolean;
@@ -569,6 +628,9 @@ async function streamReply(
       throw new ApiError('流式响应中断，未收到最终结果，请核对并重试。', 502, 'STREAM_INTERRUPTED');
     return {
       conversation: conversationResult(final),
+      ...(final.backupConversation && validConversation(final.backupConversation)
+        ? { backupConversation: final.backupConversation as ServerConversation }
+        : {}),
       modelError: final.modelError,
       stopped: final.stopped,
       usage: final.usage ?? null,

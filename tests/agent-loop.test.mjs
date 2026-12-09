@@ -1003,3 +1003,132 @@ test('授权档位设置：全局持久化与旧字段投影联动', async (t) =
   const catalog = await f.api('GET', '/api/capabilities');
   assert.equal(catalog.body.permissionMode, 'off');
 });
+
+test('长按分支：新会话只保留到该用户消息为止，原会话不动，后续附件不跟过去', async (t) => {
+  const replies = ['回复一', '回复二', '回复三'];
+  const f = await fixture(t, { handler: (body, count) => responsesText(replies[count - 1]) });
+  await f.sendStream({ id: 'msg-b1', text: '第一问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-b2', text: '第二问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-b3', text: '第三问', toolsEnabled: false });
+
+  const branched = await f.api(
+    'POST',
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-b2/branch`,
+    {},
+  );
+  assert.equal(branched.status, 201);
+  const branch = branched.body.conversation;
+  assert.notEqual(branch.id, ROOT_CONVERSATION_ID);
+  assert.match(branch.title, /分支$/);
+  assert.deepEqual(
+    branch.messages.map((m) => m.text),
+    ['第一问', '回复一', '第二问'],
+    'branch keeps up to the selected user message only',
+  );
+  // Original conversation untouched, all three turns still there.
+  const original = await f.api('GET', `/api/conversations/${ROOT_CONVERSATION_ID}`);
+  assert.equal(original.body.conversation.messages.length, 6);
+  // Branching at an assistant message or a missing id is refused.
+  const assistantId = original.body.conversation.messages[1].id;
+  assert.equal(
+    (
+      await f.api(
+        'POST',
+        `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${assistantId}/branch`,
+        {},
+      )
+    ).status,
+    404,
+  );
+});
+
+test('长按删除：回退到上一轮，该消息及之后全删，历史只带保留部分', async (t) => {
+  const replies = ['回复一', '回复二', '回复三', '回退后回复'];
+  const f = await fixture(t, { handler: (body, count) => responsesText(replies[count - 1]) });
+  await f.sendStream({ id: 'msg-r1', text: '第一问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-r2', text: '第二问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-r3', text: '第三问', toolsEnabled: false });
+
+  const rolled = await f.api(
+    'POST',
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-r2/rollback`,
+    {},
+  );
+  assert.equal(rolled.status, 200);
+  assert.deepEqual(
+    rolled.body.conversation.messages.map((m) => m.text),
+    ['第一问', '回复一'],
+    'stops at the previous turn reply',
+  );
+  // Metadata of deleted messages is cleaned too.
+  const meta = f.app.chatStore.db
+    .prepare("SELECT key FROM chat_metadata WHERE key LIKE 'reply_versions:%'")
+    .all()
+    .map((row) => row.key);
+  assert.deepEqual(meta, ['reply_versions:msg-r1']);
+  // Next send: model history carries only the kept part.
+  await f.sendStream({ id: 'msg-r4', text: '新问题', toolsEnabled: false });
+  const historyText = JSON.stringify(f.requests.at(-1).input);
+  assert.match(historyText, /第一问/);
+  assert.doesNotMatch(historyText, /第二问|第三问|回复二|回复三/);
+});
+
+test('长按编辑：改写该消息、删其后对话重新生成，旧回复留版本、后续留编辑前分支', async (t) => {
+  const replies = ['回复一', '回复二', '回复三', '编辑后回复'];
+  const f = await fixture(t, { handler: (body, count) => responsesText(replies[count - 1]) });
+  await f.sendStream({ id: 'msg-e1', text: '第一问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-e2', text: '第二问', toolsEnabled: false });
+  await f.sendStream({ id: 'msg-e3', text: '第三问', toolsEnabled: false });
+
+  const events = await f.sendStream(
+    { text: '第二问改', toolsEnabled: false },
+    undefined,
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-e2/edit/stream`,
+  );
+  const done = doneOf(events);
+  assert.ok(done, JSON.stringify(events));
+  assert.deepEqual(
+    done.conversation.messages.map((m) => m.text),
+    ['第一问', '回复一', '第二问改', '编辑后回复'],
+    'later turns dropped, regenerated from the edited message',
+  );
+  const reply = done.conversation.messages.at(-1);
+  assert.equal(reply.versionCount, 2, 'old reply kept as a switchable version');
+  assert.equal(reply.versionIndex, 1);
+  const back = await f.api(
+    'POST',
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${reply.id}/version`,
+    { index: 0 },
+  );
+  assert.equal(back.body.conversation.messages.at(-1).text, '回复二');
+  // Later turns survive whole in the visible 编辑前 backup branch.
+  assert.ok(done.backupConversation, 'backup branch handed to the client');
+  assert.match(done.backupConversation.title, /编辑前$/);
+  assert.deepEqual(
+    done.backupConversation.messages.map((m) => m.text),
+    ['第一问', '回复一', '第二问', '回复二', '第三问', '回复三'],
+  );
+  // Model history for the regeneration: kept prefix + edited text only.
+  const historyText = JSON.stringify(f.requests.at(-1).input);
+  assert.match(historyText, /第二问改/);
+  assert.doesNotMatch(historyText, /第三问|回复二|回复三/);
+});
+
+test('编辑最后一条：无后续对话时不建备份分支，旧回复仍留版本', async (t) => {
+  const replies = ['原回复', '新回复'];
+  const f = await fixture(t, { handler: (body, count) => responsesText(replies[count - 1]) });
+  await f.sendStream({ id: 'msg-l1', text: '问题', toolsEnabled: false });
+  const done = doneOf(
+    await f.sendStream(
+      { text: '问题改', toolsEnabled: false },
+      undefined,
+      `/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-l1/edit/stream`,
+    ),
+  );
+  assert.equal(done.backupConversation, undefined);
+  assert.deepEqual(
+    done.conversation.messages.map((m) => m.text),
+    ['问题改', '新回复'],
+  );
+  assert.equal(done.conversation.messages.at(-1).versionCount, 2);
+});

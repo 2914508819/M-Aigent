@@ -1240,16 +1240,44 @@ export class ChatStore {
     this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, id);
   }
 
-  _deleteConversationRows(id) {
-    for (const row of this.db
-      .prepare('SELECT id FROM messages WHERE conversation_id = ?')
-      .all(id)) {
-      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${row.id}`);
-      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${row.id}`);
-      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${row.id}`);
-      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${row.id}`);
-      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${row.id}`);
+  // Delete message rows plus every metadata record keyed by them
+  // (tool steps, segments, note, stats, reply version group).
+  _deleteMessageRows(ids) {
+    for (const messageId of ids) {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${messageId}`);
+      this.db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
     }
+  }
+
+  // Uploaded-attachment ids referenced by a message list (legacy plain
+  // names carry no file). Used to copy only kept attachments into a
+  // branch and to clean up files a rollback/edit orphaned.
+  _attachmentIds(messages) {
+    const ids = new Set();
+    for (const message of messages)
+      for (const entry of message.attachments ?? [])
+        if (entry && typeof entry === 'object' && typeof entry.id === 'string') ids.add(entry.id);
+    return ids;
+  }
+
+  _userMessageIndex(conversation, messageId) {
+    const index = conversation.messages.findIndex((message) => message.id === messageId);
+    if (index < 0 || conversation.messages[index].role !== 'user')
+      throw new AppError(404, 'MESSAGE_NOT_FOUND', '未找到该用户消息。');
+    return index;
+  }
+
+  _deleteConversationRows(id) {
+    this._deleteMessageRows(
+      this.db
+        .prepare('SELECT id FROM messages WHERE conversation_id = ?')
+        .all(id)
+        .map((row) => row.id),
+    );
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     // Migration records reference conversation ids; keep them consistent so
@@ -1310,6 +1338,141 @@ export class ChatStore {
           timestamp,
         });
         return { conversation: this._conversation(branchId) };
+      });
+    });
+  }
+
+  /** Long-press 分支: fork a new conversation holding only the
+   * messages up to and including this user message; everything after
+   * it is dropped from the branch. The original conversation is not
+   * touched. Returns the attachment ids the branch kept so the caller
+   * copies just those files (not the dropped tail's). */
+  branchConversationAt(id, messageId) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      validateChatId(messageId, 'message.id');
+      const source = this._conversation(id);
+      await this._requireProjects([source.projectId]);
+      const index = this._userMessageIndex(source, messageId);
+      const kept = source.messages.slice(0, index + 1);
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        const branchId = `conversation-${randomUUID()}`;
+        const title = `${source.title} 分支`.slice(0, CHAT_LIMITS.title);
+        this._copyConversation(
+          { ...source, messages: kept },
+          { id: branchId, projectId: source.projectId, title, timestamp },
+        );
+        return {
+          conversation: this._conversation(branchId),
+          attachmentIds: [...this._attachmentIds(kept)],
+        };
+      });
+    });
+  }
+
+  /** Long-press 删除: roll back to the turn before this user message
+   * by deleting it and everything after it (rows + metadata). Returns
+   * attachment ids orphaned by the deletion for file cleanup. */
+  rollbackConversation(id, messageId) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      validateChatId(messageId, 'message.id');
+      const source = this._conversation(id);
+      await this._requireProjects([source.projectId]);
+      const index = this._userMessageIndex(source, messageId);
+      const kept = source.messages.slice(0, index);
+      const removed = source.messages.slice(index);
+      const keptAttachmentIds = this._attachmentIds(kept);
+      const removedAttachmentIds = [...this._attachmentIds(removed)].filter(
+        (attachmentId) => !keptAttachmentIds.has(attachmentId),
+      );
+      return this._transaction(() => {
+        this._deleteMessageRows(removed.map((message) => message.id));
+        this.db
+          .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+          .run(new Date().toISOString(), id);
+        return { conversation: this._conversation(id), removedAttachmentIds };
+      });
+    });
+  }
+
+  /** Long-press 编辑, applied when the edited message is sent: rewrite
+   * this user message in place and drop everything after its reply so
+   * the conversation regrows from here. Nothing is lost:
+   *  - the old reply stays as a switchable version (the caller appends
+   *    the regenerated reply as a new version of the same row), and
+   *  - when later turns exist they are first copied whole into a
+   *    visible 「编辑前」 backup branch conversation.
+   * Returns the edited conversation (history = up to the anchor), the
+   * assistant row to version-append into (null when there was no reply
+   * yet), the backup conversation if one was made, and orphaned
+   * attachment ids for file cleanup. */
+  editUserMessage(id, messageId, payload) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      validateChatId(messageId, 'message.id');
+      const input = validateUserMessageInput({ ...payload, id: messageId });
+      const source = this._conversation(id);
+      await this._requireProjects([source.projectId]);
+      const index = this._userMessageIndex(source, messageId);
+      const anchor = source.messages[index];
+      const reply = source.messages[index + 1];
+      const keptReply =
+        reply && reply.role === 'assistant' && reply.kind !== 'receipt' ? reply : null;
+      const subsequent = source.messages.slice(index + 1 + (keptReply ? 1 : 0));
+      const meaningfulSubsequent = subsequent.some((message) => message.kind !== 'receipt');
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        let backupConversation = null;
+        let backupAttachmentIds = [];
+        if (meaningfulSubsequent) {
+          const backupId = `conversation-${randomUUID()}`;
+          const title = `${source.title} 编辑前`.slice(0, CHAT_LIMITS.title);
+          this._copyConversation(source, {
+            id: backupId,
+            projectId: source.projectId,
+            title,
+            timestamp,
+          });
+          backupConversation = this._conversation(backupId);
+          backupAttachmentIds = [...this._attachmentIds(source.messages)];
+        }
+        // Seed the version group from the old reply before anything
+        // changes, so the pre-edit reply remains switchable.
+        if (keptReply) {
+          const { anchorUserMessageId, group } = this._replyGroupForAssistant(id, keptReply.id);
+          this._persistReplyGroup(anchorUserMessageId, group);
+        }
+        this._deleteMessageRows(subsequent.map((message) => message.id));
+        this.db
+          .prepare(
+            'UPDATE messages SET text = ?, attachments_json = ?, payload_hash = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(
+            input.text,
+            JSON.stringify(input.attachments),
+            hash({ id: messageId, text: input.text, attachments: input.attachments }),
+            timestamp,
+            messageId,
+          );
+        this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, id);
+        const conversation = this._conversation(id);
+        const keptAttachmentIds = this._attachmentIds(conversation.messages);
+        const orphaned = new Set([
+          ...this._attachmentIds(subsequent),
+          ...this._attachmentIds([anchor]),
+        ]);
+        const removedAttachmentIds = [...orphaned].filter(
+          (attachmentId) => !keptAttachmentIds.has(attachmentId),
+        );
+        return {
+          conversation,
+          assistantMessageId: keptReply?.id ?? null,
+          backupConversation,
+          backupAttachmentIds,
+          removedAttachmentIds,
+        };
       });
     });
   }

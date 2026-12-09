@@ -201,3 +201,63 @@ test('模型不支持图片：自动仅发文本并小字提示', async (t) => {
   assert.ok(body.includes('纯文本回复'));
   assert.ok(body.includes('不支持图片'));
 });
+
+test('长按分支/回滚：附件只复制保留部分，回滚清理孤儿附件', async (t) => {
+  const { url } = await fixture(
+    t,
+    gateway(async (value, { onDelta }) => {
+      onDelta('好');
+      return { model: 'fake/m1', content: '好' };
+    }),
+  );
+  const upload = async (name) => {
+    const response = await fetch(
+      `${url}/api/conversations/${ROOT_CONVERSATION_ID}/attachments?name=${encodeURIComponent(name)}`,
+      { method: 'POST', headers: { 'X-M-Aigent': '1', 'Content-Type': 'image/png' }, body: PNG },
+    );
+    assert.equal(response.status, 201);
+    return (await response.json()).attachment;
+  };
+  const send = async (id, text, attachments) => {
+    const response = await fetch(
+      `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ id, text, attachments, toolsEnabled: false }),
+      },
+    );
+    assert.equal(response.status, 201);
+    await response.text();
+  };
+  const kept = await upload('保留.png');
+  const dropped = await upload('删除.png');
+  await send('msg-att-a', '第一问', [kept]);
+  await send('msg-att-b', '第二问', [dropped]);
+
+  // Branch at the first user message: only its attachment follows.
+  const branch = await fetch(
+    `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-att-a/branch`,
+    { method: 'POST', headers, body: '{}' },
+  );
+  assert.equal(branch.status, 201);
+  const branchId = (await branch.json()).conversation.id;
+  assert.equal((await fetch(`${url}/api/attachments/${branchId}/${kept.id}`)).status, 200);
+  assert.equal((await fetch(`${url}/api/attachments/${branchId}/${dropped.id}`)).status, 404);
+
+  // Roll back the second turn: its attachment file is cleaned up,
+  // the kept turn's file stays.
+  const rollback = await fetch(
+    `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/msg-att-b/rollback`,
+    { method: 'POST', headers, body: '{}' },
+  );
+  assert.equal(rollback.status, 200);
+  assert.equal(
+    (await fetch(`${url}/api/attachments/${ROOT_CONVERSATION_ID}/${dropped.id}`)).status,
+    404,
+  );
+  assert.equal(
+    (await fetch(`${url}/api/attachments/${ROOT_CONVERSATION_ID}/${kept.id}`)).status,
+    200,
+  );
+});

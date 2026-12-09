@@ -1,6 +1,6 @@
 {
   "name": "m-aigent",
-  "version": "0.1.7.6",
+  "version": "0.1.8.0",
   "private": true,
   "type": "module",
   "description": "UI-first, portable personal agent workspace",

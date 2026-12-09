@@ -444,6 +444,9 @@ export async function createApp(options = {}) {
     replayed = false,
     statusCode = 201,
     persist,
+    // Extra fields merged into the final done/error event (edit uses
+    // it to hand the client its 「编辑前」 backup branch).
+    doneExtras,
   }) {
     request.setTimeout(0);
     response.setTimeout(0);
@@ -523,6 +526,7 @@ export async function createApp(options = {}) {
         segments: reply.segments,
         toolsFallback: reply.toolsFallback,
         mediaFallback: reply.mediaFallback,
+        ...(doneExtras ? doneExtras() : {}),
       });
     } catch (error) {
       finished = true;
@@ -570,6 +574,7 @@ export async function createApp(options = {}) {
           segments: error?.segments ?? [],
           usage: error?.usage ?? null,
           toolsFallback: error?.toolsFallback === true,
+          ...(doneExtras ? doneExtras() : {}),
         });
       } catch {
         sendEvent('error', { modelError, stopped });
@@ -980,6 +985,80 @@ export async function createApp(options = {}) {
             else await attachmentStore.removeConversation(conversationId);
             sendJson(response, action === 'branch' ? 201 : 200, result);
           }
+        } else if (
+          /^\/api\/conversations\/[^/]+\/messages\/[^/]+\/(branch|rollback)$/.test(pathname)
+        ) {
+          // Long-press user message: 分支 forks a new conversation with
+          // only the messages up to this one (original untouched);
+          // 删除 rolls back to the previous turn, deleting this user
+          // message and everything after it.
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , id, , messageId, action] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, [], action === 'branch' ? '分支消息请求' : '回滚消息请求');
+          if (action === 'branch') {
+            const result = await chatStore.branchConversationAt(id, messageId);
+            await attachmentStore.copyConversationAttachments(
+              id,
+              result.conversation.id,
+              result.attachmentIds,
+            );
+            sendJson(response, 201, { conversation: result.conversation });
+          } else {
+            const result = await chatStore.rollbackConversation(id, messageId);
+            await attachmentStore.removeAttachments(id, result.removedAttachmentIds);
+            sendJson(response, 200, { conversation: result.conversation });
+          }
+        } else if (/^\/api\/conversations\/[^/]+\/messages\/[^/]+\/edit\/stream$/.test(pathname)) {
+          // Long-press 编辑, sent from the composer: rewrite this user
+          // message, drop everything after its reply (old reply kept
+          // as a version, later turns backed up into a branch), then
+          // stream the regenerated reply as a new version.
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , id, , messageId] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          fields(
+            payload,
+            ['text', 'attachments', 'model', 'toolsEnabled', 'permissionMode'],
+            '编辑消息请求',
+          );
+          if (typeof modelGateway.chat !== 'function')
+            throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型。');
+          const edited = await chatStore.editUserMessage(id, messageId, payload);
+          if (edited.backupConversation)
+            await attachmentStore.copyConversationAttachments(
+              id,
+              edited.backupConversation.id,
+              edited.backupAttachmentIds,
+            );
+          await attachmentStore.removeAttachments(id, edited.removedAttachmentIds);
+          const anchorIndex = edited.conversation.messages.findIndex(
+            (message) => message.id === messageId,
+          );
+          await streamModelReply({
+            request,
+            response,
+            conversationId: id,
+            history: await modelHistory(id, edited.conversation.messages.slice(0, anchorIndex + 1)),
+            model:
+              typeof payload.model === 'string' && payload.model
+                ? payload.model
+                : process.env.MAIGENT_MODEL,
+            toolsEnabled: payload.toolsEnabled,
+            permissionMode: payload.permissionMode,
+            initialConversation: edited.conversation,
+            doneExtras: () =>
+              edited.backupConversation ? { backupConversation: edited.backupConversation } : {},
+            persist: (reply) =>
+              edited.assistantMessageId
+                ? chatStore.addAssistantVersion(id, edited.assistantMessageId, reply)
+                : chatStore.appendAssistantMessage(id, {
+                    ...reply,
+                    anchorUserMessageId: messageId,
+                  }),
+          });
         } else if (
           /^\/api\/conversations\/[^/]+\/messages\/[^/]+\/regenerate\/stream$/.test(pathname)
         ) {

@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs';
-import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
@@ -147,6 +147,45 @@ export class AttachmentStore {
   async removeConversation(conversationId) {
     if (!SAFE_ID.test(conversationId)) return;
     await rm(path.join(this.root, conversationId), { recursive: true, force: true });
+  }
+
+  /** Copy only the listed attachments (branch-at-message keeps a
+   * prefix; the dropped tail's files must not follow). */
+  async copyConversationAttachments(sourceId, targetId, ids) {
+    if (!SAFE_ID.test(sourceId) || !SAFE_ID.test(targetId) || !ids?.length) return;
+    const targetDir = this.#dir(targetId);
+    for (const id of ids) {
+      const meta = await this.#meta(sourceId, id);
+      if (!meta) continue;
+      await mkdir(targetDir, { recursive: true, mode: 0o700 });
+      await cp(
+        path.join(this.#dir(sourceId), `${id}${meta.ext}`),
+        path.join(targetDir, `${id}${meta.ext}`),
+        { force: false, errorOnExist: false },
+      ).catch(() => {});
+      await cp(path.join(this.#dir(sourceId), `${id}.json`), path.join(targetDir, `${id}.json`), {
+        force: false,
+        errorOnExist: false,
+      }).catch(() => {});
+    }
+  }
+
+  /** Delete the listed attachment files (rollback/edit orphans). The
+   * caller passes only ids no remaining message references. */
+  async removeAttachments(conversationId, ids) {
+    if (!SAFE_ID.test(conversationId) || !ids?.length) return;
+    const dir = this.#dir(conversationId);
+    let names;
+    try {
+      names = await readdir(dir);
+    } catch {
+      return;
+    }
+    const wanted = new Set(ids);
+    for (const name of names) {
+      const id = name.replace(/\.[^.]+$/, '');
+      if (wanted.has(id)) await rm(path.join(dir, name), { force: true }).catch(() => {});
+    }
   }
 
   /** Branch: copy the whole attachment dir so the branch owns its files. */

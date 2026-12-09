@@ -12,6 +12,9 @@ import { ApiError, type WorkspaceSnapshot } from './runtime';
 import {
   appendMessageStream,
   branchConversation as branchConversationRequest,
+  branchConversationAtMessage as branchAtMessageRequest,
+  editMessageStream,
+  rollbackConversationMessage as rollbackMessageRequest,
   buildLegacyImport,
   createConversation,
   deleteConversation as deleteConversationRequest,
@@ -57,6 +60,10 @@ export interface StreamingState {
   toolSteps: StreamingToolStep[];
   approvals: PendingApproval[];
   toolsFallback?: string;
+  /** When set, this stream is a rewrite of that assistant message:
+   * the UI covers the old reply in place instead of appending a
+   * second streaming message below it. */
+  regeneratingMessageId?: string;
   /** Occurrence order of text / tool steps / approval cards, so they
    * render interleaved ([approval] text [approval] text) instead of
    * approvals stacked together with all text after them. */
@@ -216,7 +223,11 @@ export function useConversations({
   );
 
   const apply = useCallback(
-    (conversations: ServerConversation[], snapshotStartedAt?: string) => {
+    (
+      conversations: ServerConversation[],
+      snapshotStartedAt?: string,
+      authoritativeIds?: ReadonlySet<string>,
+    ) => {
       const remaining = outboxRef.current.filter(
         (pending) =>
           !conversations.some(
@@ -233,7 +244,13 @@ export function useConversations({
       }
       if (alive.current)
         update((current) =>
-          mergeConversations(current, conversations, outboxRef.current, snapshotStartedAt),
+          mergeConversations(
+            current,
+            conversations,
+            outboxRef.current,
+            snapshotStartedAt,
+            authoritativeIds,
+          ),
         );
     },
     [remember, update],
@@ -967,7 +984,10 @@ export function useConversations({
       streamControllers.current.set(key, { controller, conversationId });
       if (alive.current) {
         setRegenerating((current) => new Set(current).add(conversationId));
-        setStreaming((current) => ({ ...current, [conversationId]: emptyStreaming() }));
+        setStreaming((current) => ({
+          ...current,
+          [conversationId]: { ...emptyStreaming(), regeneratingMessageId: messageId },
+        }));
       }
       try {
         const stream = streamHandlers(conversationId, controller.signal);
@@ -1033,6 +1053,137 @@ export function useConversations({
       }
     },
     [apply],
+  );
+
+  // Long-press 分支: fork at this user message (branch keeps only up
+  // to it, original untouched) and switch into the branch.
+  const branchAtMessage = useCallback(
+    async (conversationId: string, messageId: string) => {
+      try {
+        const conversation = await branchAtMessageRequest(conversationId, messageId);
+        apply([conversation]);
+        update((current) => ({
+          ...current,
+          activeProjectId: conversation.projectId,
+          activeConversationId: conversation.id,
+          projects: current.projects.map((project) =>
+            project.id === conversation.projectId
+              ? { ...project, lastConversationId: conversation.id }
+              : project,
+          ),
+        }));
+        context.current.notify('已从这条消息分支，分支只保留到这条为止。');
+        return true;
+      } catch (failure) {
+        if (alive.current) context.current.notify(`分支失败：${(failure as Error).message}`);
+        return false;
+      }
+    },
+    [apply, update],
+  );
+
+  // Long-press 删除: roll back to the previous turn. The truncated
+  // server copy is authoritative so deleted messages cannot be
+  // resurrected by the merge overlap protection.
+  const rollbackMessage = useCallback(
+    async (conversationId: string, messageId: string) => {
+      try {
+        const conversation = await rollbackMessageRequest(conversationId, messageId);
+        apply([conversation], undefined, new Set([conversationId]));
+        context.current.notify('已回退到上一轮对话。');
+        return true;
+      } catch (failure) {
+        if (alive.current) context.current.notify(`删除失败：${(failure as Error).message}`);
+        return false;
+      }
+    },
+    [apply],
+  );
+
+  // Long-press 编辑 (sent from the composer): rewrite the user
+  // message, truncate after its reply, stream the new reply as a
+  // version. Mirrors regenerate's streaming bookkeeping.
+  const editMessage = useCallback(
+    async (
+      conversationId: string,
+      messageId: string,
+      text: string,
+      attachments: import('./domain/types').MessageAttachment[],
+      model?: string,
+      permissionMode?: PermissionMode,
+    ) => {
+      const key = `edit:${messageId}`;
+      if (inflight.current.has(key)) return false;
+      inflight.current.add(key);
+      const controller = new AbortController();
+      streamControllers.current.set(key, { controller, conversationId });
+      if (alive.current) {
+        setRegenerating((current) => new Set(current).add(conversationId));
+        setStreaming((current) => ({ ...current, [conversationId]: emptyStreaming() }));
+      }
+      try {
+        const stream = streamHandlers(conversationId, controller.signal);
+        let result;
+        try {
+          result = await editMessageStream(
+            conversationId,
+            messageId,
+            {
+              text,
+              attachments,
+              ...(model ? { model } : {}),
+              ...(permissionMode !== undefined ? { permissionMode } : {}),
+            },
+            stream.handlers,
+          );
+        } catch (failure) {
+          stream.smoother.cancel();
+          throw failure;
+        }
+        await stream.smoother.finish();
+        apply(
+          [result.conversation, ...(result.backupConversation ? [result.backupConversation] : [])],
+          undefined,
+          new Set([conversationId]),
+        );
+        recordUsage(conversationId, result);
+        if (result.backupConversation && alive.current)
+          context.current.notify('编辑前的后续对话已保留在「编辑前」分支会话里。');
+        if (result.modelError && !result.stopped && alive.current)
+          context.current.notify(`模型调用失败：${result.modelError.message}`);
+        else if (result.stopped && alive.current) context.current.notify('已停止生成。');
+        return true;
+      } catch (failure) {
+        const stopped =
+          controller.signal.aborted ||
+          (failure instanceof ApiError && failure.code === 'MODEL_STREAM_STOPPED');
+        if (stopped) {
+          try {
+            apply([await getConversation(conversationId)], undefined, new Set([conversationId]));
+          } catch {}
+          if (alive.current) context.current.notify('已停止生成。');
+          return true;
+        }
+        if (alive.current) context.current.notify(`编辑失败：${(failure as Error).message}`);
+        return false;
+      } finally {
+        inflight.current.delete(key);
+        streamControllers.current.delete(key);
+        if (alive.current) {
+          setRegenerating((current) => {
+            const next = new Set(current);
+            next.delete(conversationId);
+            return next;
+          });
+          setStreaming((current) => {
+            const next = { ...current };
+            delete next[conversationId];
+            return next;
+          });
+        }
+      }
+    },
+    [apply, streamHandlers, recordUsage],
   );
 
   const migrate = useCallback(async () => {
@@ -1105,6 +1256,9 @@ export function useConversations({
     regenerate,
     regenerating,
     selectVersion,
+    branchAtMessage,
+    rollbackMessage,
+    editMessage,
     streaming,
     usageStats,
     stopStreaming,

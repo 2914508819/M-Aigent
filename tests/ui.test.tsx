@@ -196,6 +196,7 @@ let failMessageRequest = false;
 let failConversationCreate = false;
 let failModelReply = false;
 let deferredMessageResponse: ReturnType<typeof deferResponse> | null = null;
+let deferredRegenerateResponse: ReturnType<typeof deferResponse> | null = null;
 let postCount = 0;
 let inspectCount = 0;
 let fetchRequests: { url: string; method: string }[] = [];
@@ -370,7 +371,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.6' },
+      app: { name: 'M-Aigent', version: '0.1.8.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -423,7 +424,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.6', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.8.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -623,6 +624,90 @@ globalThis.fetch = async (input, options) => {
     });
   }
 
+  const messageActionPath = path.match(
+    /^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/(branch|rollback|edit\/stream)$/,
+  );
+  if (messageActionPath && method === 'POST') {
+    const conversation = serverConversations.get(decodeURIComponent(messageActionPath[1]));
+    const messageId = decodeURIComponent(messageActionPath[2]);
+    const action = messageActionPath[3];
+    const body = JSON.parse(String(options?.body));
+    if (!conversation) return json({ error: '对话未登记' }, 404);
+    const index = conversation.messages.findIndex(({ id }) => id === messageId);
+    if (index < 0 || conversation.messages[index].role !== 'user')
+      return json({ error: '未找到该用户消息' }, 404);
+    if (action === 'branch') {
+      const copy = structuredClone(conversation);
+      copy.id = `conversation-branch-${Math.random().toString(36).slice(2)}`;
+      copy.title = `${conversation.title} 分支`;
+      delete copy.pinned;
+      copy.messages = copy.messages.slice(0, index + 1).map((message: any) => ({
+        ...message,
+        id: `message-${Math.random().toString(36).slice(2)}`,
+      }));
+      serverConversations.set(copy.id, copy);
+      return json({ conversation: copy }, 201);
+    }
+    if (action === 'rollback') {
+      conversation.messages = conversation.messages.slice(0, index);
+      conversation.updatedAt = new Date().toISOString();
+      return json({ conversation });
+    }
+    // edit/stream: rewrite anchor, drop after its reply, new version.
+    const reply: any = conversation.messages[index + 1];
+    const keptReply = reply?.role === 'assistant' && reply.kind !== 'receipt' ? reply : null;
+    const subsequent = conversation.messages.slice(index + 1 + (keptReply ? 1 : 0));
+    let backupConversation;
+    if (subsequent.some((message: any) => message.kind !== 'receipt')) {
+      backupConversation = structuredClone(conversation);
+      backupConversation.id = `conversation-backup-${Math.random().toString(36).slice(2)}`;
+      backupConversation.title = `${conversation.title} 编辑前`;
+      delete backupConversation.pinned;
+      backupConversation.messages = backupConversation.messages.map((message: any) => ({
+        ...message,
+        id: `message-${Math.random().toString(36).slice(2)}`,
+      }));
+      serverConversations.set(backupConversation.id, backupConversation);
+    }
+    conversation.messages[index].text = body.text;
+    conversation.messages[index].attachments = body.attachments ?? [];
+    conversation.messages = conversation.messages.slice(0, index + 1 + (keptReply ? 1 : 0));
+    const now = new Date().toISOString();
+    if (keptReply) {
+      if (!replyVersions.has(keptReply.id))
+        replyVersions.set(keptReply.id, [{ text: keptReply.text, status: keptReply.status }]);
+      const versions = replyVersions.get(keptReply.id)!;
+      versions.push({ text: '编辑后回复', status: 'completed' });
+      keptReply.text = '编辑后回复';
+      keptReply.status = 'completed';
+      keptReply.versionIndex = versions.length - 1;
+      keptReply.versionCount = versions.length;
+    } else {
+      conversation.messages.push({
+        id: `assistant-${Math.random().toString(36).slice(2)}`,
+        role: 'assistant',
+        text: '编辑后回复',
+        status: 'completed',
+        kind: 'message',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    conversation.updatedAt = now;
+    const events = [
+      `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
+      `event: delta\ndata: ${JSON.stringify({ text: '编辑后回复' })}\n\n`,
+      `event: done\ndata: ${JSON.stringify({
+        conversation,
+        replayed: false,
+        ...(backupConversation ? { backupConversation } : {}),
+      })}\n\n`,
+    ];
+    return new Response(events.join(''), {
+      status: 201,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    });
+  }
   const versionPath = path.match(
     /^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/(regenerate\/stream|version)$/,
   );
@@ -646,6 +731,38 @@ globalThis.fetch = async (input, options) => {
       return json({ conversation });
     }
     regeneratePosts.push({ conversationId: conversation.id, messageId, ...structuredClone(body) });
+    if (deferredRegenerateResponse) {
+      const gate = deferredRegenerateResponse;
+      const encoder = new TextEncoder();
+      const bodyStream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
+            ),
+          );
+          await gate.promise;
+          const version = { text: `重新生成的回复 ${versions.length + 1}`, status: 'completed' };
+          versions.push(version);
+          assistant.text = version.text;
+          assistant.status = version.status;
+          assistant.kind = 'message';
+          assistant.versionIndex = versions.length - 1;
+          assistant.versionCount = versions.length;
+          controller.enqueue(
+            encoder.encode(
+              `event: delta\ndata: ${JSON.stringify({ text: version.text })}\n\n` +
+                `event: done\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 201,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }
     const version = failModelReply
       ? {
           text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
@@ -834,6 +951,7 @@ beforeEach(() => {
   failConversationCreate = false;
   failModelReply = false;
   deferredMessageResponse = null;
+  deferredRegenerateResponse = null;
   postCount = 0;
   inspectCount = 0;
   fetchRequests = [];
@@ -863,6 +981,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => deferredMessageResponse?.resolve());
+  await act(async () => deferredRegenerateResponse?.resolve());
   cleanup();
 });
 
@@ -2806,7 +2925,7 @@ test('会话菜单四功能：置顶、重命名、分支、删除', async () =>
   );
   // Branch: copies history into a new active conversation.
   menu = await openMenu('改名后的会话');
-  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^分支/ }));
   await waitFor(() => assert.notEqual(state().activeConversationId, ROOT_CONVERSATION));
   const branchId = state().activeConversationId;
   assert.equal(serverConversations.get(branchId)?.title, '改名后的会话 分支');
@@ -2814,7 +2933,7 @@ test('会话菜单四功能：置顶、重命名、分支、删除', async () =>
   assert.ok(screen.getByText('菜单测试消息', { exact: true, selector: '.message-content p' }));
   // Delete the branch with confirmation; falls back to a remaining chat.
   menu = await openMenu('改名后的会话 分支');
-  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^删除/ }));
   const dialog = screen.getByRole('dialog', { name: '删除这段会话？' });
   await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
   await waitFor(() => assert.equal(serverConversations.has(branchId), false));
@@ -2847,7 +2966,7 @@ test('项目菜单四功能：置顶、重命名、分支、删除，默认项�
       true,
     );
   assert.equal(
-    (within(rootMenu).getByRole('menuitem', { name: /分支/ }) as HTMLButtonElement).disabled,
+    (within(rootMenu).getByRole('menuitem', { name: /^分支/ }) as HTMLButtonElement).disabled,
     false,
   );
   await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
@@ -2878,7 +2997,7 @@ test('项目菜单四功能：置顶、重命名、分支、删除，默认项�
   );
   // Branch copies the project and its conversations, and switches to it.
   menu = await openMenu('改名项目');
-  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^分支/ }));
   await waitFor(() => assert.notEqual(state().activeProjectId, projectId));
   const branchProjectId = state().activeProjectId;
   assert.equal(serverProjects.find((item) => item.id === branchProjectId)?.name, '改名项目 分支');
@@ -2889,7 +3008,7 @@ test('项目菜单四功能：置顶、重命名、分支、删除，默认项�
   );
   // Delete the branch project; falls back to a usable project.
   menu = await openMenu('改名项目 分支');
-  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^删除/ }));
   const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
   await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
   await waitFor(() =>
@@ -2924,7 +3043,7 @@ test('幽灵项目（服务端已删、本地缓存残留）删除成功，不�
     within(sidebar).getByRole('button', { name: '项目菜单：测试项目', exact: true }),
   );
   const menu = screen.getByRole('menu', { name: '项目菜单：测试项目' });
-  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^删除/ }));
   const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
   await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
   await waitFor(() =>
@@ -2961,10 +3080,10 @@ test('本地演示项目菜单四功能走本地操作', async () => {
     assert.equal(state().projects.find((item: any) => item.id === 'daily-ideas')?.name, '灵感本'),
   );
   menu = await openMenu('灵感本');
-  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^分支/ }));
   await waitFor(() => assert.ok(state().projects.some((item: any) => item.name === '灵感本 分支')));
   menu = await openMenu('灵感本 分支');
-  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^删除/ }));
   const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
   await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
   await waitFor(() =>
@@ -3037,7 +3156,7 @@ test('侧边抽屉删除当前项目后抽屉不关闭，自动切默认项目',
     within(sidebar).getByRole('button', { name: '项目菜单：测试项目', exact: true }),
   );
   const menu = screen.getByRole('menu', { name: '项目菜单：测试项目' });
-  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  await user.click(within(menu).getByRole('menuitem', { name: /^删除/ }));
   const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
   await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
   await waitFor(() =>
@@ -3852,4 +3971,144 @@ test('发送一次就发（防失焦移位）；暂停先弹窗确认', async ()
   await user.click(screen.getByRole('button', { name: '停止生成' }));
   await user.click(screen.getByRole('button', { name: '暂停', exact: true }));
   assert.equal(stops, 1, '确认后才暂停');
+});
+
+function seedThreeTurns() {
+  const now = new Date().toISOString();
+  const chat = conversationRecord(ROOT_CONVERSATION);
+  chat.messages = [
+    ['u1', 'user', '第一问'],
+    ['a1', 'assistant', '回复一'],
+    ['u2', 'user', '第二问'],
+    ['a2', 'assistant', '回复二'],
+    ['u3', 'user', '第三问'],
+    ['a3', 'assistant', '回复三'],
+  ].map(([id, role, text]) => ({
+    id,
+    role,
+    text,
+    status: 'completed',
+    kind: 'message',
+    createdAt: now,
+    updatedAt: now,
+  }));
+  serverConversations.set(ROOT_CONVERSATION, chat);
+  return chat;
+}
+
+test('长按菜单分支：确认后切到只保留到该消息的分支会话', async () => {
+  seedThreeTurns();
+  const user = await start();
+  assert.ok(screen.getByText('第三问', { exact: true }));
+  const menuButtons = screen.getAllByRole('button', { name: '消息菜单', exact: true });
+  assert.equal(menuButtons.length, 3);
+  await user.click(menuButtons[1]);
+  const menu = screen.getByRole('menu', { name: '消息菜单' });
+  await user.click(within(menu).getByRole('menuitem', { name: /^分支/ }));
+  const dialog = screen.getByRole('alertdialog', { name: '确认分支' });
+  assert.match(dialog.textContent ?? '', /原会话不受影响/);
+  await user.click(within(dialog).getByRole('button', { name: '分支', exact: true }));
+  await waitFor(() => assert.notEqual(state().activeConversationId, ROOT_CONVERSATION));
+  assert.ok(screen.getByText('第二问', { exact: true }));
+  assert.equal(screen.queryByText('第三问', { exact: true }), null);
+  assert.equal(screen.queryByText('回复二', { exact: true }), null);
+  // Original still holds all three turns server-side.
+  assert.equal(serverConversations.get(ROOT_CONVERSATION)?.messages.length, 6);
+});
+
+test('长按菜单删除：确认后回退到上一轮，后续消息不复活', async () => {
+  seedThreeTurns();
+  const user = await start();
+  const menuButtons = screen.getAllByRole('button', { name: '消息菜单', exact: true });
+  await user.click(menuButtons[1]);
+  await user.click(
+    within(screen.getByRole('menu', { name: '消息菜单' })).getByRole('menuitem', { name: /^删除/ }),
+  );
+  const dialog = screen.getByRole('alertdialog', { name: '确认删除' });
+  assert.match(dialog.textContent ?? '', /回退到上一轮/);
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByText('第二问', { exact: true }), null));
+  assert.ok(screen.getByText('回复一', { exact: true }));
+  assert.equal(screen.queryByText('第三问', { exact: true }), null);
+  assert.deepEqual(
+    serverConversations.get(ROOT_CONVERSATION)?.messages.map((m: any) => m.text),
+    ['第一问', '回复一'],
+  );
+});
+
+test('长按菜单编辑：回填输入框，发送后截断重生成，旧回复留版本', async () => {
+  seedThreeTurns();
+  const user = await start();
+  const menuButtons = screen.getAllByRole('button', { name: '消息菜单', exact: true });
+  await user.click(menuButtons[1]);
+  await user.click(
+    within(screen.getByRole('menu', { name: '消息菜单' })).getByRole('menuitem', { name: /^编辑/ }),
+  );
+  const dialog = screen.getByRole('alertdialog', { name: '确认编辑' });
+  assert.match(dialog.textContent ?? '', /编辑前/);
+  await user.click(within(dialog).getByRole('button', { name: '开始编辑', exact: true }));
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.value, '第二问', '原消息回填输入框');
+  assert.ok(screen.getByText(/正在编辑这条消息/));
+  // Nothing truncated until the edited message is actually sent.
+  assert.ok(screen.getByText('第三问', { exact: true }));
+  await user.clear(textbox);
+  await user.type(textbox, '第二问改');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  assert.ok(await screen.findByText('编辑后回复', { exact: true }));
+  assert.ok(screen.getByText('第二问改', { exact: true }));
+  assert.equal(screen.queryByText('第三问', { exact: true }), null);
+  assert.ok(screen.getByText('2/2', { exact: true }), '旧回复保留为可切换版本');
+  assert.equal(screen.queryByText(/正在编辑这条消息/), null);
+  // Later turns preserved in the 编辑前 backup branch.
+  assert.ok([...serverConversations.values()].some((chat: any) => /编辑前$/.test(chat.title)));
+});
+
+test('重写原地覆盖：旧回复立即消失显示正在思考，<2/2> 可切回 1/2 看旧版', async () => {
+  const now = new Date().toISOString();
+  const chat = conversationRecord(ROOT_CONVERSATION);
+  chat.messages = [
+    {
+      id: 'u-rw',
+      role: 'user',
+      text: '讲个笑话',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'a-rw',
+      role: 'assistant',
+      text: '第一版笑话',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  serverConversations.set(ROOT_CONVERSATION, chat);
+  const gate = deferResponse();
+  deferredRegenerateResponse = gate;
+  const user = await start();
+  assert.ok(screen.getByText('第一版笑话', { exact: true }));
+  await user.click(screen.getByRole('button', { name: '重写这条回复', exact: true }));
+  // Old reply covered immediately, in place, with <2/2> already shown
+  // and no second streaming article stacked below.
+  assert.ok(await screen.findByText('2/2', { exact: true }));
+  assert.equal(screen.queryByText('第一版笑话', { exact: true }), null);
+  assert.ok(screen.getByText(/正在思考/));
+  assert.equal(document.querySelectorAll('.message-streaming').length, 0);
+  // Peek at the old version mid-generation, then back to the new one.
+  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
+  assert.ok(await screen.findByText('1/2', { exact: true }));
+  assert.ok(screen.getByText('第一版笑话', { exact: true }));
+  await user.click(screen.getByRole('button', { name: '下一个版本', exact: true }));
+  assert.ok(await screen.findByText('2/2', { exact: true }));
+  assert.equal(screen.queryByText('第一版笑话', { exact: true }), null);
+  // Generation lands in the same spot as the new current version.
+  await act(async () => gate.resolve());
+  assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
+  assert.ok(screen.getByText('2/2', { exact: true }));
+  assert.equal(document.querySelectorAll('.user-message-text').length, 1);
 });

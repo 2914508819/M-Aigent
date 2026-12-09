@@ -1,4 +1,13 @@
-import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -14,6 +23,10 @@ import {
   Folder,
   Gauge,
   Database,
+  GitBranch,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
   Square,
   Paperclip,
   Plus,
@@ -607,6 +620,9 @@ export function ChatPage({
   retryMessage,
   regenerateMessage,
   selectMessageVersion,
+  branchMessage,
+  rollbackMessage,
+  editMessage,
   openMigration,
   openStatus,
   enterBehavior = 'auto',
@@ -633,6 +649,16 @@ export function ChatPage({
   retryMessage: (id: string) => void;
   regenerateMessage?: (messageId: string, model?: string, permissionMode?: PermissionMode) => void;
   selectMessageVersion?: (messageId: string, index: number) => void;
+  // Long-press user message menu: 分支 / 编辑 / 删除（回退）.
+  branchMessage?: (messageId: string) => Promise<boolean>;
+  rollbackMessage?: (messageId: string) => Promise<boolean>;
+  editMessage?: (
+    messageId: string,
+    text: string,
+    attachments: MessageAttachment[],
+    model?: string,
+    permissionMode?: PermissionMode,
+  ) => Promise<boolean>;
   openMigration: () => void;
   openStatus: () => void;
   enterBehavior?: EnterBehavior;
@@ -754,6 +780,46 @@ export function ChatPage({
   useEffect(() => {
     if (!sending) setConfirmStop(false);
   }, [sending]);
+  // Long-press (touch) / right-click / hover-button menu on a user
+  // message: 分支 / 编辑 / 删除（回退到上一轮）. Each asks first with
+  // the impact spelled out; 编辑 refills the composer and only
+  // truncates when the edited message is actually sent.
+  const [messageMenu, setMessageMenu] = useState<{
+    message: ChatMessage;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [confirmMessageAction, setConfirmMessageAction] = useState<{
+    action: 'branch' | 'edit' | 'delete';
+    message: ChatMessage;
+  } | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  // Rewrite covers the old reply in place: while generating, the
+  // switcher already shows <2/2> and < lets the user peek at the old
+  // version (1/2) without stopping generation; > returns to the
+  // in-progress new version.
+  const [regenViewOld, setRegenViewOld] = useState(false);
+  useEffect(() => {
+    setRegenViewOld(false);
+  }, [streaming?.regeneratingMessageId]);
+  const [messageActionBusy, setMessageActionBusy] = useState(false);
+  const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setMessageMenu(null);
+    setConfirmMessageAction(null);
+    setEditingMessageId(null);
+  }, [conversation.id]);
+  useEffect(() => {
+    if (!messageMenu && !confirmMessageAction) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMessageMenu(null);
+        setConfirmMessageAction(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [messageMenu, confirmMessageAction]);
   // Scroll bookkeeping that tells a real user scroll-up apart from the
   // layout shifts that used to release the pin by accident: the soft
   // keyboard opening shrinks clientHeight (distance to bottom grows
@@ -914,6 +980,31 @@ export function ChatPage({
     event?.preventDefault();
     pinnedToBottom.current = true;
     setShowJumpToBottom(false);
+    // Editing a past user message: sending rewrites it, truncates
+    // everything after its reply and regenerates from there.
+    if (editingMessageId && editMessage) {
+      if (sendLock.current || sending || !writable || (!draft.trim() && attachments.length === 0))
+        return;
+      sendLock.current = true;
+      try {
+        const ok = await editMessage(
+          editingMessageId,
+          draft.trim(),
+          attachments.map((item) => item.ref),
+          selectedModel || undefined,
+          permissionMode,
+        );
+        if (ok) {
+          setEditingMessageId(null);
+          setDraft('');
+          setAttachments([]);
+          textarea.current?.focus();
+        }
+      } finally {
+        sendLock.current = false;
+      }
+      return;
+    }
     if (
       await deliver(
         draft,
@@ -923,6 +1014,65 @@ export function ChatPage({
       setDraft('');
       setAttachments([]);
       textarea.current?.focus();
+    }
+  }
+  const messageMenuEnabled = (message: ChatMessage) =>
+    message.role === 'user' &&
+    message.status === 'completed' &&
+    conversation.storage === 'server' &&
+    writable &&
+    !sending;
+  const openMessageMenu = (message: ChatMessage, anchor: HTMLElement) => {
+    if (!messageMenuEnabled(message)) return;
+    const rect = anchor.getBoundingClientRect();
+    const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+    const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+    const menuWidth = 240;
+    const menuHeight = 176;
+    setMessageMenu({
+      message,
+      left: Math.max(12, Math.min(rect.right - menuWidth, viewportWidth - menuWidth - 12)),
+      top:
+        rect.bottom + menuHeight + 12 <= viewportHeight
+          ? rect.bottom + 6
+          : Math.max(12, rect.top - menuHeight - 6),
+    });
+  };
+  const startLongPress = (message: ChatMessage, event: ReactPointerEvent<HTMLElement>) => {
+    if (!messageMenuEnabled(message) || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest('button, a, video, audio')) return;
+    const anchor = event.currentTarget;
+    cancelLongPress();
+    longPressTimer.current = setTimeout(() => openMessageMenu(message, anchor), 500);
+  };
+  const cancelLongPress = () => {
+    if (longPressTimer.current) clearTimeout(longPressTimer.current);
+    longPressTimer.current = null;
+  };
+  async function runMessageAction() {
+    if (!confirmMessageAction || messageActionBusy) return;
+    const { action, message } = confirmMessageAction;
+    if (action === 'edit') {
+      setConfirmMessageAction(null);
+      setEditingMessageId(message.id);
+      setDraft(message.text);
+      setAttachments(
+        (message.attachments ?? [])
+          .filter((entry): entry is AttachmentRef => typeof entry === 'object' && entry !== null)
+          .map((ref) => ({ ref })),
+      );
+      textarea.current?.focus();
+      return;
+    }
+    setMessageActionBusy(true);
+    try {
+      const ok =
+        action === 'branch'
+          ? await branchMessage?.(message.id)
+          : await rollbackMessage?.(message.id);
+      if (ok) setConfirmMessageAction(null);
+    } finally {
+      setMessageActionBusy(false);
     }
   }
   // Retry/regenerate never sends a new user turn: it streams a new
@@ -994,6 +1144,90 @@ export function ChatPage({
   const ttftAvgMs =
     usageStats && usageStats.ttftCount > 0 ? usageStats.ttftTotalMs / usageStats.ttftCount : null;
 
+  // Streaming reply body (reasoning fold + interleaved timeline),
+  // shared by the bottom streaming article for a fresh send and by
+  // the in-place rewrite cover over the old reply.
+  const streamingStatus =
+    streaming?.text || streaming?.toolSteps?.length || streaming?.approvals?.length
+      ? '正在回复'
+      : '正在思考';
+  const renderStreamingBody = () => (
+    <>
+      {streaming?.reasoning ? (
+        <details className="turn-process" data-state="reasoning">
+          <summary aria-expanded="false">{streaming.text ? '思考过程' : '正在思考…'}</summary>
+          <p className="streaming-reasoning">{streaming.reasoning}</p>
+        </details>
+      ) : null}
+      {(() => {
+        // Render in occurrence order: [approval] text [approval]
+        // text. Approvals still waiting must not let later text jump
+        // above them, and text already shown stays above the next
+        // approval card.
+        const timeline = streaming?.timeline?.length
+          ? streaming.timeline
+          : [
+              ...(streaming?.toolSteps ?? []).map((step) => ({
+                kind: 'tool' as const,
+                callId: step.callId,
+              })),
+              ...(streaming?.approvals ?? []).map((approval) => ({
+                kind: 'approval' as const,
+                approvalId: approval.approvalId,
+              })),
+              ...(streaming?.toolsFallback
+                ? [{ kind: 'note' as const, text: streaming.toolsFallback }]
+                : []),
+              ...(streaming?.text ? [{ kind: 'text' as const, text: streaming.text }] : []),
+            ];
+        const nodes: React.ReactNode[] = [];
+        let toolRun: DisplayToolStep[] = [];
+        const flushTools = (key: string) => {
+          if (!toolRun.length) return;
+          nodes.push(<ToolStepsDetails key={key} steps={toolRun} live />);
+          toolRun = [];
+        };
+        timeline.forEach((item, index) => {
+          if (item.kind === 'tool') {
+            const step = streaming?.toolSteps.find((entry) => entry.callId === item.callId);
+            if (step) toolRun.push(step);
+            return;
+          }
+          flushTools(`tools-${index}`);
+          if (item.kind === 'approval') {
+            const approval = streaming?.approvals.find(
+              (entry) => entry.approvalId === item.approvalId,
+            );
+            if (approval)
+              nodes.push(
+                <ApprovalCard
+                  key={approval.approvalId}
+                  approval={approval}
+                  onDecide={(approvalId, decision) => decideApproval?.(approvalId, decision)}
+                />,
+              );
+          } else if (item.kind === 'note') {
+            nodes.push(
+              <p key={`note-${index}`} className="tools-fallback-note" role="status">
+                {item.text}
+              </p>,
+            );
+          } else if (item.text) {
+            nodes.push(
+              <StreamingText
+                key={`text-${index}`}
+                text={item.text}
+                conversationId={conversation.id}
+              />,
+            );
+          }
+        });
+        flushTools('tools-end');
+        return nodes;
+      })()}
+    </>
+  );
+
   return (
     <div className="chat-layout">
       <section className="conversation-panel" aria-label="项目对话" ref={panelRef}>
@@ -1020,10 +1254,55 @@ export function ChatPage({
             {conversation.messages.map((message) => {
               const failedAssistant = message.role === 'assistant' && message.status === 'failed';
               const receipt = message.role === 'assistant' && message.kind === 'receipt';
+              // Rewrite in place: the old reply is covered immediately
+              // by the generating new version (<2/2>), peekable back
+              // to the old one (<1/2>) while generation continues.
+              const isRegenerating = sending && streaming?.regeneratingMessageId === message.id;
+              const regenCover = isRegenerating && !regenViewOld;
+              const regenTotal = (message.versionCount ?? 1) + 1;
+              const regenSwitcher = isRegenerating ? (
+                <span className="version-switcher" aria-label="回复版本">
+                  <button
+                    type="button"
+                    aria-label="上一个版本"
+                    disabled={regenViewOld}
+                    onClick={() => setRegenViewOld(true)}
+                  >
+                    <ChevronLeft size={13} />
+                  </button>
+                  <span className="version-position">
+                    {regenViewOld ? (message.versionIndex ?? 0) + 1 : regenTotal}/{regenTotal}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="下一个版本"
+                    disabled={!regenViewOld}
+                    onClick={() => setRegenViewOld(false)}
+                  >
+                    <ChevronRight size={13} />
+                  </button>
+                </span>
+              ) : null;
               return (
                 <article
                   key={message.id}
-                  className={`message message-${message.role}${failedAssistant ? ' message-failed' : ''}${receipt ? ' message-receipt' : ''}`}
+                  className={`message message-${message.role}${failedAssistant ? ' message-failed' : ''}${receipt ? ' message-receipt' : ''}${editingMessageId === message.id ? ' message-editing' : ''}`}
+                  onPointerDown={
+                    message.role === 'user' ? (event) => startLongPress(message, event) : undefined
+                  }
+                  onPointerUp={message.role === 'user' ? cancelLongPress : undefined}
+                  onPointerLeave={message.role === 'user' ? cancelLongPress : undefined}
+                  onPointerCancel={message.role === 'user' ? cancelLongPress : undefined}
+                  onContextMenu={
+                    message.role === 'user'
+                      ? (event) => {
+                          if (!messageMenuEnabled(message)) return;
+                          event.preventDefault();
+                          cancelLongPress();
+                          openMessageMenu(message, event.currentTarget);
+                        }
+                      : undefined
+                  }
                 >
                   {message.role === 'assistant' && !receipt && (
                     <span className="message-avatar assistant-avatar" aria-hidden="true">
@@ -1031,29 +1310,43 @@ export function ChatPage({
                     </span>
                   )}
                   <div className="message-content">
-                    {message.role === 'assistant' && !receipt && !failedAssistant && (
-                      <div className="message-author">
-                        M·Aigent
-                        {message.kind === 'legacy' && <Badge>旧版记录</Badge>}
-                        {messageTime(message) && (
-                          <time className="message-time">{messageTime(message)}</time>
-                        )}
-                      </div>
-                    )}
+                    {message.role === 'assistant' &&
+                      !receipt &&
+                      (!failedAssistant || isRegenerating) && (
+                        <div className="message-author">
+                          M·Aigent
+                          {regenCover && (
+                            <span className="streaming-status">
+                              {streamingStatus}
+                              <span className="streaming-dots" aria-hidden="true" />
+                            </span>
+                          )}
+                          {message.kind === 'legacy' && <Badge>旧版记录</Badge>}
+                          {messageTime(message) && (
+                            <time className="message-time">{messageTime(message)}</time>
+                          )}
+                        </div>
+                      )}
                     {message.role === 'assistant' &&
                     !receipt &&
+                    !regenCover &&
                     !message.segments?.length &&
                     message.toolSteps?.length ? (
                       <ToolStepsDetails steps={message.toolSteps as ToolStepSummary[]} />
                     ) : null}
-                    {message.role === 'assistant' && !receipt && message.segments?.length ? (
+                    {message.role === 'assistant' &&
+                    !receipt &&
+                    !regenCover &&
+                    message.segments?.length ? (
                       <HistorySegments
                         segments={message.segments}
                         conversationId={conversation.id}
                         includeText={!failedAssistant}
                       />
                     ) : null}
-                    {failedAssistant ? (
+                    {regenCover ? (
+                      renderStreamingBody()
+                    ) : failedAssistant ? (
                       <div className="message-error" role="alert">
                         <AlertTriangle size={16} aria-hidden="true" />
                         <div className="message-error-text">
@@ -1090,127 +1383,137 @@ export function ChatPage({
                     ) : (
                       message.text && <p className="user-message-text">{message.text}</p>
                     )}
-                    {message.attachments?.map((entry, attachmentIndex) =>
-                      typeof entry === 'string' ? (
-                        <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
-                          <Paperclip size={13} />
-                          {entry}
-                          <small>仅名称</small>
-                        </div>
-                      ) : entry.kind === 'image' ? (
-                        <a
-                          key={entry.id}
-                          className="message-attachment-image"
-                          href={attachmentUrl(conversation.id, entry.id)}
-                          target="_blank"
-                          rel="noreferrer"
-                          aria-label={`查看图片 ${entry.name}`}
-                        >
-                          <img
+                    {!regenCover &&
+                      message.attachments?.map((entry, attachmentIndex) =>
+                        typeof entry === 'string' ? (
+                          <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
+                            <Paperclip size={13} />
+                            {entry}
+                            <small>仅名称</small>
+                          </div>
+                        ) : entry.kind === 'image' ? (
+                          <a
+                            key={entry.id}
+                            className="message-attachment-image"
+                            href={attachmentUrl(conversation.id, entry.id)}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label={`查看图片 ${entry.name}`}
+                          >
+                            <img
+                              src={attachmentUrl(conversation.id, entry.id)}
+                              alt={entry.name}
+                              loading="lazy"
+                            />
+                          </a>
+                        ) : entry.kind === 'video' ? (
+                          <video
+                            key={entry.id}
+                            className="md-video"
                             src={attachmentUrl(conversation.id, entry.id)}
-                            alt={entry.name}
-                            loading="lazy"
+                            controls
+                            preload="metadata"
+                            aria-label={entry.name}
                           />
-                        </a>
-                      ) : entry.kind === 'video' ? (
-                        <video
-                          key={entry.id}
-                          className="md-video"
-                          src={attachmentUrl(conversation.id, entry.id)}
-                          controls
-                          preload="metadata"
-                          aria-label={entry.name}
-                        />
-                      ) : entry.kind === 'audio' ? (
-                        <audio
-                          key={entry.id}
-                          className="md-audio"
-                          src={attachmentUrl(conversation.id, entry.id)}
-                          controls
-                          preload="metadata"
-                          aria-label={entry.name}
-                        />
-                      ) : (
-                        <a
-                          key={entry.id}
-                          className="md-download-card"
-                          href={attachmentUrl(conversation.id, entry.id, true)}
-                          download
-                        >
-                          <FileText size={16} aria-hidden="true" />
-                          <span>
-                            {entry.name}
-                            <small>{formatFileSize(entry.size)}</small>
-                          </span>
-                        </a>
-                      ),
-                    )}
-                    {message.role === 'assistant' && !receipt && message.note && (
+                        ) : entry.kind === 'audio' ? (
+                          <audio
+                            key={entry.id}
+                            className="md-audio"
+                            src={attachmentUrl(conversation.id, entry.id)}
+                            controls
+                            preload="metadata"
+                            aria-label={entry.name}
+                          />
+                        ) : (
+                          <a
+                            key={entry.id}
+                            className="md-download-card"
+                            href={attachmentUrl(conversation.id, entry.id, true)}
+                            download
+                          >
+                            <FileText size={16} aria-hidden="true" />
+                            <span>
+                              {entry.name}
+                              <small>{formatFileSize(entry.size)}</small>
+                            </span>
+                          </a>
+                        ),
+                      )}
+                    {message.role === 'assistant' && !receipt && !regenCover && message.note && (
                       <p className="tools-fallback-note" role="status">
                         {message.note}
                       </p>
                     )}
-                    {message.role === 'assistant' && !receipt && message.text && (
-                      <div className="message-actions">
-                        {message.kind !== 'legacy' &&
-                          conversation.storage === 'server' &&
-                          !failedAssistant &&
-                          (isProject || isRoot) && (
-                            <button
-                              type="button"
-                              className="message-regenerate"
-                              aria-label="重写这条回复"
-                              disabled={sending || !writable}
-                              onClick={() => regenerate(message)}
-                            >
-                              <RotateCcw size={12} />
-                              重写
-                            </button>
+                    {message.role === 'assistant' &&
+                      !receipt &&
+                      (message.text || isRegenerating) && (
+                        <div className="message-actions">
+                          {isRegenerating ? (
+                            regenSwitcher
+                          ) : (
+                            <>
+                              {message.kind !== 'legacy' &&
+                                conversation.storage === 'server' &&
+                                !failedAssistant &&
+                                (isProject || isRoot) && (
+                                  <button
+                                    type="button"
+                                    className="message-regenerate"
+                                    aria-label="重写这条回复"
+                                    disabled={sending || !writable}
+                                    onClick={() => regenerate(message)}
+                                  >
+                                    <RotateCcw size={12} />
+                                    重写
+                                  </button>
+                                )}
+                              <CopyMessageButton text={message.text} label="复制回复" />
+                              <MessageStatsPill message={message} estimateTokens={estimateTokens} />
+                              {message.kind !== 'legacy' && conversation.storage === 'server' && (
+                                <>
+                                  {(message.versionCount ?? 1) > 1 && (
+                                    <span className="version-switcher" aria-label="回复版本">
+                                      <button
+                                        type="button"
+                                        aria-label="上一个版本"
+                                        disabled={sending || (message.versionIndex ?? 0) <= 0}
+                                        onClick={() =>
+                                          selectMessageVersion?.(
+                                            message.id,
+                                            (message.versionIndex ?? 0) - 1,
+                                          )
+                                        }
+                                      >
+                                        <ChevronLeft size={13} />
+                                      </button>
+                                      <span className="version-position">
+                                        {(message.versionIndex ?? 0) + 1}/{message.versionCount}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label="下一个版本"
+                                        disabled={
+                                          sending ||
+                                          (message.versionIndex ?? 0) >=
+                                            (message.versionCount ?? 1) - 1
+                                        }
+                                        onClick={() =>
+                                          selectMessageVersion?.(
+                                            message.id,
+                                            (message.versionIndex ?? 0) + 1,
+                                          )
+                                        }
+                                      >
+                                        <ChevronRight size={13} />
+                                      </button>
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </>
                           )}
-                        <CopyMessageButton text={message.text} label="复制回复" />
-                        <MessageStatsPill message={message} estimateTokens={estimateTokens} />
-                        {message.kind !== 'legacy' && conversation.storage === 'server' && (
-                          <>
-                            {(message.versionCount ?? 1) > 1 && (
-                              <span className="version-switcher" aria-label="回复版本">
-                                <button
-                                  type="button"
-                                  aria-label="上一个版本"
-                                  disabled={sending || (message.versionIndex ?? 0) <= 0}
-                                  onClick={() =>
-                                    selectMessageVersion?.(
-                                      message.id,
-                                      (message.versionIndex ?? 0) - 1,
-                                    )
-                                  }
-                                >
-                                  <ChevronLeft size={13} />
-                                </button>
-                                <span className="version-position">
-                                  {(message.versionIndex ?? 0) + 1}/{message.versionCount}
-                                </span>
-                                <button
-                                  type="button"
-                                  aria-label="下一个版本"
-                                  disabled={
-                                    sending ||
-                                    (message.versionIndex ?? 0) >= (message.versionCount ?? 1) - 1
-                                  }
-                                  onClick={() =>
-                                    selectMessageVersion?.(
-                                      message.id,
-                                      (message.versionIndex ?? 0) + 1,
-                                    )
-                                  }
-                                >
-                                  <ChevronRight size={13} />
-                                </button>
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
+                        </div>
+                      )}
                     {message.role === 'user' && (
                       <div className="message-meta">
                         {messageTime(message) && (
@@ -1223,6 +1526,17 @@ export function ChatPage({
                           </span>
                         )}
                         <CopyMessageButton text={message.text} label="复制我的消息" />
+                        {messageMenuEnabled(message) && (
+                          <button
+                            type="button"
+                            className="message-menu-button"
+                            aria-label="消息菜单"
+                            aria-haspopup="menu"
+                            onClick={(event) => openMessageMenu(message, event.currentTarget)}
+                          >
+                            <MoreHorizontal size={13} aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
                     )}
                     {message.role === 'user' && message.status === 'failed' && (
@@ -1247,7 +1561,7 @@ export function ChatPage({
                 </article>
               );
             })}
-            {sending && (
+            {sending && !streaming?.regeneratingMessageId && (
               <article className="message message-assistant message-streaming" aria-live="polite">
                 <span className="message-avatar assistant-avatar" aria-hidden="true">
                   <Sparkles size={15} />
@@ -1256,90 +1570,11 @@ export function ChatPage({
                   <div className="message-author">
                     M·Aigent
                     <span className="streaming-status">
-                      正在回复
+                      {streamingStatus}
                       <span className="streaming-dots" aria-hidden="true" />
                     </span>
                   </div>
-                  {streaming?.reasoning ? (
-                    <details className="turn-process" data-state="reasoning">
-                      <summary aria-expanded="false">
-                        {streaming.text ? '思考过程' : '正在思考…'}
-                      </summary>
-                      <p className="streaming-reasoning">{streaming.reasoning}</p>
-                    </details>
-                  ) : null}
-                  {(() => {
-                    // Render in occurrence order: [approval] text
-                    // [approval] text. Approvals still waiting must not
-                    // let later text jump above them, and text already
-                    // shown stays above the next approval card.
-                    const timeline = streaming?.timeline?.length
-                      ? streaming.timeline
-                      : [
-                          ...(streaming?.toolSteps ?? []).map((step) => ({
-                            kind: 'tool' as const,
-                            callId: step.callId,
-                          })),
-                          ...(streaming?.approvals ?? []).map((approval) => ({
-                            kind: 'approval' as const,
-                            approvalId: approval.approvalId,
-                          })),
-                          ...(streaming?.toolsFallback
-                            ? [{ kind: 'note' as const, text: streaming.toolsFallback }]
-                            : []),
-                          ...(streaming?.text
-                            ? [{ kind: 'text' as const, text: streaming.text }]
-                            : []),
-                        ];
-                    const nodes: React.ReactNode[] = [];
-                    let toolRun: DisplayToolStep[] = [];
-                    const flushTools = (key: string) => {
-                      if (!toolRun.length) return;
-                      nodes.push(<ToolStepsDetails key={key} steps={toolRun} live />);
-                      toolRun = [];
-                    };
-                    timeline.forEach((item, index) => {
-                      if (item.kind === 'tool') {
-                        const step = streaming?.toolSteps.find(
-                          (entry) => entry.callId === item.callId,
-                        );
-                        if (step) toolRun.push(step);
-                        return;
-                      }
-                      flushTools(`tools-${index}`);
-                      if (item.kind === 'approval') {
-                        const approval = streaming?.approvals.find(
-                          (entry) => entry.approvalId === item.approvalId,
-                        );
-                        if (approval)
-                          nodes.push(
-                            <ApprovalCard
-                              key={approval.approvalId}
-                              approval={approval}
-                              onDecide={(approvalId, decision) =>
-                                decideApproval?.(approvalId, decision)
-                              }
-                            />,
-                          );
-                      } else if (item.kind === 'note') {
-                        nodes.push(
-                          <p key={`note-${index}`} className="tools-fallback-note" role="status">
-                            {item.text}
-                          </p>,
-                        );
-                      } else if (item.text) {
-                        nodes.push(
-                          <StreamingText
-                            key={`text-${index}`}
-                            text={item.text}
-                            conversationId={conversation.id}
-                          />,
-                        );
-                      }
-                    });
-                    flushTools('tools-end');
-                    return nodes;
-                  })()}
+                  {renderStreamingBody()}
                 </div>
               </article>
             )}
@@ -1375,6 +1610,25 @@ export function ChatPage({
               void addFiles(event.dataTransfer.files);
             }}
           >
+            {editingMessageId && (
+              <div className="editing-banner" role="status">
+                <Pencil size={13} aria-hidden="true" />
+                <span>
+                  正在编辑这条消息：发送后删除其后的对话并重新生成（旧回复保留为版本，后续对话保留在「编辑前」分支）。
+                </span>
+                <button
+                  type="button"
+                  aria-label="取消编辑"
+                  onClick={() => {
+                    setEditingMessageId(null);
+                    setDraft('');
+                    setAttachments([]);
+                  }}
+                >
+                  取消编辑
+                </button>
+              </div>
+            )}
             {attachments.length > 0 && (
               <div className="attachment-list">
                 {attachments.map((item, index) => (
@@ -1746,6 +2000,120 @@ export function ChatPage({
                   }}
                 >
                   暂停
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {messageMenu && (
+          <>
+            <button
+              type="button"
+              className="message-menu-backdrop"
+              aria-label="关闭消息菜单"
+              onClick={() => setMessageMenu(null)}
+            />
+            <div
+              className="message-menu"
+              role="menu"
+              aria-label="消息菜单"
+              style={{ left: messageMenu.left, top: messageMenu.top }}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setConfirmMessageAction({ action: 'branch', message: messageMenu.message });
+                  setMessageMenu(null);
+                }}
+              >
+                <GitBranch size={15} aria-hidden="true" />
+                <span>
+                  分支
+                  <small>新会话只保留到这条为止</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setConfirmMessageAction({ action: 'edit', message: messageMenu.message });
+                  setMessageMenu(null);
+                }}
+              >
+                <Pencil size={15} aria-hidden="true" />
+                <span>
+                  编辑
+                  <small>改这条，删除其后的对话重新生成</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="message-menu-danger"
+                onClick={() => {
+                  setConfirmMessageAction({ action: 'delete', message: messageMenu.message });
+                  setMessageMenu(null);
+                }}
+              >
+                <Trash2 size={15} aria-hidden="true" />
+                <span>
+                  删除
+                  <small>回退到上一轮对话</small>
+                </span>
+              </button>
+            </div>
+          </>
+        )}
+        {confirmMessageAction && (
+          <div className="stop-confirm-backdrop">
+            <div
+              className="stop-confirm"
+              role="alertdialog"
+              aria-label={
+                confirmMessageAction.action === 'branch'
+                  ? '确认分支'
+                  : confirmMessageAction.action === 'edit'
+                    ? '确认编辑'
+                    : '确认删除'
+              }
+            >
+              <strong>
+                {confirmMessageAction.action === 'branch'
+                  ? '从这条消息分支？'
+                  : confirmMessageAction.action === 'edit'
+                    ? '编辑这条消息？'
+                    : '删除并回退到上一轮？'}
+              </strong>
+              <p>
+                {confirmMessageAction.action === 'branch'
+                  ? '将新建一个分支会话，只保留这条消息及之前的对话，其后的对话不会带过去；原会话不受影响。'
+                  : confirmMessageAction.action === 'edit'
+                    ? '这条消息会回填到输入框。发送后，其后的对话将被删除并从这里重新生成；旧回复保留为可切换版本，后续对话会先保留在「编辑前」分支会话里。取消编辑则什么都不改。'
+                    : '这条消息和其后的全部对话将被删除，对话回退到上一轮回复。此操作不可恢复。'}
+              </p>
+              <div className="stop-confirm-actions">
+                <button
+                  type="button"
+                  className="stop-confirm-cancel"
+                  disabled={messageActionBusy}
+                  onClick={() => setConfirmMessageAction(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="stop-confirm-ok"
+                  disabled={messageActionBusy}
+                  onClick={() => void runMessageAction()}
+                >
+                  {messageActionBusy
+                    ? '处理中…'
+                    : confirmMessageAction.action === 'branch'
+                      ? '分支'
+                      : confirmMessageAction.action === 'edit'
+                        ? '开始编辑'
+                        : '删除'}
                 </button>
               </div>
             </div>

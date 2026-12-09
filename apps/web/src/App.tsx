@@ -1117,6 +1117,20 @@ export function App() {
               selectMessageVersion={(messageId, index) =>
                 void chats.selectVersion(activeConversation.id, messageId, index)
               }
+              branchMessage={(messageId) => chats.branchAtMessage(activeConversation.id, messageId)}
+              rollbackMessage={(messageId) =>
+                chats.rollbackMessage(activeConversation.id, messageId)
+              }
+              editMessage={(messageId, text, attachments, model, permissionMode) =>
+                chats.editMessage(
+                  activeConversation.id,
+                  messageId,
+                  text,
+                  attachments,
+                  model,
+                  permissionMode,
+                )
+              }
               openMigration={() => navigate('settings')}
               openStatus={() => {
                 setStatusTab('devices');

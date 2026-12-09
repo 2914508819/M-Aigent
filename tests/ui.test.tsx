@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.4.2' },
+      app: { name: 'M-Aigent', version: '0.1.4.3' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.4.2', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.4.3', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2233,7 +2233,7 @@ test('AI 回复 Markdown 渲染：表格/代码复制/图片灯箱/XSS 消毒，
   const table = await screen.findByRole('table');
   assert.ok(within(table).getByText('列A', { exact: true }));
   assert.ok(within(table).getByText('乙', { exact: true }));
-  assert.ok(screen.getByRole('heading', { name: '标题一' }));
+  assert.ok(screen.getByRole('heading', { name: /标题一/ }));
   assert.ok(document.querySelector('.markdown-body del'));
   assert.ok(document.querySelector('.md-inline-code'));
   const checkbox = document.querySelector(
@@ -2338,4 +2338,87 @@ test('流式期间纯文本+思考折叠，完成后再完整 Markdown 渲染', 
   });
   await waitFor(() => assert.ok(document.querySelector('.markdown-body strong')));
   assert.equal(document.querySelector('.markdown-body strong')?.textContent, '写完了');
+});
+
+test('Markdown 加强：公式/脚注/目录锚点/代码折叠与 diff/外链图标，统计卡片缩小', async () => {
+  const now = new Date().toISOString();
+  const root = serverConversations.get(ROOT_CONVERSATION)!;
+  const longCode = Array.from({ length: 24 }, (_, index) => `line${index + 1}();`).join('\n');
+  root.messages = [
+    {
+      id: 'md2-assistant',
+      role: 'assistant',
+      text: [
+        '# 第一章',
+        '',
+        '行内公式 $E = mc^2$ 与脚注[^1]，还有[外链](https://example.com)。',
+        '',
+        '$$',
+        '\\int_0^1 x^2 dx = \\frac{1}{3}',
+        '$$',
+        '',
+        '## 第二章',
+        '',
+        '> 引用一句',
+        '',
+        '### 第三章',
+        '',
+        '```diff',
+        '-旧行',
+        '+新行',
+        '@@ -1 +1 @@',
+        '```',
+        '',
+        '```js',
+        longCode,
+        '```',
+        '',
+        '[^1]: 脚注内容在这里',
+      ].join('\n'),
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  const user = await start();
+  // KaTeX plugins are lazy-loaded only for math messages.
+  await waitFor(() => assert.ok(document.querySelector('.markdown-body .katex')));
+  assert.ok(document.querySelector('.markdown-body .katex-display'));
+  // Footnote reference + definition, in-page anchor (no new tab).
+  const footnoteRef = document.querySelector(
+    ".markdown-body sup a[href^='#user-content-fn']",
+  ) as HTMLAnchorElement;
+  assert.ok(footnoteRef);
+  assert.equal(footnoteRef.target, '');
+  assert.ok(screen.getByText(/脚注内容在这里/));
+  // TOC appears for >=3 headings and heading anchors exist.
+  const toc = document.querySelector('details.md-toc')!;
+  assert.ok(toc);
+  assert.ok(within(toc as HTMLElement).getByRole('link', { name: '第二章' }));
+  assert.ok(screen.getByRole('link', { name: '跳转到「第一章」' }));
+  // External link gets an icon; blockquote renders.
+  assert.ok(document.querySelector('.md-external-icon'));
+  assert.ok(document.querySelector('.markdown-body blockquote'));
+  // Diff lines are tinted.
+  const diffBlock = document.querySelector(".md-codeblock[data-language='diff']")!;
+  assert.ok(diffBlock.querySelector('.md-diff-add'));
+  assert.ok(diffBlock.querySelector('.md-diff-del'));
+  assert.ok(diffBlock.querySelector('.md-diff-hunk'));
+  // Long code folds to a preview and expands; line numbers toggle on.
+  const longBlock = document.querySelector(".md-codeblock[data-language='js']")!;
+  assert.equal(longBlock.querySelectorAll('.md-code-line').length, 12);
+  await user.click(
+    within(longBlock as HTMLElement).getByRole('button', { name: /展开全部 24 行/ }),
+  );
+  assert.equal(longBlock.querySelectorAll('.md-code-line').length, 24);
+  await user.click(within(longBlock as HTMLElement).getByRole('button', { name: '切换行号' }));
+  assert.equal(longBlock.querySelectorAll('.md-line-number').length, 24);
+  // Stat popover card shrank one notch (320px cap, tighter padding/type).
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.stat-popover \{[^}]*width: min\(88vw, 320px\)/);
+  assert.match(styles, /\.stat-popover \{[^}]*padding: 14px 16px/);
+  assert.match(styles, /\.stat-row \{[^}]*font-size: 13\.5px/);
+  assert.doesNotMatch(styles, /width: min\(9[24]vw, 400px\)/);
 });

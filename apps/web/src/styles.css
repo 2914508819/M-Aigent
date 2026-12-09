@@ -5270,9 +5270,14 @@ select {
 }
 .markdown-body blockquote {
   margin: 0 0 10px;
-  padding: 2px 12px;
-  border-left: 3px solid var(--line);
+  padding: 8px 12px;
+  border-left: 3px solid var(--purple);
+  border-radius: 0 10px 10px 0;
+  background: var(--soft);
   color: var(--secondary);
+}
+.markdown-body blockquote > *:last-child {
+  margin-bottom: 0;
 }
 .markdown-body a {
   color: var(--purple-text, var(--purple));
@@ -5354,9 +5359,12 @@ select {
 }
 .md-table-wrap {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  max-width: 100%;
   margin: 0 0 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
+  scrollbar-width: thin;
 }
 .markdown-body table {
   border-collapse: collapse;
@@ -5373,6 +5381,9 @@ select {
 .markdown-body th {
   background: var(--soft);
   font-weight: 600;
+}
+.markdown-body tbody tr:nth-child(even) td {
+  background: var(--soft);
 }
 .markdown-body tr:last-child td {
   border-bottom: 0;
@@ -5507,9 +5518,9 @@ select {
   position: absolute;
   bottom: calc(100% + 10px);
   z-index: 71;
-  width: min(92vw, 400px);
-  padding: 20px 22px;
-  border-radius: 20px;
+  width: min(88vw, 320px);
+  padding: 14px 16px;
+  border-radius: 16px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--text);
@@ -5527,9 +5538,9 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 17px;
+  font-size: 15px;
   font-weight: 600;
-  padding-bottom: 14px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
 }
 .stat-popover-title-main {
@@ -5547,15 +5558,16 @@ select {
 .stat-rows {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding-top: 16px;
+  gap: 10px;
+  padding-top: 10px;
 }
 .stat-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 16px;
-  font-size: 15px;
+  gap: 14px;
+  font-size: 13.5px;
+  line-height: 1.45;
 }
 .stat-row span {
   color: var(--secondary);
@@ -5567,8 +5579,8 @@ select {
   font-variant-numeric: tabular-nums;
 }
 .stat-popover-note {
-  margin: 14px 0 0;
-  font-size: 12px;
+  margin: 10px 0 0;
+  font-size: 11px;
   color: var(--muted);
 }
 @media (max-width: 640px) {
@@ -5580,8 +5592,8 @@ select {
     font-size: 12px;
   }
   .stat-popover {
-    width: min(94vw, 400px);
-    padding: 16px 18px;
+    width: min(92vw, 320px);
+    padding: 12px 14px;
   }
   .stat-popover-left,
   .stat-popover-right {
@@ -5589,4 +5601,159 @@ select {
     right: auto;
     transform: translateX(-50%);
   }
+}
+
+/* Markdown enhancements: math, footnotes, TOC, code fold/diff, tasks. */
+.md-heading {
+  scroll-margin-top: 76px;
+}
+.md-heading-anchor {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-left: 6px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.md-heading:hover .md-heading-anchor,
+.md-heading-anchor:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .md-heading-anchor {
+    opacity: 0.45;
+  }
+}
+.md-toc {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  font-size: 13px;
+}
+.md-toc summary {
+  cursor: pointer;
+  color: var(--secondary);
+  font-weight: 550;
+}
+.md-toc ul {
+  margin: 8px 0 2px;
+  padding-left: 4px;
+  list-style: none;
+}
+.md-toc li {
+  margin: 4px 0;
+}
+.md-external-icon {
+  display: inline-block;
+  vertical-align: -1px;
+  margin-left: 3px;
+  opacity: 0.65;
+}
+.markdown-body sup a.md-anchor-link {
+  text-decoration: none;
+  font-size: 0.78em;
+  padding: 0 2px;
+}
+.markdown-body section[data-footnotes] {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+.markdown-body section[data-footnotes] h2 {
+  font-size: 13px;
+  margin: 0 0 6px;
+}
+.markdown-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 6px 0;
+  margin: 0 0 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.markdown-body .katex {
+  font-size: 1.04em;
+}
+.md-codeblock-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+.md-copy.active {
+  background: var(--surface);
+  color: var(--text);
+}
+.md-line-number {
+  display: inline-block;
+  width: 2.4em;
+  margin-right: 12px;
+  text-align: right;
+  color: var(--muted);
+  opacity: 0.7;
+  user-select: none;
+}
+.md-code-line.md-diff-add {
+  background: rgba(46, 125, 79, 0.14);
+  color: var(--green, #2e7d4f);
+}
+.md-code-line.md-diff-del {
+  background: rgba(192, 57, 43, 0.12);
+  color: #c0392b;
+}
+.md-code-line.md-diff-hunk {
+  color: var(--purple-text, var(--purple));
+  font-weight: 600;
+}
+.md-code-fold {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 7px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--secondary);
+}
+.md-code-fold:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+.md-code-fold svg.flipped {
+  transform: rotate(180deg);
+}
+.markdown-body li.md-task {
+  list-style: none;
+  margin-left: -22px;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+.markdown-body li.md-task > input[type='checkbox'] {
+  margin: 4px 0 0;
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--purple);
+}
+.markdown-body li.md-task-done .md-task-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.md-figure {
+  display: block;
+  margin: 4px 0 10px;
+}
+.md-figure .md-image-button {
+  margin: 0;
+}
+.md-figcaption {
+  display: block;
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+  max-width: min(100%, 440px);
 }

@@ -102,6 +102,71 @@ export class DirectProviderStore {
     await this.#persist(providers);
   }
 
+  /**
+   * Mirror providers added in Magpie's full native UI into the direct
+   * store. Those saves never pass through saveProvider, so without this
+   * they have no direct entry and chat falls back to the gateway path,
+   * which returns the whole reply at once (no streaming). The Magpie
+   * providers file lives in the same private data directory; keys are
+   * copied only into this store's 0600 file, never logged or echoed.
+   * Entries created here are tagged source:'magpie-sync' so a provider
+   * deleted in Magpie disappears here too; manual entries are kept.
+   */
+  async syncFromMagpieFile(file) {
+    let parsed;
+    try {
+      parsed = JSON.parse(await readFile(file, 'utf8'));
+    } catch {
+      return 0; // not created yet / unreadable: keep current entries
+    }
+    const list = Array.isArray(parsed?.providers) ? parsed.providers : [];
+    const providers = structuredClone(await this.#load());
+    const seen = new Set();
+    let changed = false;
+    for (const raw of list) {
+      if (!record(raw) || typeof raw.id !== 'string' || !raw.id) continue;
+      const endpoint = [raw.responses, raw.chat].some((v) => typeof v === 'string' && v.trim());
+      if (!endpoint || typeof raw.key !== 'string' || !raw.key) continue;
+      seen.add(raw.id);
+      const entry = {
+        id: raw.id,
+        source: 'magpie-sync',
+        ...(typeof raw.name === 'string' ? { name: raw.name } : {}),
+        ...(typeof raw.responses === 'string' && raw.responses ? { responses: raw.responses } : {}),
+        ...(typeof raw.chat === 'string' && raw.chat ? { chat: raw.chat } : {}),
+        key: raw.key,
+        headers: record(raw.headers)
+          ? Object.fromEntries(
+              Object.entries(raw.headers).filter(
+                ([k, v]) => typeof k === 'string' && typeof v === 'string',
+              ),
+            )
+          : {},
+        models: Array.isArray(raw.models) ? raw.models.filter((m) => typeof m === 'string') : [],
+        off: raw.off === true,
+        updatedAt: new Date().toISOString(),
+      };
+      const prior = providers[raw.id];
+      const same =
+        prior &&
+        ['name', 'responses', 'chat', 'key', 'off'].every((k) => prior[k] === entry[k]) &&
+        JSON.stringify(prior.headers ?? {}) === JSON.stringify(entry.headers) &&
+        JSON.stringify(prior.models ?? []) === JSON.stringify(entry.models);
+      if (!same) {
+        providers[raw.id] = entry;
+        changed = true;
+      }
+    }
+    for (const [id, entry] of Object.entries(providers)) {
+      if (entry?.source === 'magpie-sync' && !seen.has(id)) {
+        delete providers[id];
+        changed = true;
+      }
+    }
+    if (changed) await this.#persist(providers);
+    return seen.size;
+  }
+
   async get(id) {
     const providers = await this.#load();
     return providers[id] ? structuredClone(providers[id]) : null;
@@ -193,7 +258,12 @@ function directRequest(entry, modelName, messages, stream) {
   headers.Authorization = `Bearer ${entry.key}`;
   const payload = useResponses
     ? { model: modelName, input: mergedInput(messages), ...(stream ? { stream: true } : {}) }
-    : { model: modelName, messages: mergedInput(messages), stream: !!stream };
+    : {
+        model: modelName,
+        messages: mergedInput(messages),
+        stream: !!stream,
+        ...(stream ? { stream_options: { include_usage: true } } : {}),
+      };
   return { useResponses, url, headers, payload };
 }
 

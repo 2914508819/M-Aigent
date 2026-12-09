@@ -315,7 +315,17 @@ export async function appendMessageStream(
   conversationId: string,
   input: MessageInput,
   handlers: StreamHandlers = {},
-): Promise<{ conversation: ServerConversation; modelError?: ModelError; stopped?: boolean }> {
+): Promise<{
+  conversation: ServerConversation;
+  modelError?: ModelError;
+  stopped?: boolean;
+  usage?: {
+    promptTokens: number | null;
+    completionTokens: number | null;
+    totalTokens: number | null;
+  } | null;
+  durationMs?: number | null;
+}> {
   const controller = new AbortController();
   const idleMs = 90_000;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -417,6 +427,8 @@ export async function appendMessageStream(
       conversation: conversationResult(final),
       modelError: final.modelError,
       stopped: final.stopped,
+      usage: final.usage ?? null,
+      durationMs: typeof final.durationMs === 'number' ? final.durationMs : null,
     };
   } finally {
     clearTimeout(idleTimer);

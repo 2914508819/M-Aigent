@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.4.0' },
+      app: { name: 'M-Aigent', version: '0.1.4.1' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.4.0', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.4.1', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -607,6 +607,20 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   });
   assert.ok(drawerButton);
   assert.ok(topbar.querySelector('.chat-topbar-folder'));
+  // No expand chevron beside the folder: the whole folder+name is the
+  // picker button (only the folder icon svg inside it).
+  const pickerButton = within(topbar as HTMLElement).getByRole('button', {
+    name: '选择项目会话',
+    exact: true,
+  });
+  assert.equal(pickerButton.querySelectorAll('svg').length, 1);
+  // Model picker has a single expand arrow (custom icon; native hidden
+  // via appearance:none in styles.css).
+  assert.equal(modelPicker.closest('.model-picker')?.querySelectorAll('svg').length, 1);
+  // Composer footnote is session/usage stats, not the old hint text.
+  assert.equal(screen.queryByText(/会话保存在服务端/), null);
+  assert.match(document.querySelector('.composer-stats')?.textContent ?? '', /条 · .*轮/);
+  assert.match(document.querySelector('.composer-stats')?.textContent ?? '', /tokens/);
   assert.equal(topbar.querySelector('.chat-topbar-project')?.textContent, '默认对话');
   assert.equal(
     drawerButton.compareDocumentPosition(topbar.querySelector('.chat-topbar-folder')!) &

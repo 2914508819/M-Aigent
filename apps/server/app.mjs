@@ -693,6 +693,7 @@ export async function createApp(options = {}) {
             Connection: 'keep-alive',
             'X-Accel-Buffering': 'no',
           });
+          response.socket?.setNoDelay(true);
           const sendEvent = (event, data) => {
             if (!response.destroyed && !response.writableEnded)
               response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -734,6 +735,7 @@ export async function createApp(options = {}) {
                 ...(selectedModel ? { model: selectedModel } : {}),
                 messages: history,
               };
+              const startedAt = Date.now();
               const reply =
                 typeof modelGateway.chatStream === 'function'
                   ? await modelGateway.chatStream(chatInput, {
@@ -755,6 +757,8 @@ export async function createApp(options = {}) {
                 conversation: result.conversation,
                 replayed: saved.replayed,
                 model: reply.model,
+                usage: reply.usage ?? null,
+                durationMs: Date.now() - startedAt,
               });
             } catch (error) {
               finished = true;

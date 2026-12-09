@@ -41,6 +41,7 @@ export function ChatPage({
   chatReady,
   sending,
   streaming,
+  usageStats,
   stopStreaming,
   sendMessage,
   retryMessage,
@@ -55,6 +56,13 @@ export function ChatPage({
   chatReady: boolean;
   sending: boolean;
   streaming?: { text: string; reasoning: string };
+  usageStats?: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    lastDurationMs: number | null;
+    reported: boolean;
+  };
   stopStreaming?: () => void;
   sendMessage: (
     project: Project,
@@ -153,6 +161,31 @@ export function ChatPage({
       .find((message) => message.role === 'user');
     if (previous) void deliver(previous.text, previous.attachments ?? []);
   }
+
+  // Composer stats line (dsh data-composer-stats / turn-tail idea):
+  // session counts, draft size, estimated tokens, last turn duration and
+  // cumulative upstream usage when reported (estimated otherwise).
+  const estimateTokens = (text: string) => {
+    let cjk = 0;
+    for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
+    return Math.ceil(cjk + (text.length - cjk) / 4);
+  };
+  const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt');
+  const turns = visibleMessages.filter((m) => m.role === 'user').length;
+  const sessionTokens = visibleMessages.reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
+  const statsLine = [
+    `${visibleMessages.length} 条 · ${turns} 轮`,
+    `输入 ${draft.length} 字`,
+    `会话约 ${sessionTokens} tokens`,
+    usageStats?.lastDurationMs != null
+      ? `本轮 ${(usageStats.lastDurationMs / 1000).toFixed(1)}s`
+      : null,
+    usageStats?.reported
+      ? `累计用量 ${usageStats.totalTokens}（输入 ${usageStats.promptTokens} / 输出 ${usageStats.completionTokens}）`
+      : '累计用量估算中',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <div className="chat-layout">
@@ -427,7 +460,9 @@ export function ChatPage({
           <div className="composer-footnote">
             <ShieldCheck size={12} />
             {conversation.storage === 'server' ? (
-              <span>会话保存在服务端 · Enter 发送，Shift + Enter 换行</span>
+              <span className="composer-stats" data-composer-stats title={statsLine}>
+                {statsLine}
+              </span>
             ) : (
               <button
                 type="button"

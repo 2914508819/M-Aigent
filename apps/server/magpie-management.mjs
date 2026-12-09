@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { AppError } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
 import { DirectProviderStore, directChat, directChatStream } from './direct-providers.mjs';
@@ -615,6 +616,7 @@ function publicOrigin(value) {
 export class EmbeddedMagpieManagement {
   #runtime;
   #directStore;
+  #dataDirectory;
   #generation = 0;
   #queue = Promise.resolve();
   #closed = false;
@@ -639,6 +641,7 @@ export class EmbeddedMagpieManagement {
     this.#runtime = runtime;
     // Direct inference config lives beside the other private data. Without
     // a data directory (unit fixtures) chat falls back to the gateway path.
+    this.#dataDirectory = options.dataDirectory ?? null;
     this.#directStore = options.dataDirectory
       ? new DirectProviderStore(options.dataDirectory)
       : null;
@@ -898,6 +901,18 @@ export class EmbeddedMagpieManagement {
 
   async #directTarget(model) {
     if (!this.#directStore) return null;
+    // Providers added in Magpie's full UI never pass saveProvider; mirror
+    // its providers.json (private data dir: magpie/config/magpie/, with
+    // XDG_CONFIG_HOME=<data>/magpie/config) so they stream direct too
+    // instead of falling back to the whole-reply gateway path.
+    if (this.#dataDirectory) {
+      for (const file of [
+        path.join(this.#dataDirectory, 'magpie', 'config', 'magpie', 'providers.json'),
+        path.join(this.#dataDirectory, 'magpie', 'config', 'providers.json'),
+      ]) {
+        if ((await this.#directStore.syncFromMagpieFile(file).catch(() => 0)) > 0) break;
+      }
+    }
     const providers = await this.#directStore.list();
     const entries = Object.values(providers);
     if (!entries.length) return null;

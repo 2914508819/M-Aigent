@@ -88,6 +88,26 @@ export function useConversations({
   const [streaming, setStreaming] = useState<Record<string, { text: string; reasoning: string }>>(
     {},
   );
+  // Per-conversation usage totals (upstream usage when reported), kept
+  // locally for the composer stats line.
+  const [usageStats, setUsageStats] = useState<
+    Record<
+      string,
+      {
+        promptTokens: number;
+        completionTokens: number;
+        totalTokens: number;
+        lastDurationMs: number | null;
+        reported: boolean;
+      }
+    >
+  >(() => {
+    try {
+      return JSON.parse(localStorage.getItem('m-aigent.usage-stats') ?? '{}');
+    } catch {
+      return {};
+    }
+  });
   const creating = useRef(false);
   const migrating = useRef(false);
   const alive = useRef(true);
@@ -470,6 +490,34 @@ export function useConversations({
           },
         );
         apply([result.conversation]);
+        if (alive.current && (result.usage || result.durationMs != null)) {
+          setUsageStats((current) => {
+            const prior = current[pending.conversationId] ?? {
+              promptTokens: 0,
+              completionTokens: 0,
+              totalTokens: 0,
+              lastDurationMs: null,
+              reported: false,
+            };
+            const next = {
+              ...current,
+              [pending.conversationId]: {
+                promptTokens: prior.promptTokens + (result.usage?.promptTokens ?? 0),
+                completionTokens: prior.completionTokens + (result.usage?.completionTokens ?? 0),
+                totalTokens:
+                  prior.totalTokens +
+                  (result.usage?.totalTokens ??
+                    (result.usage?.promptTokens ?? 0) + (result.usage?.completionTokens ?? 0)),
+                lastDurationMs: result.durationMs ?? prior.lastDurationMs,
+                reported: prior.reported || !!result.usage,
+              },
+            };
+            try {
+              localStorage.setItem('m-aigent.usage-stats', JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+        }
         if (result.modelError && !result.stopped && alive.current)
           context.current.notify(`模型调用失败：${result.modelError.message}`);
       } catch (failure) {
@@ -664,6 +712,7 @@ export function useConversations({
     send,
     retry,
     streaming,
+    usageStats,
     stopStreaming,
     migrate,
     legacyCount,

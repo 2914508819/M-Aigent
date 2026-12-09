@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
-import { directChatStream } from '../apps/server/direct-providers.mjs';
+import { mkdtemp, mkdir, rm, writeFile, readFile, stat } from 'node:fs/promises';
+import { directChatStream, DirectProviderStore } from '../apps/server/direct-providers.mjs';
 import { createApp } from '../apps/server/app.mjs';
 import { ROOT_CONVERSATION_ID } from '../apps/shared/chat-contract.mjs';
 
@@ -126,7 +126,11 @@ test('SSE 接口：增量事件、心跳字段与最终落库', async (t) => {
         onDelta('流');
         await new Promise((resolve) => setTimeout(resolve, 10));
         onDelta('式');
-        return { model: value.model ?? 'fake/m1', content: '流式' };
+        return {
+          model: value.model ?? 'fake/m1',
+          content: '流式',
+          usage: { promptTokens: 3, completionTokens: 2, totalTokens: 5 },
+        };
       },
     },
   });
@@ -150,4 +154,60 @@ test('SSE 接口：增量事件、心跳字段与最终落库', async (t) => {
   const done = JSON.parse(text.split('event: done\ndata: ')[1].trim());
   assert.equal(done.conversation.messages.at(-1).text, '流式');
   assert.equal(done.model, 'fake/m1');
+  assert.equal(done.usage.totalTokens, 5);
+  assert.equal(typeof done.durationMs, 'number');
+});
+
+test('直连自动同步：完整界面添加的供应商镜像进直连配置并流式', async (t) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-sync-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  const base = await upstream(t, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: {"type":"response.output_text.delta","delta":"逐"}\n\n');
+    setTimeout(() => {
+      res.end(
+        'data: {"type":"response.output_text.delta","delta":"字"}\n\n' +
+          'data: {"type":"response.completed","response":{"model":"m1","usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}\n\n',
+      );
+    }, 60);
+  });
+  const magpieFile = path.join(temporary, 'providers.json');
+  await writeFile(
+    magpieFile,
+    JSON.stringify({
+      providers: [
+        {
+          id: 'full-ui',
+          name: '完整界面供应商',
+          key: 'sk-sync-test',
+          responses: base,
+          headers: { originator: 'codex_cli_rs' },
+          models: ['m1'],
+          off: false,
+        },
+        { id: 'account-only', name: '账号型', models: ['x'] },
+      ],
+    }),
+  );
+  const store = new DirectProviderStore(temporary);
+  assert.equal(await store.syncFromMagpieFile(magpieFile), 1);
+  const synced = await store.get('full-ui');
+  assert.equal(synced.responses, base);
+  assert.equal(synced.headers.originator, 'codex_cli_rs');
+  assert.equal(await store.get('account-only'), null);
+  // Private file permissions, key never in a DTO-shaped return besides store.
+  assert.equal((await stat(path.join(temporary, 'direct-providers.json'))).mode & 0o777, 0o600);
+  // Chunk-by-chunk: first delta arrives well before the stream ends.
+  const times = [];
+  const started = Date.now();
+  const reply = await directChatStream(synced, 'm1', messages, {
+    onDelta: () => times.push(Date.now() - started),
+  });
+  assert.equal(reply.content, '逐字');
+  assert.equal(times.length, 2);
+  assert.ok(times[1] - times[0] >= 40, `deltas should be spaced, got ${times}`);
+  // Provider deleted in Magpie disappears from the direct store too.
+  await writeFile(magpieFile, JSON.stringify({ providers: [] }));
+  await store.syncFromMagpieFile(magpieFile);
+  assert.equal(await store.get('full-ui'), null);
 });

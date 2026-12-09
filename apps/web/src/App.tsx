@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   Check,
-  ChevronDown,
   ChevronRight,
   Folder,
   FolderPlus,
@@ -1012,7 +1011,6 @@ export function App() {
                 </span>
                 <span className="chat-topbar-project">{activeProject.name}</span>
                 <span className="chat-topbar-conversation">{activeConversation.title}</span>
-                <ChevronDown size={14} aria-hidden="true" />
               </button>
             ) : (
               <>
@@ -1105,6 +1103,7 @@ export function App() {
               )}
               sendMessage={chats.send}
               streaming={chats.streaming[activeConversation.id]}
+              usageStats={chats.usageStats[activeConversation.id]}
               stopStreaming={() => chats.stopStreaming(activeConversation.id)}
               retryMessage={chats.retry}
               openMigration={() => navigate('settings')}

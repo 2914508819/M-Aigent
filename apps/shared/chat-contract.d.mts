@@ -15,6 +15,14 @@ export const CHAT_LIMITS: Readonly<{
   importBodyBytes: 2097152;
 }>;
 
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: 'image' | 'video' | 'audio' | 'file';
+}
+export type MessageAttachment = string | AttachmentRef;
 export type MessageRole = 'user' | 'assistant';
 export type MessageStatus = 'completed' | 'failed' | 'sending';
 export type MessageKind = 'message' | 'receipt' | 'legacy';
@@ -32,7 +40,7 @@ export interface ServerMessage {
   id: string;
   role: MessageRole;
   text: string;
-  attachments?: string[];
+  attachments?: MessageAttachment[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
   /** Small note under the reply (e.g. tools fallback). */
@@ -63,7 +71,7 @@ export interface ConversationInput {
 export interface UserMessageInput {
   id: string;
   text: string;
-  attachments?: string[];
+  attachments?: MessageAttachment[];
   /** Magpie provider/model id for this call; not stored with the message. */
   model?: string;
   /** Agent tool loop toggle for this call; not stored with the message. */
@@ -113,3 +121,4 @@ export function validateImportInput(value: unknown): {
     }
   >;
 };
+export function attachmentDisplayName(entry: MessageAttachment): string;

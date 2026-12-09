@@ -33,6 +33,37 @@ export interface PendingMessage extends MessageInput {
 }
 
 const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+export function isMessageAttachment(value: unknown): boolean {
+  if (typeof value === 'string') return !!value;
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.id === 'string' &&
+    typeof item.name === 'string' &&
+    typeof item.mime === 'string' &&
+    typeof item.size === 'number' &&
+    ['image', 'video', 'audio', 'file'].includes(String(item.kind))
+  );
+}
+export async function uploadAttachment(conversationId: string, file: File) {
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/attachments?name=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      headers: { 'X-M-Aigent': '1', 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    },
+  );
+  const body = (await response.json().catch(() => null)) as {
+    attachment?: unknown;
+    error?: string;
+  } | null;
+  if (!response.ok || !isMessageAttachment(body?.attachment))
+    throw new Error(body?.error || '附件上传失败。');
+  return body!.attachment as import('./domain/types').AttachmentRef;
+}
+export const attachmentUrl = (conversationId: string, id: string, download = false) =>
+  `/api/attachments/${encodeURIComponent(conversationId)}/${encodeURIComponent(id)}${download ? '?download=1' : ''}`;
 function post<T>(path: string, body: unknown) {
   return request<T>(path, { method: 'POST', headers, body: JSON.stringify(body) });
 }
@@ -60,8 +91,7 @@ function validConversation(value: unknown): value is ServerConversation {
         typeof message.createdAt === 'string' &&
         typeof message.updatedAt === 'string' &&
         (message.attachments === undefined ||
-          (Array.isArray(message.attachments) &&
-            message.attachments.every((name) => typeof name === 'string'))) &&
+          (Array.isArray(message.attachments) && message.attachments.every(isMessageAttachment))) &&
         (message.note === undefined || typeof message.note === 'string') &&
         (message.versionIndex === undefined || Number.isInteger(message.versionIndex)) &&
         (message.versionCount === undefined || Number.isInteger(message.versionCount)) &&

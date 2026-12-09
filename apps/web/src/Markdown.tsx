@@ -1,7 +1,18 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, ChevronDown, Copy, ExternalLink, Hash, ImageOff, Link2, X } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Hash,
+  ImageOff,
+  Link2,
+  X,
+} from 'lucide-react';
 
 // Assistant replies render as Markdown (GFM + footnotes, lazy KaTeX math).
 // react-markdown never renders raw HTML and defaultUrlTransform strips
@@ -251,7 +262,25 @@ function normalizeMathDelimiters(text: string): string {
 
 const HAS_MATH = /\$\$[\s\S]+?\$\$|\$[^$\n]+\$/;
 
-export function MarkdownMessage({ text }: { text: string }) {
+const VIDEO_EXT = /\.(mp4|webm|mov)(\?|#|$)/i;
+const AUDIO_EXT = /\.(mp3|wav|ogg|m4a)(\?|#|$)/i;
+const FILE_EXT = /\.(pdf|txt|md|json|csv|zip)(\?|#|$)/i;
+// Assistant media convention: ![说明](相对路径) for project media,
+// [文件名](相对路径) for a download card. Relative paths resolve
+// through /api/media (project directory only, server-enforced).
+export function mediaUrl(src: string, conversationId?: string, download = false): string {
+  if (/^(https?:|data:|blob:|#|\/)/i.test(src)) return src;
+  if (!conversationId) return src;
+  return `/api/media?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(src)}${download ? '&download=1' : ''}`;
+}
+
+export function MarkdownMessage({
+  text,
+  conversationId,
+}: {
+  text: string;
+  conversationId?: string;
+}) {
   const rawId = useId().replace(/[^a-zA-Z0-9]/g, '');
   const normalized = useMemo(() => normalizeMathDelimiters(text), [text]);
   const headings = useMemo(() => collectHeadings(normalized, `md${rawId}`), [normalized, rawId]);
@@ -357,16 +386,44 @@ export function MarkdownMessage({ text }: { text: string }) {
                 </a>
               );
             const external = /^https?:\/\//i.test(href);
+            if (!external && FILE_EXT.test(href))
+              return (
+                <a
+                  className="md-download-card"
+                  href={mediaUrl(href, conversationId, true)}
+                  download
+                >
+                  <FileText size={16} aria-hidden="true" />
+                  <span>{children}</span>
+                  <Download size={14} aria-hidden="true" />
+                </a>
+              );
             return (
-              <a href={href} target="_blank" rel="noreferrer noopener">
+              <a href={mediaUrl(href, conversationId)} target="_blank" rel="noreferrer noopener">
                 {children}
                 {external && <ExternalLink size={11} className="md-external-icon" aria-hidden />}
               </a>
             );
           },
-          img: ({ src, alt }) => (
-            <MarkdownImage src={typeof src === 'string' ? src : undefined} alt={alt} />
-          ),
+          img: ({ src, alt }) => {
+            const raw = typeof src === 'string' ? src : '';
+            const url = raw ? mediaUrl(raw, conversationId) : undefined;
+            if (raw && VIDEO_EXT.test(raw))
+              return (
+                <span className="md-figure">
+                  <video className="md-video" src={url} controls preload="metadata" />
+                  {alt ? <span className="md-figcaption">{alt}</span> : null}
+                </span>
+              );
+            if (raw && AUDIO_EXT.test(raw))
+              return (
+                <span className="md-figure">
+                  <audio className="md-audio" src={url} controls preload="metadata" />
+                  {alt ? <span className="md-figcaption">{alt}</span> : null}
+                </span>
+              );
+            return <MarkdownImage src={url} alt={alt} />;
+          },
           pre: ({ children }) => {
             const child = Array.isArray(children) ? children[0] : children;
             const className =

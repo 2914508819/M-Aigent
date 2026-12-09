@@ -55,30 +55,62 @@ function title(value = DEFAULT_CONVERSATION_TITLE) {
   return value;
 }
 
+const ATTACHMENT_KINDS = ['image', 'video', 'audio', 'file'];
+const ATTACHMENT_MIME = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
+
+function attachmentName(name) {
+  if (
+    typeof name !== 'string' ||
+    !name.trim() ||
+    name.length > CHAT_LIMITS.attachmentName ||
+    name === '.' ||
+    name === '..' ||
+    /[/\\\u0000-\u001f\u007f]/.test(name)
+  )
+    fail('INVALID_ATTACHMENTS', '每个附件应为 1–255 个字符的文件名称，不含路径或控制字符。');
+  return name;
+}
+
+// Attachments are either a legacy plain name (old records / migration)
+// or an uploaded reference { id, name, mime, size, kind } pointing at
+// the server attachment store. File bytes never ride in the message.
 function attachmentNames(value) {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > CHAT_LIMITS.attachments)
-    fail('INVALID_ATTACHMENTS', '附件仅接受最多 6 个文件名称，不接收文件内容。');
-  for (const name of value) {
+    fail('INVALID_ATTACHMENTS', '附件最多 6 个。');
+  return value.map((entry) => {
+    if (typeof entry === 'string') return attachmentName(entry);
     if (
-      typeof name !== 'string' ||
-      !name.trim() ||
-      name.length > CHAT_LIMITS.attachmentName ||
-      name === '.' ||
-      name === '..' ||
-      /[/\\\u0000-\u001f\u007f]/.test(name)
+      !entry ||
+      typeof entry !== 'object' ||
+      Array.isArray(entry) ||
+      Object.keys(entry).some((key) => !['id', 'name', 'mime', 'size', 'kind'].includes(key))
     )
-      fail('INVALID_ATTACHMENTS', '每个附件应为 1–255 个字符的文件名称，不含路径或控制字符。');
-  }
-  return [...value];
+      fail('INVALID_ATTACHMENTS', '附件引用仅接受 id、name、mime、size、kind 字段。');
+    if (!ATTACHMENT_KINDS.includes(entry.kind))
+      fail('INVALID_ATTACHMENTS', '附件 kind 仅接受 image、video、audio、file。');
+    if (typeof entry.mime !== 'string' || !ATTACHMENT_MIME.test(entry.mime))
+      fail('INVALID_ATTACHMENTS', '附件 mime 格式无效。');
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > 64 * 1024 * 1024)
+      fail('INVALID_ATTACHMENTS', '附件 size 无效。');
+    return {
+      id: validateChatId(entry.id, 'attachment.id'),
+      name: attachmentName(entry.name),
+      mime: entry.mime.toLowerCase(),
+      size: entry.size,
+      kind: entry.kind,
+    };
+  });
 }
+
+export const attachmentDisplayName = (entry) => (typeof entry === 'string' ? entry : entry.name);
 
 function messageContent(value, limit, allowEmpty = false) {
   if (typeof value.text !== 'string' || value.text.length > limit)
     fail('INVALID_MESSAGE_TEXT', `消息文本请使用 0–${limit} 个字符的字符串。`);
   const attachments = attachmentNames(value.attachments);
   if (!allowEmpty && !value.text.trim() && attachments.length === 0)
-    fail('EMPTY_MESSAGE', '请填写消息文本或添加至少一个附件名称。');
+    fail('EMPTY_MESSAGE', '请填写消息文本或添加至少一个附件。');
   return { id: validateChatId(value.id, 'message.id'), text: value.text, attachments };
 }
 

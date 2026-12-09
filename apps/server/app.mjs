@@ -20,6 +20,7 @@ import { fields } from '../core/validation.mjs';
 import { APP_VERSION } from '../core/version.mjs';
 import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
 import { argumentsSummary } from '../core/tool-settings.mjs';
+import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -386,27 +387,46 @@ export async function createApp(options = {}) {
     });
   const serveStatic = staticHandler(staticDirectory);
   const approvals = new ApprovalRegistry();
+  const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
   // Model history from stored messages: receipts and failed replies
   // never reach the model, and an assistant row mirrors its currently
   // selected version, so switched-away versions stay out too.
-  const modelHistory = (messages) =>
-    messages
+  const modelHistory = async (conversationId, messages) => {
+    const kept = messages
       .filter(
         (message) =>
           message.kind !== 'receipt' &&
           message.status !== 'failed' &&
           typeof message.text === 'string' &&
-          message.text.trim(),
+          (message.text.trim() || message.attachments?.length),
       )
-      .slice(-20)
-      .map((message) => ({
+      .slice(-20);
+    const history = [];
+    for (const message of kept) {
+      const names = (message.attachments ?? []).map((entry) =>
+        typeof entry === 'string' ? entry : entry.name,
+      );
+      const images = [];
+      if (message.role === 'user') {
+        for (const entry of message.attachments ?? []) {
+          if (typeof entry === 'object' && entry.kind === 'image') {
+            const image = await attachmentStore.readImage(conversationId, entry);
+            if (image) images.push(image);
+          }
+        }
+      }
+      history.push({
         role: message.role,
         content:
-          message.attachments?.length && message.role === 'user'
-            ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
+          names.length && message.role === 'user'
+            ? `${message.text}${message.text ? '\n' : ''}[附件：${names.join('、')}]`
             : message.text,
-      }));
+        ...(images.length ? { images } : {}),
+      });
+    }
+    return history;
+  };
 
   // Shared SSE model reply for a fresh send and for regenerate/retry
   // (which persists as a new version of the same assistant message).
@@ -476,7 +496,11 @@ export async function createApp(options = {}) {
         text: reply.content,
         status: 'completed',
         toolSteps: reply.toolStepDetails,
-        ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+        ...(reply.mediaFallback
+          ? { note: '该模型可能不支持图片，已仅发送文本' }
+          : reply.toolsFallback
+            ? { note: '该模型不支持工具，已回退纯聊天' }
+            : {}),
       });
       sendEvent('done', {
         conversation: result.conversation,
@@ -489,6 +513,7 @@ export async function createApp(options = {}) {
         toolMs: reply.toolMs,
         toolStepDetails: reply.toolStepDetails,
         toolsFallback: reply.toolsFallback,
+        mediaFallback: reply.mediaFallback,
       });
     } catch (error) {
       finished = true;
@@ -819,7 +844,8 @@ export async function createApp(options = {}) {
           } else if (action === 'delete') {
             fields(payload, ['name', 'directory'], '删除项目请求');
             const result = await adapter.deleteProject(projectId, payload);
-            await chatStore.deleteProjectConversations(projectId);
+            const removed = await chatStore.deleteProjectConversations(projectId);
+            for (const id of removed.deleted) await attachmentStore.removeConversation(id);
             sendJson(response, 200, result);
           } else {
             fields(payload, ['name', 'directory'], '分支项目请求');
@@ -836,6 +862,8 @@ export async function createApp(options = {}) {
               projectId,
               created.project.id,
             );
+            for (const copy of copied.copies ?? [])
+              if (copy.sourceId) await attachmentStore.copyConversation(copy.sourceId, copy.id);
             sendJson(response, 201, {
               project: created.project,
               conversations: copied.conversations,
@@ -849,6 +877,56 @@ export async function createApp(options = {}) {
             200,
             await capabilities.systemCommand('project.inspect', { operationId }),
           );
+        } else if (/^\/api\/conversations\/[^/]+\/attachments$/.test(pathname)) {
+          // Raw-body upload: bytes are stored server-side, the message
+          // only carries the returned reference.
+          allowMethod(request, response, ['POST']);
+          if (request.headers['x-m-aigent'] !== '1')
+            throw new AppError(403, 'CLIENT_HEADER_REQUIRED', '变更请求请携带 X-M-Aigent: 1。');
+          const id = pathname.split('/')[3];
+          await chatStore.getConversation(id);
+          const name = new URL(request.url, origin).searchParams.get('name') ?? '';
+          const chunks = [];
+          let size = 0;
+          for await (const chunk of request) {
+            size += chunk.length;
+            if (size > 50 * 1024 * 1024)
+              throw new AppError(413, 'ATTACHMENT_TOO_LARGE', '附件上限 50MB。');
+            chunks.push(chunk);
+          }
+          const ref = await attachmentStore.save(id, name, Buffer.concat(chunks));
+          sendJson(response, 201, { attachment: ref });
+        } else if (/^\/api\/attachments\/[^/]+\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['GET', 'HEAD']);
+          const [, , , conversationId, attachmentId] = pathname.split('/');
+          const resolved = await attachmentStore.resolve(conversationId, attachmentId);
+          if (!resolved) throw new AppError(404, 'ATTACHMENT_NOT_FOUND', '未找到该附件。');
+          serveMediaFile(request, response, {
+            file: resolved.file,
+            size: resolved.size,
+            mime: resolved.ref.mime,
+            name: resolved.ref.name,
+            download: new URL(request.url, origin).searchParams.get('download') === '1',
+          });
+        } else if (pathname === '/api/media') {
+          // Tool-generated media convention: assistant references a
+          // project-relative path; only files inside that conversation's
+          // project directory are served.
+          allowMethod(request, response, ['GET', 'HEAD']);
+          const params = new URL(request.url, origin).searchParams;
+          const conversationId = params.get('conversationId') ?? '';
+          const relativePath = params.get('path') ?? '';
+          const { conversation } = await chatStore.getConversation(conversationId);
+          const project =
+            conversation.projectId === ROOT_PROJECT_ID
+              ? { directory: adapter.rootDirectory }
+              : (await adapter.getProject(conversation.projectId)).project;
+          const resolved = await resolveProjectMedia(project.directory, relativePath);
+          if (!resolved) throw new AppError(404, 'MEDIA_NOT_FOUND', '未找到该媒体文件。');
+          serveMediaFile(request, response, {
+            ...resolved,
+            download: params.get('download') === '1',
+          });
         } else if (pathname === '/api/conversations') {
           allowMethod(request, response, ['GET', 'POST']);
           if (request.method === 'GET')
@@ -885,6 +963,9 @@ export async function createApp(options = {}) {
               action === 'branch'
                 ? await chatStore.branchConversation(conversationId)
                 : await chatStore.deleteConversation(conversationId);
+            if (action === 'branch')
+              await attachmentStore.copyConversation(conversationId, result.conversation.id);
+            else await attachmentStore.removeConversation(conversationId);
             sendJson(response, action === 'branch' ? 201 : 200, result);
           }
         } else if (
@@ -927,7 +1008,7 @@ export async function createApp(options = {}) {
             request,
             response,
             conversationId: id,
-            history: modelHistory(conversation.messages.slice(0, anchorIndex + 1)),
+            history: await modelHistory(id, conversation.messages.slice(0, anchorIndex + 1)),
             model:
               typeof payload.model === 'string' && payload.model
                 ? payload.model
@@ -980,7 +1061,7 @@ export async function createApp(options = {}) {
               request,
               response,
               conversationId: id,
-              history: modelHistory(messages),
+              history: await modelHistory(id, messages),
               model:
                 typeof payload.model === 'string' && payload.model
                   ? payload.model
@@ -1014,7 +1095,7 @@ export async function createApp(options = {}) {
             if (alreadyAnswered) {
               sendJson(response, 200, { conversation: saved.conversation, replayed: true });
             } else {
-              const history = modelHistory(messages);
+              const history = await modelHistory(id, messages);
               try {
                 const selectedModel =
                   typeof payload.model === 'string' && payload.model
@@ -1062,7 +1143,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

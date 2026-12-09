@@ -950,7 +950,7 @@ export class EmbeddedMagpieManagement {
       return content;
     };
     const messages = array(value.messages, { max: 200 }).map((message) => {
-      inputObject(message, ['role', 'content', 'toolCalls', 'toolCallId', 'name']);
+      inputObject(message, ['role', 'content', 'toolCalls', 'toolCallId', 'name', 'images']);
       const role = choice(message.role, ['system', 'user', 'assistant', 'tool']);
       if (role === 'tool') {
         return {
@@ -973,7 +973,24 @@ export class EmbeddedMagpieManagement {
         });
         return { role, content: cleanText(message.content ?? '', { allowEmpty: true }), toolCalls };
       }
-      return { role, content: cleanText(message.content) };
+      const content = cleanText(message.content, { allowEmpty: !!message.images?.length });
+      if (message.images !== undefined) {
+        if (role !== 'user') throw invalidInput();
+        const images = array(message.images, { max: 6 }).map((image) => {
+          inputObject(image, ['mime', 'dataBase64']);
+          if (
+            !/^image\/(png|jpeg|gif|webp)$/.test(image.mime ?? '') ||
+            typeof image.dataBase64 !== 'string' ||
+            !image.dataBase64 ||
+            image.dataBase64.length > 14 * 1024 * 1024 ||
+            !/^[A-Za-z0-9+/=]+$/.test(image.dataBase64)
+          )
+            throw invalidInput();
+          return { mime: image.mime, dataBase64: image.dataBase64 };
+        });
+        return { role, content, ...(images.length ? { images } : {}) };
+      }
+      return { role, content };
     });
     if (!messages.length || !['user', 'tool'].includes(messages.at(-1).role)) throw invalidInput();
     const model = value.model === undefined || value.model === '' ? null : modelID(value.model);

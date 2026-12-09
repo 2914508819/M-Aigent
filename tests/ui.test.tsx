@@ -358,7 +358,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.5.4' },
+      app: { name: 'M-Aigent', version: '0.1.6.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -381,7 +381,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.5.4', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.6.0', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -3036,4 +3036,31 @@ test('审批卡过期后显示默认拒绝且按钮不可点', async () => {
   assert.ok(within(card).getByText('审批已超时，默认拒绝，未执行。', { exact: true }));
   assert.equal(within(card).queryByRole('button', { name: /允许执行|拒绝执行/ }), null);
   assert.equal(decided, 0);
+});
+
+test('助手媒体：视频/音频播放器与下载卡片走项目媒体约定', async () => {
+  const { MarkdownMessage, mediaUrl } = await import('../apps/web/src/Markdown');
+  assert.equal(
+    mediaUrl('out/clip.mp4', 'conv-1'),
+    '/api/media?conversationId=conv-1&path=out%2Fclip.mp4',
+  );
+  assert.equal(mediaUrl('https://example.com/a.mp4', 'conv-1'), 'https://example.com/a.mp4');
+  await act(async () => {
+    render(
+      <MarkdownMessage
+        conversationId="conv-1"
+        text={'![演示](out/clip.mp4)\n\n![语音](out/voice.mp3)\n\n[报告.pdf](out/report.pdf)'}
+      />,
+    );
+  });
+  const video = document.querySelector('video.md-video') as HTMLVideoElement;
+  assert.ok(video);
+  assert.ok(video.src.includes('/api/media?conversationId=conv-1'));
+  assert.equal(video.controls, true);
+  const audio = document.querySelector('audio.md-audio') as HTMLAudioElement;
+  assert.ok(audio);
+  assert.equal(audio.controls, true);
+  const card = document.querySelector('a.md-download-card') as HTMLAnchorElement;
+  assert.ok(card);
+  assert.ok(card.href.includes('download=1'));
 });

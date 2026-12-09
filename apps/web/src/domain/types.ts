@@ -8,11 +8,19 @@ export interface ToolStepSummary {
   durationMs: number;
   summary: string;
 }
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  kind: 'image' | 'video' | 'audio' | 'file';
+}
+export type MessageAttachment = string | AttachmentRef;
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  attachments?: string[];
+  attachments?: MessageAttachment[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
   /** Small note under the reply (e.g. tools fallback). */

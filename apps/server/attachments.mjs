@@ -1,0 +1,236 @@
+import { createReadStream } from 'node:fs';
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { AppError } from './errors.mjs';
+
+// Attachment store: uploaded bytes live under
+// <dataDirectory>/attachments/<conversationId>/<id><ext> with a JSON
+// sidecar. Messages only carry the reference {id,name,mime,size,kind}.
+// Serving is read-only, whitelist-typed, and Range-capable so video
+// seeking works. Project media (tool-generated files) is served from
+// inside the conversation's project directory only.
+
+export const ATTACHMENT_TYPES = new Map([
+  ['.png', { mime: 'image/png', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.jpg', { mime: 'image/jpeg', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.jpeg', { mime: 'image/jpeg', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.gif', { mime: 'image/gif', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.webp', { mime: 'image/webp', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.mp4', { mime: 'video/mp4', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
+  ['.webm', { mime: 'video/webm', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
+  ['.mov', { mime: 'video/quicktime', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
+  ['.mp3', { mime: 'audio/mpeg', kind: 'audio', maxBytes: 30 * 1024 * 1024 }],
+  ['.wav', { mime: 'audio/wav', kind: 'audio', maxBytes: 30 * 1024 * 1024 }],
+  ['.ogg', { mime: 'audio/ogg', kind: 'audio', maxBytes: 30 * 1024 * 1024 }],
+  ['.m4a', { mime: 'audio/mp4', kind: 'audio', maxBytes: 30 * 1024 * 1024 }],
+  ['.pdf', { mime: 'application/pdf', kind: 'file', maxBytes: 30 * 1024 * 1024 }],
+  ['.txt', { mime: 'text/plain', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
+  ['.md', { mime: 'text/markdown', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
+  ['.json', { mime: 'application/json', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
+  ['.csv', { mime: 'text/csv', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
+  ['.zip', { mime: 'application/zip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+]);
+
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const inside = (root, target) => target === root || target.startsWith(`${root}${path.sep}`);
+
+export function sanitizeAttachmentName(name) {
+  const base = path.basename(String(name ?? '').replace(/\\/g, '/'));
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 200);
+  return cleaned || '附件';
+}
+
+export function attachmentTypeFor(name) {
+  return ATTACHMENT_TYPES.get(path.extname(String(name ?? '')).toLowerCase()) ?? null;
+}
+
+// Light magic-byte sniff for images so a renamed executable cannot pose
+// as a picture the model/browser will render.
+function sniffImage(buffer, mime) {
+  if (mime === 'image/png')
+    return buffer
+      .subarray(0, 8)
+      .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (mime === 'image/jpeg') return buffer[0] === 0xff && buffer[1] === 0xd8;
+  if (mime === 'image/gif') return buffer.subarray(0, 4).toString('latin1') === 'GIF8';
+  if (mime === 'image/webp')
+    return (
+      buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('latin1') === 'WEBP'
+    );
+  return true;
+}
+
+export class AttachmentStore {
+  constructor(dataDirectory) {
+    this.root = path.join(dataDirectory, 'attachments');
+  }
+
+  #dir(conversationId) {
+    if (!SAFE_ID.test(conversationId))
+      throw new AppError(400, 'INVALID_CONVERSATION_ID', '会话 ID 无效。');
+    return path.join(this.root, conversationId);
+  }
+
+  async save(conversationId, rawName, buffer) {
+    const name = sanitizeAttachmentName(rawName);
+    const type = attachmentTypeFor(name);
+    if (!type)
+      throw new AppError(
+        415,
+        'ATTACHMENT_TYPE_NOT_ALLOWED',
+        '不支持的附件类型。支持图片、视频、音频、PDF、文本与 zip。',
+      );
+    if (!buffer.length) throw new AppError(400, 'ATTACHMENT_EMPTY', '附件内容为空。');
+    if (buffer.length > type.maxBytes)
+      throw new AppError(
+        413,
+        'ATTACHMENT_TOO_LARGE',
+        `该类型附件上限 ${Math.round(type.maxBytes / 1024 / 1024)}MB。`,
+      );
+    if (type.kind === 'image' && !sniffImage(buffer, type.mime))
+      throw new AppError(415, 'ATTACHMENT_CONTENT_MISMATCH', '图片内容与扩展名不符。');
+    const id = `att-${randomUUID()}`;
+    const ext = path.extname(name).toLowerCase();
+    const dir = this.#dir(conversationId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(path.join(dir, `${id}${ext}`), buffer, { mode: 0o600 });
+    const ref = { id, name, mime: type.mime, size: buffer.length, kind: type.kind };
+    await writeFile(path.join(dir, `${id}.json`), JSON.stringify({ ...ref, ext }), {
+      mode: 0o600,
+    });
+    return ref;
+  }
+
+  async #meta(conversationId, id) {
+    if (!SAFE_ID.test(id)) return null;
+    try {
+      const meta = JSON.parse(
+        await readFile(path.join(this.#dir(conversationId), `${id}.json`), 'utf8'),
+      );
+      if (meta.id !== id || !ATTACHMENT_TYPES.has(meta.ext)) return null;
+      return meta;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Absolute file path + ref, or null. Never escapes the store. */
+  async resolve(conversationId, id) {
+    const meta = await this.#meta(conversationId, id);
+    if (!meta) return null;
+    const file = path.join(this.#dir(conversationId), `${id}${meta.ext}`);
+    if (!inside(this.root, file)) return null;
+    try {
+      const info = await stat(file);
+      if (!info.isFile()) return null;
+      return { file, size: info.size, ref: meta };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Image bytes for multimodal model input (bounded by upload caps). */
+  async readImage(conversationId, ref) {
+    if (!ref || typeof ref !== 'object' || ref.kind !== 'image') return null;
+    const resolved = await this.resolve(conversationId, ref.id);
+    if (!resolved) return null;
+    const buffer = await readFile(resolved.file);
+    return { mime: resolved.ref.mime, dataBase64: buffer.toString('base64') };
+  }
+
+  async removeConversation(conversationId) {
+    if (!SAFE_ID.test(conversationId)) return;
+    await rm(path.join(this.root, conversationId), { recursive: true, force: true });
+  }
+
+  /** Branch: copy the whole attachment dir so the branch owns its files. */
+  async copyConversation(sourceId, targetId) {
+    if (!SAFE_ID.test(sourceId) || !SAFE_ID.test(targetId)) return;
+    try {
+      await cp(path.join(this.root, sourceId), path.join(this.root, targetId), {
+        recursive: true,
+        force: false,
+        errorOnExist: false,
+      });
+    } catch {
+      // No attachments yet: nothing to copy.
+    }
+  }
+}
+
+/**
+ * Resolve a project-relative media path (assistant convention:
+ * ![说明](相对路径) / [文件](相对路径)) inside the project directory.
+ * Returns { file, size, mime, name } or null; traversal/symlink escape
+ * and non-whitelist types are refused.
+ */
+export async function resolveProjectMedia(projectDirectory, relativePath) {
+  if (typeof relativePath !== 'string' || !relativePath || relativePath.length > 512) return null;
+  const type = attachmentTypeFor(relativePath);
+  if (!type) return null;
+  const root = path.resolve(projectDirectory);
+  const file = path.resolve(root, relativePath);
+  if (!inside(root, file) || file === root) return null;
+  try {
+    const { realpath } = await import('node:fs/promises');
+    const actualRoot = await realpath(root);
+    const actualFile = await realpath(file);
+    if (!inside(actualRoot, actualFile)) return null;
+    const info = await stat(actualFile);
+    if (!info.isFile() || info.size > 64 * 1024 * 1024) return null;
+    return {
+      file: actualFile,
+      size: info.size,
+      mime: type.mime,
+      kind: type.kind,
+      name: path.basename(relativePath),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Serve a file with correct Content-Type and single-Range support. */
+export function serveMediaFile(request, response, { file, size, mime, name, download }) {
+  const disposition = `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(name)}`;
+  const headers = {
+    'Content-Type': mime,
+    'Accept-Ranges': 'bytes',
+    'Content-Disposition': disposition,
+    'Cache-Control': 'private, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? '');
+  if (range && (range[1] || range[2])) {
+    let start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    let end = range[1] && range[2] ? Number(range[2]) : size - 1;
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start > end ||
+      start >= size
+    ) {
+      response.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      response.end();
+      return;
+    }
+    end = Math.min(end, size - 1);
+    response.writeHead(206, {
+      ...headers,
+      'Content-Range': `bytes ${start}-${end}/${size}`,
+      'Content-Length': String(end - start + 1),
+    });
+    if (request.method === 'HEAD') return response.end();
+    createReadStream(file, { start, end }).pipe(response);
+    return;
+  }
+  response.writeHead(200, { ...headers, 'Content-Length': String(size) });
+  if (request.method === 'HEAD') return response.end();
+  createReadStream(file).pipe(response);
+}

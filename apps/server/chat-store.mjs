@@ -779,7 +779,10 @@ export class ChatStore {
         );
         const nextTitle =
           firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
-            ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
+            ? (
+                input.text.trim() ||
+                `附件记录：${input.attachments.map((a) => (typeof a === 'string' ? a : a.name)).join('、')}`
+              ).slice(0, 15)
             : conversation.title;
         this.db
           .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
@@ -826,7 +829,10 @@ export class ChatStore {
         );
         const nextTitle =
           firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
-            ? (input.text.trim() || `附件记录：${input.attachments.join('、')}`).slice(0, 15)
+            ? (
+                input.text.trim() ||
+                `附件记录：${input.attachments.map((a) => (typeof a === 'string' ? a : a.name)).join('、')}`
+              ).slice(0, 15)
             : conversation.title;
         this.db
           .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?')
@@ -1201,7 +1207,7 @@ export class ChatStore {
             timestamp,
           });
           if (this.pinnedIds.has(source.id)) this.pinnedIds.add(id);
-          return id;
+          return { sourceId: source.id, id };
         });
         if (!copies.length) {
           const id = `conversation-${randomUUID()}`;
@@ -1210,10 +1216,13 @@ export class ChatStore {
             projectId: targetProjectId,
             title: DEFAULT_CONVERSATION_TITLE,
           });
-          copies.push(id);
+          copies.push({ sourceId: null, id });
         }
         this._persistPinned();
-        return { conversations: copies.map((id) => this._conversation(id)) };
+        return {
+          conversations: copies.map((copy) => this._conversation(copy.id)),
+          copies,
+        };
       });
     });
   }

@@ -6139,3 +6139,15 @@ select {
     flex-wrap: wrap;
   }
 }
+
+/* Attachments & media (0.1.6.0) */
+.attachment-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 8px; }
+.attachment-chip-name { display: inline-flex; flex-direction: column; line-height: 1.2; }
+.attachment-chip-name small { opacity: .65; font-size: 11px; }
+.attachment-uploading { font-size: 12px; opacity: .7; align-self: center; }
+.message-attachment-image { display: block; margin-top: 6px; }
+.message-attachment-image img { max-width: min(320px, 80vw); max-height: 320px; border-radius: 12px; display: block; }
+.md-video { max-width: min(480px, 100%); width: 100%; border-radius: 12px; display: block; margin-top: 6px; background: #000; }
+.md-audio { width: min(360px, 100%); display: block; margin-top: 6px; }
+.md-download-card { display: inline-flex; align-items: center; gap: 8px; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border, rgba(127,127,127,.35)); border-radius: 12px; text-decoration: none; color: inherit; }
+.md-download-card small { display: block; opacity: .65; font-size: 11px; }

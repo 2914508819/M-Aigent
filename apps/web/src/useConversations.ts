@@ -11,6 +11,7 @@ import {
   deleteConversation as deleteConversationRequest,
   getConversation,
   importConversations,
+  isMessageAttachment,
   legacyEntries,
   loadConversations,
   mergeConversations,
@@ -105,8 +106,7 @@ function initialOutbox(): { items: PendingMessage[]; error: string } {
           typeof item.createdAt === 'string' &&
           ['sending', 'failed'].includes(item.status) &&
           (item.attachments === undefined ||
-            (Array.isArray(item.attachments) &&
-              item.attachments.every((value: unknown) => typeof value === 'string'))) &&
+            (Array.isArray(item.attachments) && item.attachments.every(isMessageAttachment))) &&
           (item.toolsEnabled === undefined || typeof item.toolsEnabled === 'boolean'),
       )
     )
@@ -825,7 +825,7 @@ export function useConversations({
       project: Project,
       conversation: Conversation,
       text: string,
-      attachments: string[],
+      attachments: import('./domain/types').MessageAttachment[],
       model?: string,
       toolsEnabled?: boolean,
     ) => {

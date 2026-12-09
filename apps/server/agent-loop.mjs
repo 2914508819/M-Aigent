@@ -131,7 +131,7 @@ function modelParameters(schema) {
 // Plain-chat fallback history: drop tool-role messages and assistant
 // toolCalls so a provider that rejected tools never sees tool-shaped
 // history in the retry either.
-function cleanFallbackMessages(messages) {
+function cleanFallbackMessages(messages, { stripImages = false } = {}) {
   const cleaned = [];
   for (const message of messages) {
     if (message.role === 'tool') continue;
@@ -140,11 +140,18 @@ function cleanFallbackMessages(messages) {
         cleaned.push({ role: 'assistant', content: message.content });
       continue;
     }
-    if (typeof message.content === 'string' && message.content.trim())
-      cleaned.push({ role: message.role, content: message.content });
+    const images = !stripImages && message.images?.length ? message.images : undefined;
+    if ((typeof message.content === 'string' && message.content.trim()) || images)
+      cleaned.push({
+        role: message.role,
+        content: message.content || '[图片附件]',
+        ...(images ? { images } : {}),
+      });
   }
   return cleaned;
 }
+
+export const historyHasImages = (messages) => messages.some((message) => message.images?.length);
 
 function resultSummary(name, value, status) {
   if (status === 'denied') return '已拒绝执行';
@@ -235,6 +242,7 @@ export async function runAgentLoop({
   let toolMs = 0;
   const toolStepDetails = [];
   let toolsFallback = false;
+  let mediaFallback = false;
 
   const emitDelta = (text) => {
     if (!text) return;
@@ -288,8 +296,9 @@ export async function runAgentLoop({
       const upstreamStatus = Number(
         error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
       );
+      const imagesSuspect = historyHasImages(messages) && !mediaFallback;
       const toolsSuspect =
-        toolDefinitions.length > 0 &&
+        (toolDefinitions.length > 0 || imagesSuspect) &&
         !toolsFallback &&
         // Whitespace/reasoning-only increments before the error event
         // must not block the fallback (chat relays often stream a
@@ -303,11 +312,14 @@ export async function runAgentLoop({
           error?.code,
         );
       if (!toolsSuspect) throw error;
-      toolsFallback = true;
+      toolsFallback = toolDefinitions.length > 0;
+      mediaFallback = imagesSuspect;
       content = '';
       roundText = '';
       sendEvent('tools_fallback', {
-        reason: '该模型不支持工具，已回退纯聊天',
+        reason: mediaFallback
+          ? '该模型可能不支持图片，已仅发送文本'
+          : '该模型不支持工具，已回退纯聊天',
       });
       await capabilities.recordToolLog({
         conversationId,
@@ -316,10 +328,13 @@ export async function runAgentLoop({
         status: 'failed',
         durationMs: null,
         argumentsSummary: '',
-        summary: `上游拒绝工具参数（HTTP ${upstreamStatus}），已回退纯聊天`,
+        summary: `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}），已回退纯文本`,
       });
       try {
-        reply = await invoke(false, cleanFallbackMessages(messages));
+        reply = await invoke(
+          false,
+          cleanFallbackMessages(messages, { stripImages: mediaFallback }),
+        );
       } catch (fallbackError) {
         // Say the fallback already happened; a bare second 502 reads
         // as "fallback never ran" and invites blind retries.
@@ -332,7 +347,7 @@ export async function runAgentLoop({
         wrapped.toolsFallback = true;
         throw wrapped;
       }
-      reply = { ...reply, toolsFallback: true };
+      reply = { ...reply, toolsFallback, mediaFallback };
     }
     if (!roundText && reply.content) roundDelta(reply.content);
     if (reply.model) replyModel = reply.model;
@@ -613,6 +628,7 @@ export async function runAgentLoop({
     error.usage = usageSeen ? usage : null;
     error.model = replyModel;
     if (toolsFallback) error.toolsFallback = true;
+    if (mediaFallback) error.mediaFallback = true;
     throw error;
   }
 
@@ -624,5 +640,6 @@ export async function runAgentLoop({
     toolMs,
     toolStepDetails,
     toolsFallback,
+    mediaFallback,
   };
 }

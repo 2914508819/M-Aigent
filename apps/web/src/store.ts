@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { WorkspaceState } from './domain/types';
 import { freshState } from './data/demo';
 import { ROOT_PROJECT_ID, uid } from './domain/project';
-import { legacyEntries, type LegacyArchive } from './conversation-runtime';
+import { isMessageAttachment, legacyEntries, type LegacyArchive } from './conversation-runtime';
 
 export const STORAGE_KEY = 'm-aigent.ui-preview.v1';
 export const LEGACY_KEY = 'm-aigent.legacy-conversations.v1';
@@ -43,7 +43,7 @@ function isWorkspace(value: unknown): value is WorkspaceState {
                 typeof message.text === 'string' &&
                 (message.attachments === undefined ||
                   (Array.isArray(message.attachments) &&
-                    message.attachments.every((item) => typeof item === 'string'))),
+                    message.attachments.every(isMessageAttachment))),
             ),
         ),
     ) &&

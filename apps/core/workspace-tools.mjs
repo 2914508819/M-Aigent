@@ -172,7 +172,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
       id: 'file.write',
       name: 'file_write',
       description:
-        '把文本写入当前项目目录内的文件（相对路径，父目录自动创建）。mode=overwrite 覆盖，append 追加。',
+        '把文本写入当前项目目录内的文件（相对路径，父目录自动创建）。mode=overwrite 覆盖，append 追加。生成图片/视频/音频等媒体文件后，在回复里用 ![说明](相对路径) 引用即可展示播放，普通文件用 [文件名](相对路径) 给出下载卡片。',
       sideEffects: 'write',
       risk: 'write',
       inputSchema: {
@@ -236,7 +236,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
       id: 'shell.exec',
       name: 'shell_exec',
       description:
-        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。',
+        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。生成的媒体文件在回复里用 ![说明](相对路径) 引用展示。',
       sideEffects: 'execute',
       risk: 'execute',
       inputSchema: {

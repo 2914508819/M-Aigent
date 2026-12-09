@@ -25,7 +25,15 @@ import {
   X,
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
-import type { ChatMessage, Conversation, Project, ToolStepSummary } from '../domain/types';
+import type {
+  AttachmentRef,
+  ChatMessage,
+  Conversation,
+  MessageAttachment,
+  Project,
+  ToolStepSummary,
+} from '../domain/types';
+import { attachmentUrl, uploadAttachment } from '../conversation-runtime';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
 import {
@@ -63,6 +71,11 @@ export function formatDurationMs(ms: number) {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}分 ${seconds % 60}秒`;
   return `${Math.floor(minutes / 60)}时 ${minutes % 60}分`;
+}
+export function formatFileSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, '')} MB`;
 }
 const formatCount = (value: number) => Math.round(value).toLocaleString('en-US');
 
@@ -265,7 +278,7 @@ export function ChatPage({
     project: Project,
     conversation: Conversation,
     text: string,
-    attachments: string[],
+    attachments: MessageAttachment[],
     model?: string,
     toolsEnabled?: boolean,
   ) => Promise<boolean>;
@@ -277,7 +290,10 @@ export function ChatPage({
 }) {
   const [draft, setDraft] = useState('');
   const [openStat, setOpenStat] = useState<'session' | 'usage' | null>(null);
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachments, setAttachments] = useState<Array<{ ref: AttachmentRef; preview?: string }>>(
+    [],
+  );
+  const [uploading, setUploading] = useState(false);
   // Model selection comes straight from Magpie's service interface
   // (/v1/models via the gateway client); the choice persists locally.
   const [models, setModels] = useState<GatewayModel[] | null>(null);
@@ -370,7 +386,7 @@ export function ChatPage({
   // place to chat. Creating a project is an optional entry, not a gate.
   const writable = (isRoot || isProject) && conversation.storage === 'server' && chatReady;
 
-  async function deliver(text: string, files: string[]) {
+  async function deliver(text: string, files: MessageAttachment[]) {
     if (sendLock.current || sending || !writable || (!text.trim() && files.length === 0))
       return false;
     sendLock.current = true;
@@ -389,7 +405,12 @@ export function ChatPage({
   }
   async function send(event?: FormEvent) {
     event?.preventDefault();
-    if (await deliver(draft, attachments)) {
+    if (
+      await deliver(
+        draft,
+        attachments.map((item) => item.ref),
+      )
+    ) {
       setDraft('');
       setAttachments([]);
       textarea.current?.focus();
@@ -400,6 +421,31 @@ export function ChatPage({
   function regenerate(message: ChatMessage) {
     if (sending || !writable) return;
     regenerateMessage?.(message.id, selectedModel || undefined, toolsEnabled);
+  }
+
+  async function addFiles(files: FileList | File[]) {
+    const list = Array.from(files);
+    if (!list.length || !writable) return;
+    if (attachments.length + list.length > 6) {
+      notify('附件最多 6 个。');
+      return;
+    }
+    setUploading(true);
+    try {
+      for (const file of list) {
+        try {
+          const ref = await uploadAttachment(conversation.id, file);
+          setAttachments((items) => [
+            ...items,
+            { ref, preview: ref.kind === 'image' ? URL.createObjectURL(file) : undefined },
+          ]);
+        } catch (error) {
+          notify(error instanceof Error ? error.message : '附件上传失败。');
+        }
+      }
+    } finally {
+      setUploading(false);
+    }
   }
 
   // dsh-style session/usage stat pills under the composer. Turns are
@@ -518,19 +564,67 @@ export function ChatPage({
                     ) : message.role === 'assistant' ? (
                       message.text && (
                         <Suspense fallback={<p className="streaming-plain">{message.text}</p>}>
-                          <MarkdownMessage text={message.text} />
+                          <MarkdownMessage text={message.text} conversationId={conversation.id} />
                         </Suspense>
                       )
                     ) : (
                       message.text && <p className="user-message-text">{message.text}</p>
                     )}
-                    {message.attachments?.map((name, attachmentIndex) => (
-                      <div className="message-attachment" key={`${name}-${attachmentIndex}`}>
-                        <Paperclip size={13} />
-                        {name}
-                        <small>仅名称</small>
-                      </div>
-                    ))}
+                    {message.attachments?.map((entry, attachmentIndex) =>
+                      typeof entry === 'string' ? (
+                        <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
+                          <Paperclip size={13} />
+                          {entry}
+                          <small>仅名称</small>
+                        </div>
+                      ) : entry.kind === 'image' ? (
+                        <a
+                          key={entry.id}
+                          className="message-attachment-image"
+                          href={attachmentUrl(conversation.id, entry.id)}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label={`查看图片 ${entry.name}`}
+                        >
+                          <img
+                            src={attachmentUrl(conversation.id, entry.id)}
+                            alt={entry.name}
+                            loading="lazy"
+                          />
+                        </a>
+                      ) : entry.kind === 'video' ? (
+                        <video
+                          key={entry.id}
+                          className="md-video"
+                          src={attachmentUrl(conversation.id, entry.id)}
+                          controls
+                          preload="metadata"
+                          aria-label={entry.name}
+                        />
+                      ) : entry.kind === 'audio' ? (
+                        <audio
+                          key={entry.id}
+                          className="md-audio"
+                          src={attachmentUrl(conversation.id, entry.id)}
+                          controls
+                          preload="metadata"
+                          aria-label={entry.name}
+                        />
+                      ) : (
+                        <a
+                          key={entry.id}
+                          className="md-download-card"
+                          href={attachmentUrl(conversation.id, entry.id, true)}
+                          download
+                        >
+                          <FileText size={16} aria-hidden="true" />
+                          <span>
+                            {entry.name}
+                            <small>{formatFileSize(entry.size)}</small>
+                          </span>
+                        </a>
+                      ),
+                    )}
                     {message.role === 'assistant' && !receipt && message.note && (
                       <p className="tools-fallback-note" role="status">
                         {message.note}
@@ -674,22 +768,38 @@ export function ChatPage({
           </div>
         </div>
         <div className="composer-area">
-          <form className="composer" onSubmit={send}>
+          <form
+            className="composer"
+            onSubmit={send}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              event.preventDefault();
+              void addFiles(event.dataTransfer.files);
+            }}
+          >
             {attachments.length > 0 && (
               <div className="attachment-list">
-                {attachments.map((name, index) => (
-                  <span className="attachment-chip" key={`${name}-${index}`}>
-                    <FileText size={13} />
-                    {name}
+                {attachments.map((item, index) => (
+                  <span className="attachment-chip" key={item.ref.id}>
+                    {item.preview ? (
+                      <img className="attachment-thumb" src={item.preview} alt={item.ref.name} />
+                    ) : (
+                      <FileText size={13} />
+                    )}
+                    <span className="attachment-chip-name">
+                      {item.ref.name}
+                      <small>{formatFileSize(item.ref.size)}</small>
+                    </span>
                     <button
                       type="button"
-                      aria-label={`移除附件 ${name}`}
+                      aria-label={`移除附件 ${item.ref.name}`}
                       onClick={() => setAttachments((items) => items.filter((_, i) => i !== index))}
                     >
                       <X size={12} />
                     </button>
                   </span>
                 ))}
+                {uploading && <span className="attachment-uploading">上传中…</span>}
               </div>
             )}
             <textarea
@@ -700,6 +810,13 @@ export function ChatPage({
               disabled={!writable}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              onPaste={(event) => {
+                const files = Array.from(event.clipboardData.files);
+                if (files.length) {
+                  event.preventDefault();
+                  void addFiles(files);
+                }
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
@@ -711,7 +828,7 @@ export function ChatPage({
               <div className="composer-tools">
                 <IconButton
                   icon={Plus}
-                  label="选择演示附件"
+                  label="添加附件"
                   disabled={!writable || sending}
                   onClick={() => fileInput.current?.click()}
                 />
@@ -720,15 +837,10 @@ export function ChatPage({
                   type="file"
                   multiple
                   hidden
-                  aria-label="演示附件选择"
+                  aria-label="附件选择"
+                  accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip"
                   onChange={(event) => {
-                    const names = Array.from(event.target.files ?? []).map((file) => file.name);
-                    if (names.some((name) => name.length > 255)) {
-                      notify('附件名称请控制在 255 字符以内。');
-                      return;
-                    }
-                    setAttachments((items) => [...items, ...names].slice(0, 6));
-                    notify('附件仅保留名称，不读取内容，也不会上传。');
+                    void addFiles(event.target.files ?? []);
                     event.target.value = '';
                   }}
                 />
@@ -797,7 +909,7 @@ export function ChatPage({
                 <button
                   type="submit"
                   className="send-button"
-                  disabled={!writable || (!draft.trim() && attachments.length === 0)}
+                  disabled={!writable || uploading || (!draft.trim() && attachments.length === 0)}
                   aria-label="发送消息"
                 >
                   <ArrowUp size={19} strokeWidth={2} />

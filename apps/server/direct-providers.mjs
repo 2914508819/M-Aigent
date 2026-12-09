@@ -203,7 +203,7 @@ async function postJson(url, headers, payload, env) {
 }
 
 // Internal agent-loop message shapes (host-side only):
-//   { role: 'system'|'user'|'assistant', content }
+//   { role: 'system'|'user'|'assistant', content, images?: [{mime, dataBase64}] }
 //   { role: 'assistant', content, toolCalls: [{ id, name, arguments }] }
 //   { role: 'tool', toolCallId, name, content }
 // Tool definitions are neutral: [{ name, description, parameters }].
@@ -221,6 +221,8 @@ function mergePlain(messages) {
       !hasToolCalls(message) &&
       !isToolMessage(last) &&
       !hasToolCalls(last) &&
+      !message.images?.length &&
+      !last.images?.length &&
       last.role === message.role
     )
       last.content += `\n${message.content}`;
@@ -247,6 +249,18 @@ export function responsesInput(messages) {
           name: call.name,
           arguments: call.arguments,
         });
+    } else if (message.images?.length) {
+      // Responses multimodal: input_text + input_image (data URI).
+      input.push({
+        role: message.role,
+        content: [
+          ...(message.content ? [{ type: 'input_text', text: message.content }] : []),
+          ...message.images.map((image) => ({
+            type: 'input_image',
+            image_url: `data:${image.mime};base64,${image.dataBase64}`,
+          })),
+        ],
+      });
     } else input.push({ role: message.role, content: message.content });
   }
   return input;
@@ -265,6 +279,18 @@ export function chatMessages(messages) {
           type: 'function',
           function: { name: call.name, arguments: call.arguments },
         })),
+      };
+    if (message.images?.length)
+      // Chat multimodal: text + image_url parts (data URI).
+      return {
+        role: message.role,
+        content: [
+          ...(message.content ? [{ type: 'text', text: message.content }] : []),
+          ...message.images.map((image) => ({
+            type: 'image_url',
+            image_url: { url: `data:${image.mime};base64,${image.dataBase64}` },
+          })),
+        ],
       };
     return { role: message.role, content: message.content };
   });

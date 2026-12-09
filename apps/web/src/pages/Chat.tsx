@@ -167,6 +167,14 @@ export function ToolStepsDetails({
   );
 }
 
+/** Settled approval status badge: approve green, deny red, timeout gray. */
+export function ApprovalStatusBadge({ decision }: { decision?: 'approve' | 'deny' | 'timeout' }) {
+  if (decision === 'approve') return <Badge tone="green">已允许</Badge>;
+  if (decision === 'deny') return <Badge tone="red">拒绝</Badge>;
+  if (decision === 'timeout') return <Badge tone="gray">已超时</Badge>;
+  return <Badge tone="gray">已申请</Badge>;
+}
+
 export function ApprovalCard({
   approval,
   onDecide,
@@ -175,6 +183,7 @@ export function ApprovalCard({
   onDecide: (approvalId: string, decision: 'approve' | 'deny') => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
+  const [expanded, setExpanded] = useState(false);
   const settled = !!approval.decision;
   useEffect(() => {
     if (settled) return;
@@ -184,90 +193,154 @@ export function ApprovalCard({
   const expiresAt = Date.parse(approval.expiresAt);
   const remainingMs = Number.isNaN(expiresAt) ? null : expiresAt - now;
   const expired = !settled && remainingMs != null && remainingMs <= 0;
+  const done = settled || expired;
+  const decision = approval.decision ?? (expired ? 'timeout' : undefined);
   const disabled = settled || !!approval.deciding || expired;
+  // Waiting: expanded so the user can decide. Settled/expired: collapse
+  // to one compact line (tool name + status badge), click to re-expand.
+  const showDetails = !done || expanded;
   return (
-    <div className="approval-card" role="alertdialog" aria-label={`工具审批 ${approval.name}`}>
+    <div
+      className={`approval-card${done ? ' approval-card-settled' : ''}`}
+      role={done ? 'group' : 'alertdialog'}
+      aria-label={`工具审批 ${approval.name}`}
+    >
       <div className="approval-card-head">
-        <ShieldAlert size={16} aria-hidden="true" />
+        {decision === 'deny' ? (
+          <Ban size={16} aria-hidden="true" />
+        ) : decision === 'approve' ? (
+          <ShieldCheck size={16} aria-hidden="true" />
+        ) : (
+          <ShieldAlert size={16} aria-hidden="true" />
+        )}
         <strong>
-          请求执行工具 <span className="monospace">{approval.name}</span>
+          {done ? '权限申请 ' : '请求执行工具 '}
+          <span className="monospace">{approval.name}</span>
         </strong>
-        <Badge tone={RISK_TONE[approval.risk]}>{RISK_LABEL[approval.risk]}</Badge>
+        {done ? (
+          <ApprovalStatusBadge decision={decision} />
+        ) : (
+          <Badge tone={RISK_TONE[approval.risk]}>{RISK_LABEL[approval.risk]}</Badge>
+        )}
+        {done && (
+          <button
+            type="button"
+            className="approval-toggle"
+            aria-expanded={expanded}
+            aria-label={`${expanded ? '收起' : '展开'}权限申请 ${approval.name}`}
+            onClick={() => setExpanded((value) => !value)}
+          >
+            <ChevronDown
+              size={14}
+              className={expanded ? 'tool-steps-chevron open' : 'tool-steps-chevron'}
+              aria-hidden="true"
+            />
+          </button>
+        )}
       </div>
-      {approval.approvalPrompt && <p className="approval-summary">{approval.approvalPrompt}</p>}
-      {approval.summary && <p className="approval-summary monospace">{approval.summary}</p>}
-      <pre className="approval-arguments monospace" aria-label="工具参数">
-        {JSON.stringify(approval.arguments ?? {}, null, 2)}
-      </pre>
-      <p className="approval-note">
-        {approval.risk === 'execute'
-          ? '命令不是沙箱，会以当前用户权限在本机运行。'
-          : '批准后才会真正执行；拒绝或超时都不会执行。'}
-        {!settled && remainingMs != null && !expired
-          ? ` ${Math.ceil(remainingMs / 1000)} 秒后自动拒绝。`
-          : ''}
-      </p>
-      {approval.error && (
-        <p className="approval-error" role="alert">
-          {approval.error}
-        </p>
-      )}
-      {settled ? (
-        <p className="approval-settled" role="status">
-          {approval.decision === 'approve' ? '已允许，正在执行…' : '已拒绝，未执行。'}
-        </p>
-      ) : expired ? (
-        <p className="approval-settled" role="status">
-          审批已超时，默认拒绝，未执行。
-        </p>
-      ) : (
-        <div className="approval-actions">
-          <button
-            type="button"
-            className="button button-primary button-small"
-            disabled={disabled}
-            aria-label={`允许执行 ${approval.name}`}
-            onClick={() => onDecide(approval.approvalId, 'approve')}
-          >
-            {approval.deciding ? '提交中…' : '允许执行'}
-          </button>
-          <button
-            type="button"
-            className="button button-secondary button-small"
-            disabled={disabled}
-            aria-label={`拒绝执行 ${approval.name}`}
-            onClick={() => onDecide(approval.approvalId, 'deny')}
-          >
-            拒绝
-          </button>
-        </div>
+      {showDetails && (
+        <>
+          {approval.approvalPrompt && <p className="approval-summary">{approval.approvalPrompt}</p>}
+          {approval.summary && <p className="approval-summary monospace">{approval.summary}</p>}
+          <pre className="approval-arguments monospace" aria-label="工具参数">
+            {JSON.stringify(approval.arguments ?? {}, null, 2)}
+          </pre>
+          <p className="approval-note">
+            {approval.risk === 'execute'
+              ? '命令不是沙箱，会以当前用户权限在本机运行。'
+              : '批准后才会真正执行；拒绝或超时都不会执行。'}
+            {!settled && remainingMs != null && !expired
+              ? ` ${Math.ceil(remainingMs / 1000)} 秒后自动拒绝。`
+              : ''}
+          </p>
+          {approval.error && (
+            <p className="approval-error" role="alert">
+              {approval.error}
+            </p>
+          )}
+          {settled ? (
+            <p className="approval-settled" role="status">
+              {approval.decision === 'approve' ? '已允许，正在执行…' : '已拒绝，未执行。'}
+            </p>
+          ) : expired ? (
+            <p className="approval-settled" role="status">
+              审批已超时，默认拒绝，未执行。
+            </p>
+          ) : (
+            <div className="approval-actions">
+              <button
+                type="button"
+                className="button button-primary button-small"
+                disabled={disabled}
+                aria-label={`允许执行 ${approval.name}`}
+                onClick={() => onDecide(approval.approvalId, 'approve')}
+              >
+                {approval.deciding ? '提交中…' : '允许执行'}
+              </button>
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                disabled={disabled}
+                aria-label={`拒绝执行 ${approval.name}`}
+                onClick={() => onDecide(approval.approvalId, 'deny')}
+              >
+                拒绝
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
 }
 
-/** Settled approval in history: compact line, full card is live-only. */
+/** Settled approval in history: compact line with status badge,
+ * click to expand the request summary. */
 function ApprovalHistoryLine({
   segment,
 }: {
   segment: Extract<ReplySegment, { type: 'approval' }>;
 }) {
-  const label =
-    segment.decision === 'approve'
-      ? '已允许'
-      : segment.decision === 'timeout'
-        ? '审批超时，未执行'
-        : segment.decision === 'deny'
-          ? '已拒绝，未执行'
-          : '已申请';
+  const [expanded, setExpanded] = useState(false);
+  const hasDetails = !!(segment.summary || segment.approvalPrompt || segment.risk);
   return (
-    <p className="approval-history" role="status">
-      <ShieldCheck size={13} aria-hidden="true" />
-      <span>
-        权限申请 <span className="monospace">{segment.name}</span> · {label}
-        {segment.summary ? <small className="monospace"> {segment.summary}</small> : null}
-      </span>
-    </p>
+    <div className="approval-history" role="status">
+      <button
+        type="button"
+        className="approval-history-toggle"
+        aria-expanded={expanded}
+        aria-label={`${expanded ? '收起' : '展开'}权限申请 ${segment.name}`}
+        onClick={() => setExpanded((value) => !value)}
+      >
+        {segment.decision === 'deny' ? (
+          <Ban size={13} aria-hidden="true" />
+        ) : (
+          <ShieldCheck size={13} aria-hidden="true" />
+        )}
+        <span>
+          权限申请 <span className="monospace">{segment.name}</span>
+        </span>
+        <ApprovalStatusBadge decision={segment.decision} />
+        {hasDetails && (
+          <ChevronDown
+            size={13}
+            className={expanded ? 'tool-steps-chevron open' : 'tool-steps-chevron'}
+            aria-hidden="true"
+          />
+        )}
+      </button>
+      {expanded && hasDetails && (
+        <div className="approval-history-details">
+          {segment.risk && (
+            <p>
+              风险：<Badge tone={RISK_TONE[segment.risk]}>{RISK_LABEL[segment.risk]}</Badge>
+            </p>
+          )}
+          {segment.approvalPrompt && <p>{segment.approvalPrompt}</p>}
+          {segment.summary && <p className="monospace">{segment.summary}</p>}
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -15,6 +15,7 @@ const SETTINGS_FILE = 'tool-settings.json';
 const LOGS_FILE = 'tool-logs.json';
 export const MAX_TOOL_LOGS = 200;
 export const APPROVAL_MODES = Object.freeze(['auto', 'ask', 'deny']);
+export const INFERENCE_CHANNELS = Object.freeze(['direct', 'gateway']);
 
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failure = (status, code, message) => new AppError(status, code, message);
@@ -172,6 +173,9 @@ export class ToolSettingsStore {
       approvalMode: APPROVAL_MODES.includes(parsed?.approvalMode) ? parsed.approvalMode : 'ask',
       toolsEnabledDefault:
         typeof parsed?.toolsEnabledDefault === 'boolean' ? parsed.toolsEnabledDefault : true,
+      inferenceChannel: INFERENCE_CHANNELS.includes(parsed?.inferenceChannel)
+        ? parsed.inferenceChannel
+        : 'direct',
       tools,
       dsha,
     };
@@ -190,13 +194,20 @@ export class ToolSettingsStore {
   async update(patch) {
     if (!record(patch)) throw failure(400, 'INVALID_TOOL_SETTINGS', '工具设置应为 JSON 对象。');
     for (const key of Object.keys(patch)) {
-      if (!['approvalMode', 'toolsEnabledDefault', 'tools', 'dsha'].includes(key))
+      if (
+        !['approvalMode', 'toolsEnabledDefault', 'inferenceChannel', 'tools', 'dsha'].includes(key)
+      )
         throw failure(400, 'INVALID_TOOL_SETTINGS', `工具设置不接受 ${key} 字段。`);
     }
     if (patch.approvalMode !== undefined && !APPROVAL_MODES.includes(patch.approvalMode))
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'approvalMode 仅接受 auto、ask 或 deny。');
     if (patch.toolsEnabledDefault !== undefined && typeof patch.toolsEnabledDefault !== 'boolean')
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'toolsEnabledDefault 应为布尔值。');
+    if (
+      patch.inferenceChannel !== undefined &&
+      !INFERENCE_CHANNELS.includes(patch.inferenceChannel)
+    )
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'inferenceChannel 仅接受 direct 或 gateway。');
     if (patch.tools !== undefined) {
       if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
@@ -234,6 +245,7 @@ export class ToolSettingsStore {
       if (patch.approvalMode !== undefined) settings.approvalMode = patch.approvalMode;
       if (patch.toolsEnabledDefault !== undefined)
         settings.toolsEnabledDefault = patch.toolsEnabledDefault;
+      if (patch.inferenceChannel !== undefined) settings.inferenceChannel = patch.inferenceChannel;
       if (patch.dsha !== undefined) {
         // Saving bridge settings marks it configured. Empty token keeps the
         // stored one; token:null clears it. Token never leaves this file.

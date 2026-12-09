@@ -392,10 +392,14 @@ test('审批：ask 模式拒绝后回模型继续；批准后真正执行；超�
   assert.equal(doneOf(denied).conversation.messages.at(-1).text, '好的，不写了');
   assert.equal(denied.find((e) => e.event === 'tool_call').data.status, 'awaiting_approval');
   assert.equal(denied.find((e) => e.event === 'tool_result').data.status, 'denied');
-  assert.match(
-    f.requests[1].input.find((item) => item.type === 'function_call_output').output,
-    /TOOL_DENIED/,
-  );
+  const deniedOutput = f.requests[1].input.find(
+    (item) => item.type === 'function_call_output',
+  ).output;
+  assert.match(deniedOutput, /TOOL_DENIED/);
+  // The model is told plainly the user rejected the permission request,
+  // with the tool name, so it continues instead of retrying.
+  assert.match(deniedOutput, /用户拒绝了权限申请/);
+  assert.match(deniedOutput, /file_write/);
   await assert.rejects(readFile(path.join(f.rootDirectory, 'denied.txt')));
   // Approve.
   const approved = await f.sendStream({ id: 'msg-a2', text: '再写' }, async ({ event, data }) => {

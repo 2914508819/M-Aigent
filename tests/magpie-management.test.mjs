@@ -1657,3 +1657,82 @@ test('direct chat: no direct config falls back to the gateway path', async (t) =
     'gateway path was used',
   );
 });
+
+test('inference channel: gateway forces Magpie gateway, direct bypasses, failure names channel', async (t) => {
+  const upstream = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          model: 'gpt-fixture',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'direct hello' }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const dataDirectory = await mkdtemp(path.join(os.tmpdir(), 'channel-providers-'));
+  t.after(() => rm(dataDirectory, { recursive: true, force: true }));
+  let gatewayFails = false;
+  const f = fixture(t, {
+    dataDirectory,
+    gateway: async (requestPath) => {
+      if (requestPath !== '/v1/responses') return undefined;
+      if (gatewayFails) {
+        const error = new Error('upstream forbidden');
+        error.code = 'upstream_error';
+        error.status = 502;
+        throw error;
+      }
+      return {
+        model: 'direct/gpt-fixture',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'gateway hello' }],
+          },
+        ],
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      };
+    },
+  });
+  await f.management.connect({});
+  await f.management.saveProvider({
+    id: 'direct',
+    new: true,
+    name: 'Direct',
+    responses: `http://127.0.0.1:${upstream.address().port}/v1`,
+    key: TOKEN,
+    models: ['gpt-fixture'],
+  });
+  const messages = [{ role: 'user', content: 'hi' }];
+  const viaGateway = await f.management.chat({
+    model: 'direct/gpt-fixture',
+    messages,
+    channel: 'gateway',
+  });
+  assert.equal(viaGateway.content, 'gateway hello');
+  assert.equal(viaGateway.direct, false);
+  const viaDirect = await f.management.chat({
+    model: 'direct/gpt-fixture',
+    messages,
+    channel: 'direct',
+  });
+  assert.equal(viaDirect.content, 'direct hello');
+  assert.equal(viaDirect.direct, true);
+  gatewayFails = true;
+  await assert.rejects(
+    f.management.chat({ model: 'direct/gpt-fixture', messages, channel: 'gateway' }),
+    /当前推理通道：Magpie 代理/,
+  );
+});

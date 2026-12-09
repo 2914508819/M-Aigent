@@ -31,6 +31,7 @@ import {
   loadToolSettings,
   updateToolSettings,
   type ApprovalMode,
+  type InferenceChannel,
   type ToolSettings,
 } from '../tools-runtime';
 
@@ -537,6 +538,19 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
   );
 }
 
+const CHANNEL_OPTIONS: Array<{ id: InferenceChannel; label: string; hint: string }> = [
+  {
+    id: 'direct',
+    label: '直连',
+    hint: '直连：请求直接打供应商，快；Magpie 只管供应商与模型，路由页看不到路由过程。',
+  },
+  {
+    id: 'gateway',
+    label: 'Magpie 代理',
+    hint: 'Magpie 代理：请求走 Magpie 网关，路由页能看路由过程与调用记录；较慢，部分供应商可能失败，工具与图片按网关能力。',
+  },
+];
+
 const APPROVAL_OPTIONS: Array<{ id: ApprovalMode; label: string; hint: string }> = [
   { id: 'auto', label: '自动', hint: '写文件与执行命令也直接执行，不再询问。' },
   { id: 'ask', label: '询问', hint: '写文件与执行命令前先在对话里等你批准（推荐）。' },
@@ -615,6 +629,36 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
           </div>
         ) : (
           <>
+            <div className="setting-row approval-mode-row">
+              <div className="setting-description">
+                <h3>推理通道</h3>
+                <p>
+                  直连快，但 Magpie 路由页看不到路由过程；Magpie
+                  代理走网关，路由页能看路由过程，较慢且部分供应商可能失败。切换即时生效，不用重启。
+                </p>
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="推理通道">
+                {CHANNEL_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={id}
+                    role="radio"
+                    aria-checked={settings.inferenceChannel === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.inferenceChannel === id ? 'selected' : ''}`}
+                    onClick={() => void save({ inferenceChannel: id }, `推理通道「${label}」`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="platform-note">
+              <ShieldCheck size={16} />
+              <span>
+                {CHANNEL_OPTIONS.find((option) => option.id === settings.inferenceChannel)?.hint}
+              </span>
+            </div>
             <div className="setting-row approval-mode-row">
               <div className="setting-description">
                 <h3>审批模式</h3>

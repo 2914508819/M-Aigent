@@ -217,6 +217,7 @@ export async function runAgentLoop({
 }) {
   const settings = await capabilities.getToolSettings();
   const enabled = toolsEnabled ?? settings.toolsEnabledDefault;
+  const inferenceChannel = settings.inferenceChannel === 'gateway' ? 'gateway' : 'direct';
   const approvalMode = settings.approvalMode;
   const { maxSteps, approvalTimeoutMs } = capabilities.agentConfig;
 
@@ -277,6 +278,7 @@ export async function runAgentLoop({
     };
     const invoke = async (withTools, overrideMessages = null) => {
       const input = {
+        channel: inferenceChannel,
         ...(model ? { model } : {}),
         messages: overrideMessages ?? messages,
         ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
@@ -538,10 +540,10 @@ export async function runAgentLoop({
               message:
                 decision === 'timeout'
                   ? '审批超时，该工具未执行。请改用其他方式或直接回答。'
-                  : '用户拒绝了该工具调用，未执行。请改用其他方式或直接回答。',
+                  : `用户拒绝了权限申请：工具 ${displayName} 未执行。不要重试该工具，请改用其他方式或直接回答。`,
             },
           }),
-          decision === 'timeout' ? '审批超时，未执行' : '用户拒绝，未执行',
+          decision === 'timeout' ? '审批超时，未执行' : '用户拒绝了权限申请，未执行',
         );
       }
     } else {

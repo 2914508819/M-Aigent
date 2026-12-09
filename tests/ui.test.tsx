@@ -285,6 +285,7 @@ globalThis.fetch = async (input, options) => {
         : [],
       approvalMode: toolSettingsState.approvalMode,
       toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
+      inferenceChannel: toolSettingsState.inferenceChannel,
       agentLoopConnected: true,
       dsha: toolSettingsState.dsha,
     });
@@ -298,6 +299,7 @@ globalThis.fetch = async (input, options) => {
     if (body.approvalMode) toolSettingsState.approvalMode = body.approvalMode;
     if (typeof body.toolsEnabledDefault === 'boolean')
       toolSettingsState.toolsEnabledDefault = body.toolsEnabledDefault;
+    if (body.inferenceChannel) toolSettingsState.inferenceChannel = body.inferenceChannel;
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
@@ -364,7 +366,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.6.2' },
+      app: { name: 'M-Aigent', version: '0.1.6.4' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -417,7 +419,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.6.2', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.6.4', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -834,6 +836,7 @@ beforeEach(() => {
   toolSettingsState = {
     approvalMode: 'ask',
     toolsEnabledDefault: true,
+    inferenceChannel: 'direct',
     tools: {},
     dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
   };
@@ -2076,7 +2079,21 @@ test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统
   await waitFor(() =>
     assert.deepEqual(approvalPosts, [{ approvalId: 'ap-1', decision: 'approve' }]),
   );
-  assert.ok(await within(card).findByText('已允许，正在执行…', { exact: true }));
+  // Settled card collapses to one line: tool name + green 已允许 badge,
+  // arguments hidden until expanded.
+  const approveBadge = await within(card).findByText('已允许', { exact: true });
+  assert.match(approveBadge.className, /badge-green/);
+  assert.equal(within(card).queryByLabelText('工具参数'), null);
+  assert.equal(within(card).queryByText('已允许，正在执行…', { exact: true }), null);
+  const expandApprove = within(card).getByRole('button', {
+    name: '展开权限申请 file_write',
+    exact: true,
+  });
+  assert.equal(expandApprove.getAttribute('aria-expanded'), 'false');
+  await user.click(expandApprove);
+  assert.equal(expandApprove.getAttribute('aria-expanded'), 'true');
+  assert.ok(within(card).getByLabelText('工具参数'));
+  assert.ok(within(card).getByText('已允许，正在执行…', { exact: true }));
   // Repeat clicks are impossible once settled.
   assert.equal(within(card).queryByRole('button', { name: /允许执行/ }), null);
   await act(async () => finishScriptedStream?.());
@@ -2144,7 +2161,16 @@ test('审批卡拒绝与过期、tools_fallback 小字提示、历史失败步�
   assert.match(card.textContent ?? '', /命令不是沙箱/);
   await user.click(within(card).getByRole('button', { name: '拒绝执行 shell_exec', exact: true }));
   await waitFor(() => assert.deepEqual(approvalPosts, [{ approvalId: 'ap-9', decision: 'deny' }]));
-  assert.ok(await within(card).findByText('已拒绝，未执行。', { exact: true }));
+  // Denied card collapses with a red 拒绝 badge replacing the risk badge.
+  const denyBadge = await within(card).findByText('拒绝', { exact: true });
+  assert.match(denyBadge.className, /badge-red/);
+  assert.equal(within(card).queryByText('执行', { exact: true }), null);
+  assert.equal(within(card).queryByLabelText('工具参数'), null);
+  await user.click(
+    within(card).getByRole('button', { name: '展开权限申请 shell_exec', exact: true }),
+  );
+  assert.ok(within(card).getByLabelText('工具参数'));
+  assert.ok(within(card).getByText('已拒绝，未执行。', { exact: true }));
   await act(async () => finishScriptedStream?.());
   assert.ok(await screen.findByText('好的，纯聊天回答。', { exact: false }));
 });
@@ -2294,8 +2320,20 @@ test('流式顺序：权限申请与文本交错渲染，不叠在一起', async
   const thirdText = await screen.findByText('第三段话。', { exact: false });
   const historyApprovals = document.querySelectorAll('.approval-history');
   assert.equal(historyApprovals.length, 2);
-  assert.match(historyApprovals[0].textContent ?? '', /权限申请 file_write · 已允许/);
-  assert.match(historyApprovals[1].textContent ?? '', /权限申请 shell_exec · 已允许/);
+  assert.match(historyApprovals[0].textContent ?? '', /权限申请 file_write/);
+  assert.match(historyApprovals[0].textContent ?? '', /已允许/);
+  assert.match(historyApprovals[1].textContent ?? '', /权限申请 shell_exec/);
+  assert.match(historyApprovals[1].textContent ?? '', /已允许/);
+  assert.ok(historyApprovals[0].querySelector('.badge-green'));
+  // History approval line expands to the request summary.
+  assert.equal(historyApprovals[0].textContent?.includes('path=one.txt'), false);
+  await user.click(
+    within(historyApprovals[0] as HTMLElement).getByRole('button', {
+      name: '展开权限申请 file_write',
+      exact: true,
+    }),
+  );
+  assert.match(historyApprovals[0].textContent ?? '', /path=one\.txt/);
   const historyFirst = screen.getByText('第一段话。', { exact: false });
   const historySecond = screen.getByText('第二段话。', { exact: false });
   assert.ok(before(historyFirst, historyApprovals[0]));
@@ -2311,6 +2349,14 @@ test('设置页审批模式与工具默认值保存到后端并回显，失败�
   assert.ok(await screen.findByText('工具与审批', { exact: true }));
   assert.match(document.body.textContent ?? '', /只读工具始终自动执行/);
   assert.match(document.body.textContent ?? '', /命令不是沙箱，会以当前用户权限在本机运行/);
+  assert.match(document.body.textContent ?? '', /推理通道/);
+  assert.match(document.body.textContent ?? '', /路由页看不到路由过程/);
+  const direct = screen.getByRole('radio', { name: '直连', exact: true });
+  await waitFor(() => assert.equal(direct.getAttribute('aria-checked'), 'true'));
+  await user.click(screen.getByRole('radio', { name: 'Magpie 代理', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.inferenceChannel, 'gateway'));
+  assert.deepEqual(toolSettingsPuts.at(-1), { inferenceChannel: 'gateway' });
+  assert.match(document.body.textContent ?? '', /路由页能看路由过程/);
   const ask = screen.getByRole('radio', { name: '询问', exact: true });
   await waitFor(() => assert.equal(ask.getAttribute('aria-checked'), 'true'));
   await user.click(screen.getByRole('radio', { name: '禁止', exact: true }));
@@ -3290,7 +3336,16 @@ test('审批卡过期后显示默认拒绝且按钮不可点', async () => {
       />,
     );
   });
-  const card = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  // Expired approval collapses too, with a gray 已超时 badge.
+  const card = await screen.findByRole('group', { name: '工具审批 shell_exec' });
+  const timeoutBadge = within(card).getByText('已超时', { exact: true });
+  assert.match(timeoutBadge.className, /badge-gray/);
+  assert.equal(within(card).queryByLabelText('工具参数'), null);
+  await act(async () =>
+    fireEvent.click(
+      within(card).getByRole('button', { name: '展开权限申请 shell_exec', exact: true }),
+    ),
+  );
   assert.ok(within(card).getByText('审批已超时，默认拒绝，未执行。', { exact: true }));
   assert.equal(within(card).queryByRole('button', { name: /允许执行|拒绝执行/ }), null);
   assert.equal(decided, 0);

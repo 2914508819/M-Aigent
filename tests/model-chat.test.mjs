@@ -32,6 +32,7 @@ async function fixture(t, modelGateway) {
   });
   const url = `http://127.0.0.1:${app.address().port}`;
   return {
+    url,
     async send(id, text) {
       const response = await fetch(`${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages`, {
         method: 'POST',
@@ -207,4 +208,31 @@ test('完整 Magpie 界面同源代理：/magpie/ 与未知 /api/* 转发，写�
   });
   assert.equal(okWrite.status, 200);
   assert.equal(proxied.at(-1).upstreamPath, '/api/provider/save');
+});
+
+test('推理通道设置即时生效：默认直连，切 Magpie 代理后 chat 带 channel=gateway', async (t) => {
+  const calls = [];
+  const f = await fixture(
+    t,
+    gateway(async (value) => {
+      calls.push(value.channel);
+      return { model: 'fake/fake-model-1', content: '好' };
+    }),
+  );
+  await f.send('msg-direct', 'hi');
+  const put = await fetch(`${f.url}/api/tools/settings`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ inferenceChannel: 'gateway' }),
+  });
+  assert.equal(put.status, 200);
+  assert.equal((await put.json()).inferenceChannel, 'gateway');
+  await f.send('msg-gateway', 'hi again');
+  assert.deepEqual(calls, ['direct', 'gateway']);
+  const bad = await fetch(`${f.url}/api/tools/settings`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ inferenceChannel: 'sideways' }),
+  });
+  assert.equal(bad.status, 400);
 });

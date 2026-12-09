@@ -1106,6 +1106,10 @@ export async function createApp(options = {}) {
                     ? payload.model
                     : process.env.MAIGENT_MODEL;
                 const reply = await modelGateway.chat({
+                  channel:
+                    (await capabilities.getToolSettings()).inferenceChannel === 'gateway'
+                      ? 'gateway'
+                      : 'direct',
                   ...(selectedModel ? { model: selectedModel } : {}),
                   messages: history,
                 });

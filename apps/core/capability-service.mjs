@@ -325,6 +325,7 @@ export async function createCapabilityService(options) {
         dsha: publicToolSettings(settings).dsha,
         approvalMode: settings.approvalMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,
+        inferenceChannel: settings.inferenceChannel ?? 'direct',
         agentLoopConnected: true,
       };
     },

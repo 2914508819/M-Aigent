@@ -938,7 +938,7 @@ export class EmbeddedMagpieManagement {
   }
 
   #chatInput(value) {
-    inputObject(value, ['model', 'messages', 'tools']);
+    inputObject(value, ['model', 'messages', 'tools', 'channel']);
     const cleanText = (content, { allowEmpty = false } = {}) => {
       if (
         typeof content !== 'string' ||
@@ -1008,21 +1008,54 @@ export class EmbeddedMagpieManagement {
       });
       if (!tools.length) tools = null;
     }
-    return { messages, model, tools };
+    const channel =
+      value.channel === undefined || value.channel === 'direct'
+        ? 'direct'
+        : value.channel === 'gateway'
+          ? 'gateway'
+          : (() => {
+              throw invalidInput();
+            })();
+    return { messages, model, tools, channel };
+  }
+
+  // Failure text names the inference channel actually used, so a gateway
+  // failure is not mistaken for a direct one (and vice versa). Code,
+  // status and details are preserved for fallback logic upstream.
+  #channelError(error, label) {
+    if (error?.code === 'MODEL_STREAM_STOPPED') return error;
+    const message =
+      typeof error?.message === 'string' && error.message ? error.message : '模型调用失败。';
+    if (message.includes('当前推理通道')) return error;
+    const wrapped = failure(
+      Number.isInteger(error?.status) ? error.status : 502,
+      typeof error?.code === 'string' ? error.code : 'MODEL_CALL_FAILED',
+      `${message.replace(/。$/u, '')}（当前推理通道：${label}）。`,
+    );
+    if (error?.details) wrapped.details = error.details;
+    if (error?.toolsFallback) wrapped.toolsFallback = true;
+    return wrapped;
   }
 
   async chatStream(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
-    const { messages, model, tools } = this.#chatInput(value);
-    const direct = await this.#directTarget(model);
+    const { messages, model, tools, channel } = this.#chatInput(value);
+    // Gateway channel skips direct entirely so Magpie records the
+    // routing process; direct channel is direct-first as before.
+    const direct = channel === 'gateway' ? null : await this.#directTarget(model);
     if (direct) {
       if (direct.entry.off)
         throw failure(409, 'MODEL_NOT_CONFIGURED', '该供应商已停用，请在路由页启用后重试。');
-      const reply = await directChatStream(direct.entry, direct.modelName, messages, {
-        onDelta,
-        onReasoning,
-        signal,
-        tools,
-      });
+      let reply;
+      try {
+        reply = await directChatStream(direct.entry, direct.modelName, messages, {
+          onDelta,
+          onReasoning,
+          signal,
+          tools,
+        });
+      } catch (error) {
+        throw this.#channelError(error, '直连');
+      }
       return {
         ...reply,
         model: `${direct.entry.id}/${direct.modelName}`,
@@ -1041,18 +1074,23 @@ export class EmbeddedMagpieManagement {
   }
 
   async chat(value = {}) {
-    const { messages, tools } = this.#chatInput(value);
+    const { messages, tools, channel } = this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
     // straight to it. Only providers saved since direct config existed
     // have an entry; anything else falls back to the gateway path below.
-    const direct = await this.#directTarget(model);
+    const direct = channel === 'gateway' ? null : await this.#directTarget(model);
     if (direct) {
       if (direct.entry.off)
         throw failure(409, 'MODEL_NOT_CONFIGURED', '该供应商已停用，请在路由页启用后重试。');
-      const reply = await directChat(direct.entry, direct.modelName, messages, process.env, {
-        tools,
-      });
+      let reply;
+      try {
+        reply = await directChat(direct.entry, direct.modelName, messages, process.env, {
+          tools,
+        });
+      } catch (error) {
+        throw this.#channelError(error, '直连');
+      }
       return {
         ...reply,
         model: `${direct.entry.id}/${direct.modelName}`,
@@ -1137,18 +1175,24 @@ export class EmbeddedMagpieManagement {
         protocol: 'gateway',
       };
     };
-    if (!tools) return gatewayCall(false);
+    const gatewayLabel =
+      channel === 'gateway' ? 'Magpie 代理' : '直连（该供应商无直连配置，已走 Magpie 网关）';
     try {
-      return await gatewayCall(true);
-    } catch (error) {
-      if (
-        ['MAGPIE_NOT_RUNNING', 'MODEL_NOT_CONFIGURED', 'MAGPIE_MANAGEMENT_CLOSED'].includes(
-          error?.code,
+      if (!tools) return await gatewayCall(false);
+      try {
+        return await gatewayCall(true);
+      } catch (error) {
+        if (
+          ['MAGPIE_NOT_RUNNING', 'MODEL_NOT_CONFIGURED', 'MAGPIE_MANAGEMENT_CLOSED'].includes(
+            error?.code,
+          )
         )
-      )
-        throw error;
-      const reply = await gatewayCall(false);
-      return { ...reply, toolsFallback: true };
+          throw error;
+        const reply = await gatewayCall(false);
+        return { ...reply, toolsFallback: true };
+      }
+    } catch (error) {
+      throw this.#channelError(error, gatewayLabel);
     }
   }
   async usage(value = {}) {

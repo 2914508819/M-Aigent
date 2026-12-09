@@ -11,6 +11,7 @@ import { ApiError, request } from './runtime';
 export type ToolKind = 'builtin' | 'dsha' | 'mcp' | 'skill';
 export type ToolRisk = 'read' | 'write' | 'execute';
 export type ApprovalMode = 'auto' | 'ask' | 'deny';
+export type InferenceChannel = 'direct' | 'gateway';
 export type ToolStepStatus = 'succeeded' | 'failed' | 'denied' | 'timeout';
 
 export interface CatalogTool {
@@ -65,12 +66,14 @@ export interface Capabilities {
   mcpConnections: McpConnection[];
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
+  inferenceChannel: InferenceChannel;
   agentLoopConnected: boolean;
   dsha?: DshaSettings;
 }
 export interface ToolSettings {
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
+  inferenceChannel: InferenceChannel;
   tools: Record<string, { enabled: boolean }>;
   dsha: DshaSettings;
 }
@@ -115,6 +118,8 @@ const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const approvalMode = (value: unknown): ApprovalMode =>
   value === 'auto' || value === 'deny' ? value : 'ask';
+const inferenceChannel = (value: unknown): InferenceChannel =>
+  value === 'gateway' ? 'gateway' : 'direct';
 
 function catalogTool(value: unknown): CatalogTool | null {
   if (!record(value) || typeof value.key !== 'string' || typeof value.name !== 'string')
@@ -168,6 +173,7 @@ export async function loadCapabilities(): Promise<Capabilities> {
     ) as unknown as McpConnection[],
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
+    inferenceChannel: inferenceChannel(result.inferenceChannel),
     agentLoopConnected: result.agentLoopConnected === true,
     dsha: dshaSettings(result.dsha),
   };
@@ -193,6 +199,7 @@ function toolSettings(result: unknown): ToolSettings {
   return {
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
+    inferenceChannel: inferenceChannel(result.inferenceChannel),
     tools,
     dsha: dshaSettings(result.dsha),
   };
@@ -206,6 +213,7 @@ export async function updateToolSettings(
   patch: Partial<{
     approvalMode: ApprovalMode;
     toolsEnabledDefault: boolean;
+    inferenceChannel: InferenceChannel;
     tools: Record<string, { enabled: boolean }>;
     dsha: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,

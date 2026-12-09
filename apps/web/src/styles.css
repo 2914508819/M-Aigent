@@ -675,6 +675,14 @@ select {
   background: var(--amber-soft);
   color: var(--amber);
 }
+.badge-red {
+  background: #c0392b;
+  color: #fff;
+}
+.badge-gray {
+  background: var(--soft);
+  color: var(--muted, var(--secondary));
+}
 .is-favorite {
   color: var(--amber);
 }
@@ -6109,6 +6117,21 @@ select {
   font-size: 12px;
   color: var(--secondary);
 }
+.approval-card-settled {
+  padding: 8px 12px;
+  border-left-color: var(--border, var(--amber-soft));
+  background: var(--surface);
+}
+.approval-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+}
 .approval-actions {
   display: flex;
   flex-wrap: wrap;
@@ -6201,18 +6224,32 @@ select {
   font-size: 11px;
 }
 
-/* Settled approval line in history segments (0.1.6.1) */
+/* Settled approval line in history segments (0.1.6.1, badge +
+   expandable since 0.1.6.4) */
 .approval-history {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
   margin: 6px 0;
   color: var(--text-muted, inherit);
   font-size: 0.85em;
+}
+.approval-history-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.approval-history-details {
+  margin: 4px 0 2px 19px;
   opacity: 0.85;
 }
-.approval-history small {
-  opacity: 0.75;
+.approval-history-details p {
+  margin: 2px 0;
   word-break: break-all;
 }
 

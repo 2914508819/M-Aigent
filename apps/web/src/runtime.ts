@@ -144,7 +144,14 @@ export function mergeWorkspace(state: WorkspaceState, snapshot: WorkspaceSnapsho
       records.delete(project.id);
       return toLocalProject(record, project);
     }
-    return project.kind === 'project' ? { ...project, directoryStatus: 'unavailable' } : project;
+    // Server snapshot is authoritative for registered projects: a local
+    // kind:'project' entry missing from it is a ghost (deleted on the
+    // server / stale cache). Demote it to a local project so drawer menu
+    // actions (pin/rename/branch/delete) run locally instead of hitting
+    // the backend and failing with PROJECT_NOT_FOUND.
+    return project.kind === 'project'
+      ? { ...project, kind: undefined, directoryStatus: 'unavailable' }
+      : project;
   });
   for (const project of records.values()) projects.push(toLocalProject(project));
   return {

@@ -3,8 +3,6 @@ import {
   Activity,
   Check,
   ChevronRight,
-  CircleHelp,
-  Command,
   Folder,
   FolderPlus,
   GitBranch,
@@ -49,6 +47,9 @@ import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
 import { RoutingPage } from './pages/Routing';
 import { SettingsPage } from './pages/Settings';
+import packageJson from '../../../package.json';
+
+const BUNDLED_VERSION = packageJson.version;
 
 const navigation = [
   { id: 'chat', label: '对话', icon: MessageCircle },
@@ -121,7 +122,7 @@ function ItemMenu({
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
-        <MoreHorizontal size={15} />
+        <MoreHorizontal size={18} />
       </button>
       {open && (
         <>
@@ -177,7 +178,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [statusTab, setStatusTab] = useState<StatusTab>('tasks');
   const [newProjectOpen, setNewProjectOpen] = useState(false);
-  const [aboutOpen, setAboutOpen] = useState(false);
+  const [serverVersion, setServerVersion] = useState('');
   const [projectAttempt, setProjectAttempt] = useState<ProjectAttempt | null>(pendingProject);
   const [projectName, setProjectName] = useState(() => pendingProject()?.name ?? '');
   const [projectError, setProjectError] = useState('');
@@ -232,6 +233,25 @@ export function App() {
     };
   }, [update]);
 
+  useEffect(() => {
+    let active = true;
+    const checkVersion = () => {
+      fetch('/api/health', { cache: 'no-store' })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((health) => {
+          if (active && health?.version) setServerVersion(String(health.version));
+        })
+        .catch(() => {});
+    };
+    checkVersion();
+    const timer = window.setInterval(checkVersion, 60_000);
+    document.addEventListener('visibilitychange', checkVersion);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', checkVersion);
+    };
+  }, []);
   useEffect(() => {
     location.hash = page;
     document.title = `M·Aigent · ${page === 'chat' ? activeProject.name : pageLabel}`;
@@ -448,6 +468,14 @@ export function App() {
       setMenuBusy(false);
     }
   }
+  function isNotFound(error: unknown) {
+    return (
+      error instanceof ApiError &&
+      (error.status === 404 ||
+        error.code === 'PROJECT_NOT_FOUND' ||
+        error.code === 'CONVERSATION_NOT_FOUND')
+    );
+  }
   function sortConversations(project: Project) {
     return [...project.conversations].sort(
       (a, b) =>
@@ -459,15 +487,22 @@ export function App() {
     void runMenuAction(async () => {
       const pinned = !project.pinned;
       if (project.kind === 'project') {
-        const record = await pinDirectoryProject(project.id, pinned);
-        setRuntime((snapshot) =>
-          snapshot
-            ? {
-                ...snapshot,
-                projects: snapshot.projects.map((item) => (item.id === record.id ? record : item)),
-              }
-            : snapshot,
-        );
+        try {
+          const record = await pinDirectoryProject(project.id, pinned);
+          setRuntime((snapshot) =>
+            snapshot
+              ? {
+                  ...snapshot,
+                  projects: snapshot.projects.map((item) =>
+                    item.id === record.id ? record : item,
+                  ),
+                }
+              : snapshot,
+          );
+        } catch (error) {
+          if (!isNotFound(error)) throw error;
+          // Ghost project: fall through to the local update below.
+        }
       }
       update((current) => ({
         ...current,
@@ -481,41 +516,51 @@ export function App() {
   function branchProject(project: Project) {
     void runMenuAction(async () => {
       if (project.kind === 'root' || project.kind === 'project') {
-        const result = await branchDirectoryProject(project.id);
-        setRuntime((snapshot) =>
-          snapshot
-            ? {
-                ...snapshot,
-                projects: [
-                  ...snapshot.projects.filter((item) => item.id !== result.project.id),
-                  result.project,
-                ],
-              }
-            : snapshot,
-        );
-        update((current) =>
-          mergeWorkspace(current, {
-            rootDirectory: runtime?.rootDirectory ?? rootDirectory,
-            projects: [
-              ...(runtime?.projects.filter((item) => item.id !== result.project.id) ?? []),
-              result.project,
-            ],
-          }),
-        );
-        chats.applyServerConversations(result.conversations);
-        const first = result.conversations[0];
-        update((current) => ({
-          ...current,
-          activeProjectId: result.project.id,
-          activeConversationId: first?.id ?? current.activeConversationId,
-        }));
-        setExpandedProjects((current) => new Set(current).add(result.project.id));
-        navigate('chat');
-        setToast(`已分支为新项目「${result.project.name}」，会话已复制。`);
-        return;
+        let result;
+        try {
+          result = await branchDirectoryProject(project.id);
+        } catch (error) {
+          if (!isNotFound(error) || project.kind === 'root') throw error;
+          result = null;
+        }
+        if (result) {
+          setRuntime((snapshot) =>
+            snapshot
+              ? {
+                  ...snapshot,
+                  projects: [
+                    ...snapshot.projects.filter((item) => item.id !== result.project.id),
+                    result.project,
+                  ],
+                }
+              : snapshot,
+          );
+          update((current) =>
+            mergeWorkspace(current, {
+              rootDirectory: runtime?.rootDirectory ?? rootDirectory,
+              projects: [
+                ...(runtime?.projects.filter((item) => item.id !== result.project.id) ?? []),
+                result.project,
+              ],
+            }),
+          );
+          chats.applyServerConversations(result.conversations);
+          const first = result.conversations[0];
+          update((current) => ({
+            ...current,
+            activeProjectId: result.project.id,
+            activeConversationId: first?.id ?? current.activeConversationId,
+          }));
+          setExpandedProjects((current) => new Set(current).add(result.project.id));
+          navigate('chat');
+          setToast(`已分支为新项目「${result.project.name}」，会话已复制。`);
+          return;
+        }
       }
       const copy: Project = {
         ...project,
+        kind: undefined,
+        directoryStatus: 'unavailable',
         id: uid('project-local'),
         name: `${project.name} 分支`,
         pinned: false,
@@ -540,8 +585,16 @@ export function App() {
   function pinConversation(project: Project, conversation: Conversation) {
     void runMenuAction(async () => {
       const pinned = !conversation.pinned;
-      if (conversation.storage === 'server') await chats.pinChat(conversation.id, pinned);
-      else
+      let serverPinned = false;
+      if (conversation.storage === 'server') {
+        try {
+          await chats.pinChat(conversation.id, pinned);
+          serverPinned = true;
+        } catch (error) {
+          if (!isNotFound(error)) throw error;
+        }
+      }
+      if (!serverPinned)
         update((current) => ({
           ...current,
           projects: current.projects.map((item) =>
@@ -561,11 +614,16 @@ export function App() {
   function branchConversation(project: Project, conversation: Conversation) {
     void runMenuAction(async () => {
       if (conversation.storage === 'server') {
-        const copy = await chats.branchChat(conversation.id);
-        setExpandedProjects((current) => new Set(current).add(project.id));
-        navigate('chat');
-        setToast(`已分支为新会话「${copy.title}」。`);
-        return;
+        try {
+          const copy = await chats.branchChat(conversation.id);
+          setExpandedProjects((current) => new Set(current).add(project.id));
+          navigate('chat');
+          setToast(`已分支为新会话「${copy.title}」。`);
+          return;
+        } catch (error) {
+          if (!isNotFound(error)) throw error;
+          // Ghost conversation: fall through to local branch below.
+        }
       }
       const copy: Conversation = {
         ...conversation,
@@ -604,27 +662,34 @@ export function App() {
     await runMenuAction(async () => {
       if (renameTarget.kind === 'project') {
         const project = renameTarget.project;
+        let renamedOnServer = false;
         if (project.kind === 'project') {
-          const record = await renameDirectoryProject(project.id, value);
-          setRuntime((snapshot) =>
-            snapshot
-              ? {
-                  ...snapshot,
-                  projects: snapshot.projects.map((item) =>
-                    item.id === record.id ? record : item,
-                  ),
-                }
-              : snapshot,
-          );
-          update((current) => ({
-            ...current,
-            projects: current.projects.map((item) =>
-              item.id === project.id
-                ? { ...item, name: record.name, directory: record.directory }
-                : item,
-            ),
-          }));
-        } else
+          try {
+            const record = await renameDirectoryProject(project.id, value);
+            renamedOnServer = true;
+            setRuntime((snapshot) =>
+              snapshot
+                ? {
+                    ...snapshot,
+                    projects: snapshot.projects.map((item) =>
+                      item.id === record.id ? record : item,
+                    ),
+                  }
+                : snapshot,
+            );
+            update((current) => ({
+              ...current,
+              projects: current.projects.map((item) =>
+                item.id === project.id
+                  ? { ...item, name: record.name, directory: record.directory }
+                  : item,
+              ),
+            }));
+          } catch (error) {
+            if (!isNotFound(error)) throw error;
+          }
+        }
+        if (!renamedOnServer)
           update((current) => ({
             ...current,
             projects: current.projects.map((item) =>
@@ -634,8 +699,16 @@ export function App() {
         setToast(`项目已改名为「${value}」。`);
       } else {
         const { project, conversation } = renameTarget;
-        if (conversation.storage === 'server') await chats.renameChat(conversation.id, value);
-        else
+        let renamedOnServer = false;
+        if (conversation.storage === 'server') {
+          try {
+            await chats.renameChat(conversation.id, value);
+            renamedOnServer = true;
+          } catch (error) {
+            if (!isNotFound(error)) throw error;
+          }
+        }
+        if (!renamedOnServer)
           update((current) => ({
             ...current,
             projects: current.projects.map((item) =>
@@ -660,7 +733,13 @@ export function App() {
       if (deleteTarget.kind === 'project') {
         const project = deleteTarget.project;
         if (project.kind === 'project') {
-          await deleteDirectoryProject(project.id);
+          try {
+            await deleteDirectoryProject(project.id);
+          } catch (error) {
+            if (!isNotFound(error)) throw error;
+            // Ghost project already gone on the server: local removal below
+            // is the success path, not an error for the user.
+          }
           chats.forgetProject(project.id);
           setRuntime((snapshot) =>
             snapshot
@@ -687,8 +766,16 @@ export function App() {
         setToast(`已删除项目「${project.name}」及其会话，目录保留在磁盘。`);
       } else {
         const { project, conversation } = deleteTarget;
-        if (conversation.storage === 'server') await chats.deleteChat(conversation.id);
-        else
+        let deletedOnServer = false;
+        if (conversation.storage === 'server') {
+          try {
+            await chats.deleteChat(conversation.id);
+            deletedOnServer = true;
+          } catch (error) {
+            if (!isNotFound(error)) throw error;
+          }
+        }
+        if (!deletedOnServer)
           update((current) => {
             const projects = current.projects.map((item) => {
               if (item.id !== project.id) return item;
@@ -767,7 +854,7 @@ export function App() {
                       aria-expanded={expanded}
                       onClick={() => toggleExpanded(project.id)}
                     >
-                      <ChevronRight size={14} className={expanded ? 'expanded' : ''} />
+                      <ChevronRight size={16} className={expanded ? 'expanded' : ''} />
                     </button>
                     <button
                       type="button"
@@ -855,60 +942,66 @@ export function App() {
         </div>
       </aside>
       <div className="workspace">
-        {page === 'chat' ? (
-          <header className="topbar chat-topbar">
-            <div className="topbar-left">
-              <IconButton
-                icon={Menu}
-                label="展开导航"
-                className="mobile-menu"
-                onClick={() => setSidebarOpen(true)}
-              />
-              <span className="chat-topbar-project">{activeProject.name}</span>
-              <span className="chat-topbar-conversation">{activeConversation.title}</span>
-            </div>
-            <div className="topbar-right">
-              <IconButton icon={MessageCirclePlus} label="新建会话" onClick={newConversation} />
-            </div>
-          </header>
-        ) : (
-          <header className="topbar">
-            <div className="topbar-left">
-              <IconButton
-                icon={Menu}
-                label="展开导航"
-                className="mobile-menu"
-                onClick={() => setSidebarOpen(true)}
-              />
-              <span className="breadcrumb-home">
-                <Layers3 size={15} />
-                工作空间
-              </span>
-              <ChevronRight size={13} className="breadcrumb-separator" />
-              <span className="breadcrumb-current">{pageLabel}</span>
-            </div>
-            <div className="topbar-right">
-              <span className="preview-indicator" title="工作空间服务连接状态">
-                <i />
-                {runtime ? '已连接' : runtimeLoading ? '连接中' : '服务离线'}
-              </span>
-              <span className="topbar-divider" />
-              <IconButton
-                icon={state.settings.theme === 'dark' ? Moon : Sun}
-                label="切换明暗主题"
-                onClick={() =>
-                  update((current) => ({
-                    ...current,
-                    settings: {
-                      ...current.settings,
-                      theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
-                    },
-                  }))
-                }
-              />
-              <IconButton icon={CircleHelp} label="原型说明" onClick={() => setAboutOpen(true)} />
-            </div>
-          </header>
+        <header className={`topbar ${page === 'chat' ? 'chat-topbar' : ''}`}>
+          <div className="topbar-left">
+            <IconButton
+              icon={Menu}
+              label="展开导航"
+              className="mobile-menu"
+              onClick={() => setSidebarOpen(true)}
+            />
+            {page === 'chat' ? (
+              <>
+                <span className="chat-topbar-folder" aria-hidden="true">
+                  <Folder size={17} className={`folder-${activeProject.color}`} />
+                </span>
+                <span className="chat-topbar-project">{activeProject.name}</span>
+                <span className="chat-topbar-conversation">{activeConversation.title}</span>
+              </>
+            ) : (
+              <>
+                <span className="breadcrumb-home">
+                  <Layers3 size={15} />
+                  工作空间
+                </span>
+                <ChevronRight size={13} className="breadcrumb-separator" />
+                <span className="breadcrumb-current">{pageLabel}</span>
+              </>
+            )}
+          </div>
+          <div className="topbar-right">
+            <IconButton
+              icon={MessageCirclePlus}
+              label="新建会话"
+              onClick={() => {
+                navigate('chat');
+                newConversation();
+              }}
+            />
+            <IconButton
+              icon={state.settings.theme === 'dark' ? Moon : Sun}
+              label="切换明暗主题"
+              onClick={() =>
+                update((current) => ({
+                  ...current,
+                  settings: {
+                    ...current.settings,
+                    theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
+                  },
+                }))
+              }
+            />
+          </div>
+        </header>
+        {serverVersion && serverVersion !== BUNDLED_VERSION && (
+          <div className="runtime-warning" role="alert">
+            <span>
+              有新版本 {serverVersion}（当前页面 {BUNDLED_VERSION}），刷新即可使用新界面。
+            </span>
+            <button type="button" onClick={() => location.reload()}>
+              立即刷新
+            </button>
+          </div>
         )}
         {storageError && (
           <div className="storage-warning" role="alert">
@@ -1203,51 +1296,6 @@ export function App() {
               {menuBusy ? '删除中…' : '删除'}
             </button>
           </div>
-        </Modal>
-      )}
-      {aboutOpen && (
-        <Modal
-          title="这是你的工作空间，正在生长。"
-          subtitle="M·Aigent · 服务端会话 0.1"
-          onClose={() => setAboutOpen(false)}
-        >
-          <div className="about-illustration">
-            <span className="brand-mark large">
-              m<span>✦</span>
-            </span>
-          </div>
-          <p className="about-text">
-            独立的个人 Agent 工作空间，默认对接 Magpie
-            网关；路由页提供精简管理界面，任务、会话与工具由 M·Aigent 组织。
-          </p>
-          <div className="about-facts">
-            <span>
-              <Check size={15} />
-              真实目录由 Node.js 创建，项目登记保存在服务端
-            </span>
-            <span>
-              <Check size={15} />
-              会话与消息保存在服务端；偏好留在当前浏览器
-            </span>
-            <span>
-              <Check size={15} />
-              Magpie 内置状态、目录、用量与管理写入已接入；推理待接
-            </span>
-            <span>
-              <Command size={15} />
-              Agent 模型循环、通用执行与设备连接尚未接入
-            </span>
-          </div>
-          <p className="field-hint">
-            项目目录与会话存储已接入；任务、设备、授权和工具页仍含原型演示，模型循环尚未接通，不操作其他本地应用或手机。
-          </p>
-          <button
-            type="button"
-            className="button button-primary full-width"
-            onClick={() => setAboutOpen(false)}
-          >
-            继续探索
-          </button>
         </Modal>
       )}
     </div>

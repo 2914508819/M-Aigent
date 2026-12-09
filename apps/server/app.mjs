@@ -255,11 +255,22 @@ function staticHandler(directory) {
     if (!opened && !assetPath && !path.extname(pathname) && acceptsHtml)
       opened = await openFile(rootDirectory, '/index.html');
     if (!opened) throw new AppError(404, 'STATIC_NOT_FOUND', '未找到所请求的静态资源。');
+    const isIndex = path.basename(opened.filename) === 'index.html';
+    const isHashedAsset =
+      assetPath && /-[A-Za-z0-9_-]{8,}\.[^.]+$/.test(path.basename(opened.filename));
     response.writeHead(200, {
       'Content-Type':
         MIME.get(path.extname(opened.filename).toLowerCase()) ?? 'application/octet-stream',
       'Content-Length': String(opened.stat.size),
-      'Cache-Control': 'no-cache',
+      // index.html must never be cached, otherwise mobile browsers keep
+      // loading the previous build's hashed assets after an update.
+      // Hashed assets are content-addressed, so they can be immutable.
+      'Cache-Control': isIndex
+        ? 'no-store, no-cache, must-revalidate'
+        : isHashedAsset
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache',
+      ...(isIndex ? { Pragma: 'no-cache', Expires: '0' } : {}),
     });
     if (request.method === 'HEAD') {
       await opened.handle.close();

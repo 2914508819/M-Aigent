@@ -4906,6 +4906,11 @@ select {
   height: calc(52px * var(--ui-scale, 1));
   padding: 0 14px;
 }
+.chat-topbar-folder {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
 .chat-topbar-project {
   font-size: 14px;
   font-weight: 600;
@@ -4941,11 +4946,12 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 28px;
+  width: 30px;
+  height: 36px;
   flex-shrink: 0;
-  border-radius: 6px;
-  color: var(--muted);
+  border-radius: 8px;
+  color: var(--secondary);
+  opacity: 1;
 }
 .project-expand:hover {
   background: var(--soft);
@@ -5001,11 +5007,13 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 28px;
-  border-radius: 6px;
-  color: var(--muted);
-  opacity: 0.55;
+  width: 34px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  color: var(--secondary);
+  background: var(--soft);
+  opacity: 1;
 }
 .project-row:hover .item-menu-button,
 .conversation-row:hover .item-menu-button,

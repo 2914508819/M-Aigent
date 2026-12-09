@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.3.3' },
+      app: { name: 'M-Aigent', version: '0.1.3.4' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -255,6 +255,8 @@ globalThis.fetch = async (input, options) => {
       message:
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
+  if (path === '/api/health' && method === 'GET')
+    return json({ service: 'm-aigent', version: '0.1.3.4', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -590,11 +592,29 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
   assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
-  // Chat topbar is one clean row: drawer button + project name + new chat.
+  // Chat topbar is one clean row: drawer + folder/project name on the left,
+  // new conversation + theme toggle on the right. No help (?), no 已连接,
+  // and no second row.
   const topbar = document.querySelector('.chat-topbar')!;
-  assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '展开导航', exact: true }));
+  const drawerButton = within(topbar as HTMLElement).getByRole('button', {
+    name: '展开导航',
+    exact: true,
+  });
+  assert.ok(drawerButton);
+  assert.ok(topbar.querySelector('.chat-topbar-folder'));
   assert.equal(topbar.querySelector('.chat-topbar-project')?.textContent, '默认对话');
+  assert.equal(
+    drawerButton.compareDocumentPosition(topbar.querySelector('.chat-topbar-folder')!) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
   assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '新建会话', exact: true }));
+  assert.ok(
+    within(topbar as HTMLElement).getByRole('button', { name: '切换明暗主题', exact: true }),
+  );
+  assert.equal(within(topbar as HTMLElement).queryByRole('button', { name: '原型说明' }), null);
+  assert.equal(topbar.textContent?.includes('已连接'), false);
+  assert.equal(document.querySelectorAll('header.topbar').length, 1);
   assert.equal(document.querySelector('.conversation-header'), null);
   assert.equal(screen.queryByRole('combobox', { name: '切换项目', exact: true }), null);
   assert.equal(screen.queryByRole('combobox', { name: '切换对话', exact: true }), null);
@@ -607,6 +627,17 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   assert.equal(sidebar.querySelector('.user-profile'), null);
   assert.ok(within(sidebar).getByRole('button', { name: '默认对话', exact: true }));
   assert.ok(within(sidebar).getByRole('button', { name: '新建项目', exact: true }));
+  // Project expand + menu buttons are always visible (not hover-only).
+  assert.ok(
+    within(sidebar).getByRole('button', { name: '收起项目「默认对话」的会话', exact: true }),
+  );
+  assert.ok(within(sidebar).getByRole('button', { name: '项目菜单：默认对话', exact: true }));
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  const menuButtonCss = styles.match(/\.item-menu-button \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(menuButtonCss, /opacity:\s*1/);
+  assert.match(menuButtonCss, /width:\s*34px/);
+  assert.doesNotMatch(menuButtonCss, /opacity:\s*0/);
   // Sending directly chats in the root/default project.
   await user.type(textbox, '测试');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
@@ -617,28 +648,17 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   assert.equal(postCount, 0);
 });
 
-test('原型说明明确默认 Magpie 精简门面，区分管理写入与待接推理', async () => {
+test('非对话页顶栏同样无 ? 与已连接，右侧为新建会话加日月模式', async () => {
   const user = await start();
-  const gatewayRequests = fetchRequests.filter(({ url }) => url.startsWith('/api/model-gateway'));
   await navigate(user, '状态');
-  await user.click(screen.getByRole('button', { name: '原型说明', exact: true }));
-  const dialog = screen.getByRole('dialog', { name: '这是你的工作空间，正在生长。' });
-  assert.match(dialog.querySelector('.about-text')?.textContent ?? '', /默认对接 Magpie\s*网关/);
-  assert.match(dialog.textContent ?? '', /路由页提供精简管理界面/);
-  assert.ok(within(dialog).getByText('Magpie 内置状态、目录、用量与管理写入已接入；推理待接'));
-  assert.ok(within(dialog).getByText('Agent 模型循环、通用执行与设备连接尚未接入'));
-  assert.doesNotMatch(
-    dialog.textContent ?? '',
-    /模型、执行、设备连接与路由尚未接入|路由方向作为参照/,
+  const topbar = document.querySelector('header.topbar')!;
+  assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '新建会话', exact: true }));
+  assert.ok(
+    within(topbar as HTMLElement).getByRole('button', { name: '切换明暗主题', exact: true }),
   );
-  await user.click(within(dialog).getByRole('button', { name: '继续探索', exact: true }));
-  assert.equal(screen.queryByRole('dialog'), null);
-  assert.deepEqual(
-    fetchRequests.filter(({ url }) => url.startsWith('/api/model-gateway')),
-    gatewayRequests,
-  );
-  assert.equal(postCount, 0);
-  assert.equal(messagePosts.length, 0);
+  assert.equal(screen.queryByRole('button', { name: '原型说明', exact: true }), null);
+  assert.equal(topbar.textContent?.includes('已连接'), false);
+  assert.equal(document.querySelectorAll('header.topbar').length, 1);
 });
 
 test('功能页以页签工具栏或设置分区开场，保留真实状态与操作', async () => {
@@ -1879,4 +1899,75 @@ test('项目菜单四功能：置顶、重命名、分支、删除，默认项�
     state().projects.some((item: any) => item.id === branchProjectId),
     false,
   );
+});
+
+test('幽灵项目（服务端已删、本地缓存残留）删除成功，不报未找到已登记项目', async () => {
+  let user = await start();
+  await ensureChatProject(user);
+  const ghostId = state().activeProjectId;
+  assert.notEqual(ghostId, ROOT_PROJECT);
+  // Simulate the project being deleted on the server / another client while
+  // this browser still has it cached as a registered project.
+  serverProjects = serverProjects.filter((item) => item.id !== ghostId);
+  cleanup();
+  user = await start();
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  // Demoted to a local project on merge; still visible and deletable.
+  await waitFor(() =>
+    assert.equal(state().projects.find((item: any) => item.id === ghostId)?.kind, undefined),
+  );
+  await user.click(
+    within(sidebar).getByRole('button', { name: '项目菜单：测试项目', exact: true }),
+  );
+  const menu = screen.getByRole('menu', { name: '项目菜单：测试项目' });
+  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.some((item: any) => item.id === ghostId),
+      false,
+    ),
+  );
+  assert.equal(screen.queryByText(/未找到已登记项目/), null);
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+});
+
+test('本地演示项目菜单四功能走本地操作', async () => {
+  const user = await start();
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  const openMenu = async (name: string) => {
+    await user.click(
+      within(sidebar).getByRole('button', { name: `项目菜单：${name}`, exact: true }),
+    );
+    return screen.getByRole('menu', { name: `项目菜单：${name}` });
+  };
+  let menu = await openMenu('日常灵感');
+  await user.click(within(menu).getByRole('menuitem', { name: /置顶/ }));
+  await waitFor(() =>
+    assert.equal(state().projects.find((item: any) => item.id === 'daily-ideas')?.pinned, true),
+  );
+  menu = await openMenu('日常灵感');
+  await user.click(within(menu).getByRole('menuitem', { name: /重命名/ }));
+  const renameInput = screen.getByLabelText('新名称', { exact: true }) as HTMLInputElement;
+  await user.clear(renameInput);
+  await user.type(renameInput, '灵感本');
+  await user.click(screen.getByRole('button', { name: '保存', exact: true }));
+  await waitFor(() =>
+    assert.equal(state().projects.find((item: any) => item.id === 'daily-ideas')?.name, '灵感本'),
+  );
+  menu = await openMenu('灵感本');
+  await user.click(within(menu).getByRole('menuitem', { name: /分支/ }));
+  await waitFor(() => assert.ok(state().projects.some((item: any) => item.name === '灵感本 分支')));
+  menu = await openMenu('灵感本 分支');
+  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.some((item: any) => item.name === '灵感本 分支'),
+      false,
+    ),
+  );
+  assert.equal(screen.queryByText(/未找到已登记项目/), null);
 });

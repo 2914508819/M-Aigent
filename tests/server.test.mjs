@@ -187,9 +187,15 @@ test('health、空 workspace、未知 API 与方法校验', async (t) => {
       service: 'm-aigent',
       bootId: '<boot>',
       rootDirectory: f.rootDirectory,
-      version: '0.1.3.3',
+      version: '0.1.3.4',
     },
   );
+  const index = await f.request('/');
+  assert.equal(index.status, 200);
+  assert.match(index.headers.get('cache-control'), /no-store/);
+  await writeFile(path.join(f.staticDirectory, 'assets/index-AbCd1234.js'), 'console.log(1);');
+  const hashed = await f.request('/assets/index-AbCd1234.js');
+  assert.match(hashed.headers.get('cache-control'), /immutable/);
   await mkdir(path.join(f.rootDirectory, '不登记的私人目录'));
   await writeFile(path.join(f.rootDirectory, '私人文件.txt'), 'not a project');
   assert.deepEqual((await f.request('/api/workspace')).body, {

@@ -4,7 +4,10 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { AppError } from '../server/errors.mjs';
 
-export const BRIDGE_PROTOCOL_VERSION = 1;
+// M-Aigent system-bridge protocol (in-process driver boundary). This is
+// unrelated to DSHA's BRIDGE_PROTOCOL=3 (the Android HTTP bridge in
+// dsha-bridge.mjs); the names were deliberately de-collided.
+export const SYSTEM_BRIDGE_PROTOCOL_VERSION = 1;
 export const CAPABILITY_SCHEMA_VERSION = 1;
 export const isRecord = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);

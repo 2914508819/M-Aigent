@@ -348,10 +348,14 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [saving, setSaving] = useState(false);
   const [dshaUrl, setDshaUrl] = useState('');
   const [dshaToken, setDshaToken] = useState('');
+  const [dshaTokenFile, setDshaTokenFile] = useState('');
   const [dshaMessage, setDshaMessage] = useState('');
   useEffect(() => {
     if (settings) setDshaUrl(settings.dsha.baseUrl);
   }, [settings?.dsha.baseUrl]);
+  useEffect(() => {
+    if (settings) setDshaTokenFile(settings.dsha.tokenFile ?? '');
+  }, [settings?.dsha.tokenFile]);
   const load = () => {
     setError('');
     loadToolSettings()
@@ -461,9 +465,9 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
               <div className="setting-description">
                 <h3>DSHA 桥</h3>
                 <p>
-                  HTTP 桥地址与 token（token
-                  只存后端私有文件、不回显，留空保持不变）。保存后自动检测 /app/version；未配置时
-                  DSHA 工具不可用。
+                  HTTP 桥地址与 token（token 只存后端私有文件、不回显，留空保持不变；也可填
+                  bridge_headers 文件路径二选一，默认 /root/.dsh/.bridge_headers）。保存后自动检测
+                  /app/version；未配置时 DSHA 工具不可用。
                   {settings.dsha.configured
                     ? ` 当前已配置${settings.dsha.tokenConfigured ? '（token 已保存）' : '（无 token）'}。`
                     : ' 当前未配置。'}
@@ -493,6 +497,16 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                   onChange={(event) => setDshaToken(event.target.value)}
                 />
               </label>
+              <label className="setting-description">
+                <h3>bridge_headers 文件（可选）</h3>
+                <input
+                  className="text-input"
+                  aria-label="DSHA bridge_headers 文件路径"
+                  placeholder="/root/.dsh/.bridge_headers"
+                  value={dshaTokenFile}
+                  onChange={(event) => setDshaTokenFile(event.target.value)}
+                />
+              </label>
             </div>
             <div className="setting-row">
               <div className="setting-description">
@@ -504,7 +518,10 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 disabled={saving}
                 onClick={() => {
                   void (async () => {
-                    await save({ dsha: { baseUrl: dshaUrl, token: dshaToken } }, 'DSHA 桥配置');
+                    await save(
+                      { dsha: { baseUrl: dshaUrl, token: dshaToken, tokenFile: dshaTokenFile } },
+                      'DSHA 桥配置',
+                    );
                     setDshaToken('');
                     try {
                       const status = await loadDshaStatus(true);

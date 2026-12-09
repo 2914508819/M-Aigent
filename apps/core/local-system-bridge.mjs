@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { AppError } from '../server/errors.mjs';
-import { BRIDGE_PROTOCOL_VERSION } from './validation.mjs';
+import { SYSTEM_BRIDGE_PROTOCOL_VERSION } from './validation.mjs';
 
 const emptyInput = { type: 'object', additionalProperties: false };
 
@@ -8,7 +8,7 @@ const emptyInput = { type: 'object', additionalProperties: false };
 export function createLocalSystemBridge({ adapter, id = 'local-system' }) {
   const descriptor = {
     id,
-    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+    protocolVersion: SYSTEM_BRIDGE_PROTOCOL_VERSION,
     label: '本机 Node 系统桥',
     transport: 'in-process',
     system: { platform: os.platform(), architecture: os.arch(), implementation: 'node-adapter' },

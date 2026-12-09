@@ -113,6 +113,7 @@ export function publicToolSettings(settings) {
       baseUrl: dsha?.baseUrl ?? DSHA_DEFAULT_BASE_URL,
       configured: dsha?.configured === true,
       tokenConfigured: Boolean(dsha?.token),
+      tokenFile: typeof dsha?.tokenFile === 'string' ? dsha.tokenFile : '',
     },
   };
 }
@@ -153,16 +154,18 @@ export class ToolSettingsStore {
           tools[key] = { enabled: value.enabled };
       }
     }
-    let dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', configured: false };
+    let dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', tokenFile: '', configured: false };
     if (record(parsed?.dsha)) {
       try {
         dsha = {
           baseUrl: normalizeDshaBaseUrl(parsed.dsha.baseUrl),
           token: typeof parsed.dsha.token === 'string' ? parsed.dsha.token.slice(0, 512) : '',
+          tokenFile:
+            typeof parsed.dsha.tokenFile === 'string' ? parsed.dsha.tokenFile.slice(0, 1024) : '',
           configured: parsed.dsha.configured === true,
         };
       } catch {
-        dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', configured: false };
+        dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', tokenFile: '', configured: false };
       }
     }
     this.#settings = {
@@ -209,7 +212,7 @@ export class ToolSettingsStore {
     if (patch.dsha !== undefined) {
       if (!record(patch.dsha)) throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha 应为对象。');
       for (const key of Object.keys(patch.dsha)) {
-        if (!['baseUrl', 'token'].includes(key))
+        if (!['baseUrl', 'token', 'tokenFile'].includes(key))
           throw failure(400, 'INVALID_TOOL_SETTINGS', `dsha 不接受 ${key} 字段。`);
       }
       if (patch.dsha.baseUrl !== undefined) normalizeDshaBaseUrl(patch.dsha.baseUrl);
@@ -219,6 +222,12 @@ export class ToolSettingsStore {
         (typeof patch.dsha.token !== 'string' || patch.dsha.token.length > 512)
       )
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha token 应为字符串。');
+      if (
+        patch.dsha.tokenFile !== undefined &&
+        patch.dsha.tokenFile !== null &&
+        (typeof patch.dsha.tokenFile !== 'string' || patch.dsha.tokenFile.length > 1024)
+      )
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha tokenFile 应为文件路径字符串。');
     }
     return this.#serialize(async () => {
       const settings = structuredClone(await this.#loadSettings());
@@ -233,6 +242,9 @@ export class ToolSettingsStore {
         if (typeof patch.dsha.token === 'string' && patch.dsha.token)
           settings.dsha.token = patch.dsha.token;
         if (patch.dsha.token === null) settings.dsha.token = '';
+        if (typeof patch.dsha.tokenFile === 'string')
+          settings.dsha.tokenFile = patch.dsha.tokenFile.trim();
+        if (patch.dsha.tokenFile === null) settings.dsha.tokenFile = '';
         settings.dsha.configured = true;
       }
       for (const [key, value] of Object.entries(patch.tools ?? {})) {

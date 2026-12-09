@@ -100,9 +100,18 @@ export class ToolRuntime {
     const conversationId = identifier(payload.conversationId, 'conversationId');
     const tool = reference(payload.tool);
     const args = freeze(snapshot(payload.arguments));
-    const timeoutMs = payload.timeoutMs ?? this.timeoutMs;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000)
-      throw new AppError(400, 'INVALID_TOOL_TIMEOUT', '工具超时请填写 1–120000 毫秒。');
+    // timeoutMs: null means uncapped (blocking tools like DSHA device.ask);
+    // numbers stay within the 120s ceiling.
+    const timeoutMs = payload.timeoutMs === undefined ? this.timeoutMs : payload.timeoutMs;
+    if (
+      timeoutMs !== null &&
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000)
+    )
+      throw new AppError(
+        400,
+        'INVALID_TOOL_TIMEOUT',
+        '工具超时请填写 1–120000 毫秒，或 null 表示不设上限。',
+      );
     const context = await this.resolveContext(conversationId);
     if (this.closed) throw new AppError(503, 'TOOL_RUNTIME_CLOSED', '工具运行时已关闭。');
     const hash = fingerprint({
@@ -232,7 +241,10 @@ export class ToolRuntime {
       controller.signal.addEventListener('abort', listener, { once: true });
       removeListener = () => controller.signal.removeEventListener('abort', listener);
       // The timeout includes discovery/validation, not just the final invocation.
-      timeout = setTimeout(() => controller.abort({ code: 'TOOL_TIMEOUT' }), timeoutMs);
+      timeout =
+        timeoutMs === null
+          ? null
+          : setTimeout(() => controller.abort({ code: 'TOOL_TIMEOUT' }), timeoutMs);
     });
     const executed = Promise.resolve()
       .then(async () => {
@@ -307,7 +319,7 @@ export class ToolRuntime {
       this._commit(callId, completed.outcome);
       if (completed.preflightError) throw completed.preflightError;
     } finally {
-      clearTimeout(timeout);
+      if (timeout) clearTimeout(timeout);
       removeListener();
     }
   }

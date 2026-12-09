@@ -1,6 +1,6 @@
 import { AppError } from '../server/errors.mjs';
 import {
-  BRIDGE_PROTOCOL_VERSION,
+  SYSTEM_BRIDGE_PROTOCOL_VERSION,
   compileSchema,
   fields,
   freeze,
@@ -9,7 +9,8 @@ import {
   snapshot,
 } from './validation.mjs';
 
-const STATES = new Set(['succeeded', 'failed', 'cancelled', 'outcome_unknown']);
+// Aligned with the tool-journal CHECK constraint (incl. waiting_input).
+const STATES = new Set(['succeeded', 'failed', 'cancelled', 'outcome_unknown', 'waiting_input']);
 
 /** Transport-neutral system boundary. A driver may be Node, Rust, HTTP, stdio or a device bridge. */
 export class BridgeRegistry {
@@ -30,7 +31,7 @@ export class BridgeRegistry {
     )
       throw new AppError(500, 'INVALID_BRIDGE', '桥接描述需包含标识、名称和传输方式。');
     identifier(descriptor.id, 'bridge.id');
-    if (descriptor.protocolVersion !== BRIDGE_PROTOCOL_VERSION)
+    if (descriptor.protocolVersion !== SYSTEM_BRIDGE_PROTOCOL_VERSION)
       throw new AppError(409, 'BRIDGE_VERSION_MISMATCH', '系统桥接协议主版本不匹配。');
     if (this.entries.has(descriptor.id))
       throw new AppError(409, 'BRIDGE_CONFLICT', '此系统桥接 ID 已注册。');
@@ -45,7 +46,9 @@ export class BridgeRegistry {
         capabilities.has(capability.name) ||
         typeof capability.description !== 'string' ||
         (capability.sideEffects !== undefined &&
-          !['none', 'idempotent', 'unknown'].includes(capability.sideEffects))
+          !['none', 'idempotent', 'unknown'].includes(capability.sideEffects)) ||
+        (capability.requiresApproval !== undefined &&
+          typeof capability.requiresApproval !== 'boolean')
       )
         throw new AppError(500, 'INVALID_BRIDGE', '桥接能力名称重复、缺少说明或副作用声明无效。');
       capabilities.set(capability.name, {
@@ -74,7 +77,7 @@ export class BridgeRegistry {
   async execute(bridgeId, command, context = {}) {
     if (this.closed) throw new AppError(503, 'BRIDGE_REGISTRY_CLOSED', '系统桥接目录已关闭。');
     fields(command, ['protocolVersion', 'operationId', 'capability', 'arguments'], '桥接指令');
-    if (command.protocolVersion !== BRIDGE_PROTOCOL_VERSION)
+    if (command.protocolVersion !== SYSTEM_BRIDGE_PROTOCOL_VERSION)
       throw new AppError(409, 'BRIDGE_VERSION_MISMATCH', '桥接指令版本不匹配。');
     identifier(command.operationId, 'operationId');
     identifier(command.capability, 'capability');
@@ -85,10 +88,13 @@ export class BridgeRegistry {
     const detached = freeze(snapshot(command));
     capability.input(detached.arguments);
     const base = {
-      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      protocolVersion: SYSTEM_BRIDGE_PROTOCOL_VERSION,
       operationId: command.operationId,
       bridgeId,
       capability: command.capability,
+      // Per-capability approval flag, passed through so tool-runtime /
+      // agent-loop can decide approval per capability, not only globally.
+      requiresApproval: capability.definition.requiresApproval === true,
     };
     if (context.signal?.aborted)
       return {
@@ -105,6 +111,12 @@ export class BridgeRegistry {
         if (!Object.hasOwn(result, 'value'))
           throw new AppError(502, 'INVALID_BRIDGE_OUTPUT', '成功桥接结果缺少 value。');
         capability.output?.(result.value, 'INVALID_TOOL_OUTPUT');
+      } else if (result.state === 'waiting_input') {
+        // Blocking input request (e.g. DSHA /app/ask): carry value and/or error.
+        if (!Object.hasOwn(result, 'value') && !isRecord(result.error))
+          throw new AppError(502, 'INVALID_BRIDGE_OUTPUT', '等待输入的桥接结果缺少 value。');
+        if (Object.hasOwn(result, 'value'))
+          capability.output?.(result.value, 'INVALID_TOOL_OUTPUT');
       } else if (
         !isRecord(result.error) ||
         typeof result.error.code !== 'string' ||

@@ -15,7 +15,7 @@ import { workspaceToolDefinitions } from './workspace-tools.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
 import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
 import {
-  BRIDGE_PROTOCOL_VERSION,
+  SYSTEM_BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
   fields,
   identifier,
@@ -110,6 +110,8 @@ export async function createCapabilityService(options) {
           name: id.replace(/[.:-]/g, '_'),
           description: capability.description,
           sideEffects: capability.sideEffects ?? 'unknown',
+          requiresApproval: capability.requiresApproval === true,
+          ...(capability.timeoutMs !== undefined ? { timeoutMs: capability.timeoutMs } : {}),
           risk:
             capability.name === 'project.create'
               ? 'write'
@@ -134,7 +136,7 @@ export async function createCapabilityService(options) {
             bridges.execute(
               bridge.id,
               {
-                protocolVersion: BRIDGE_PROTOCOL_VERSION,
+                protocolVersion: SYSTEM_BRIDGE_PROTOCOL_VERSION,
                 operationId: context.callId,
                 capability: capability.name,
                 arguments: args,
@@ -217,7 +219,8 @@ export async function createCapabilityService(options) {
     const dshaConfigured = Boolean(
       settings.dsha?.configured ||
       process.env.MAIGENT_DSHA_BRIDGE_URL ||
-      process.env.MAIGENT_DSHA_BRIDGE_TOKEN,
+      process.env.MAIGENT_DSHA_BRIDGE_TOKEN ||
+      process.env.MAIGENT_DSHA_BRIDGE_HEADERS_FILE,
     );
     return (await runtime.listTools()).map((tool) => {
       const definition = tool.definition ?? {};
@@ -246,6 +249,8 @@ export async function createCapabilityService(options) {
         sideEffects: definition.sideEffects ?? (isMcp ? 'unknown' : 'none'),
         risk,
         requiresApproval: definition.requiresApproval === true,
+        ...(definition.capability ? { capability: definition.capability } : {}),
+        ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
         ...(definition.approvalPrompt ? { approvalPrompt: definition.approvalPrompt } : {}),
         // DSHA tools are unavailable until the bridge is configured; the
         // stored enable preference is preserved separately for the UI.
@@ -325,7 +330,7 @@ export async function createCapabilityService(options) {
     },
     async systemCommand(capability, args) {
       const result = await bridges.execute(options.systemBridge?.descriptor.id ?? 'local-system', {
-        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        protocolVersion: SYSTEM_BRIDGE_PROTOCOL_VERSION,
         operationId: randomUUID(),
         capability,
         arguments: args,

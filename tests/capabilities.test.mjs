@@ -618,3 +618,44 @@ test('未连接MCP不会伪造可用工具，未接模型时消息仍为原存�
   assert.ok(message.body.conversation.messages.some((item) => item.text.includes('尚未调用 AI')));
   assert.equal((await f.request('/api/workspace')).body.projects.length, 0);
 });
+
+test('桥接：waiting_input 状态与 requiresApproval 校验/透传', async () => {
+  const registry = new BridgeRegistry();
+  assert.throws(
+    () =>
+      registry.register(
+        testBridge({
+          capabilities: [
+            {
+              name: 'ask',
+              description: '阻塞提问',
+              inputSchema: { type: 'object', additionalProperties: false },
+              sideEffects: 'unknown',
+              requiresApproval: 'yes',
+            },
+          ],
+        }),
+      ),
+    { code: 'INVALID_BRIDGE' },
+  );
+  registry.register(
+    testBridge({
+      capabilities: [
+        {
+          name: 'ask',
+          description: '阻塞提问',
+          inputSchema: { type: 'object', additionalProperties: false },
+          outputSchema: { type: 'object' },
+          sideEffects: 'unknown',
+          requiresApproval: true,
+        },
+      ],
+      execute: async () => ({ state: 'waiting_input', value: { question: '继续?' } }),
+    }),
+  );
+  const output = await registry.execute('other-system', command('ask'));
+  assert.equal(output.state, 'waiting_input');
+  assert.equal(output.requiresApproval, true);
+  assert.deepEqual(output.value, { question: '继续?' });
+  await registry.close();
+});

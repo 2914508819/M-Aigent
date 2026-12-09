@@ -415,13 +415,19 @@ export async function runAgentLoop({
     }
 
     if (signal?.aborted) throw stoppedError();
+    // Per-tool timeout tier (DSHA capability table); null = uncapped
+    // (blocking device.ask), shell keeps its argument-derived budget.
     const timeoutMs =
       displayName === 'shell_exec'
         ? Math.min(
             120_000,
             (Number.isSafeInteger(args.timeoutMs) ? args.timeoutMs : 60_000) + 10_000,
           )
-        : 120_000;
+        : tool.timeoutMs === null
+          ? null
+          : Number.isSafeInteger(tool.timeoutMs)
+            ? Math.min(120_000, tool.timeoutMs)
+            : 120_000;
     const onAbort = () => {
       capabilities.runtime.cancel(callId, conversationId).catch(() => {});
     };

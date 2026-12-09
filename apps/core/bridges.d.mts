@@ -8,6 +8,7 @@ export interface BridgeCapability {
   inputSchema: JsonSchema;
   outputSchema?: JsonSchema;
   sideEffects?: 'none' | 'idempotent' | 'unknown';
+  requiresApproval?: boolean;
 }
 
 export interface BridgeDescriptor {
@@ -43,6 +44,7 @@ export interface BridgeError {
 
 export type BridgeOutcome =
   | { state: 'succeeded'; value: JsonValue }
+  | { state: 'waiting_input'; value?: JsonValue; error?: BridgeError }
   | { state: 'failed' | 'cancelled' | 'outcome_unknown'; error: BridgeError };
 
 export interface SystemBridge {
@@ -52,6 +54,7 @@ export interface SystemBridge {
 }
 
 export type BridgeExecution = BridgeOutcome & {
+  requiresApproval: boolean;
   protocolVersion: 1;
   operationId: string;
   bridgeId: string;

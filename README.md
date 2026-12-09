@@ -26,7 +26,11 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
 - **DSHA HTTP 桥**：按 DSHA 工具契约（BRIDGE_PROTOCOL=3）接屏幕操作、设备、
   交互、传感器与虚拟屏基础端点，GET + query、凭据只走 `X-Token` header、
   错误按文本前缀映射统一响应包；设置「工具与审批」填桥地址（默认
-  `http://127.0.0.1:3090`）与 token（私有存储不回显），未配置时工具不可用，
+  `http://127.0.0.1:3090`）与 token（私有存储不回显），或填
+  `bridge_headers` 文件路径（默认 `/root/.dsh/.bridge_headers`，与 token
+  二选一）；capability 以 `device.*` 命名对齐、模型面保留
+  `android_*`/`app_*` 别名，超时按端点分级（ask 阻塞不设上限）。
+  未配置时工具不可用，
   只读默认开启、动作类走审批。MCP 层保持官方 SDK 统一定义，DSHA 工具是
   M-Aigent 自有契约的内置工具组，不冒充 MCP 定义；设备 shell 通道未接。
 - **设置 · 关于与更新**：显示 M-Aigent、内嵌 Magpie、Node 等版本；
@@ -123,7 +127,7 @@ npm start
 
 ## 升级
 
-版本号为四段式（当前 **0.1.5.2**）：小更新末段 +0.0.0.1，满 10 向前
+版本号为四段式（当前 **0.1.5.3**）：小更新末段 +0.0.0.1，满 10 向前
 进 1；大改动 +0.1。每次推送前先叠版本号。版本号的单一来源是
 `package.json` 的 `version` 字段，关于页、健康检查与 MCP 客户端标识
 都跟随它，不要在别处写死。

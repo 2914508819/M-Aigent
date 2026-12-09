@@ -5,12 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, rm, readFile, stat } from 'node:fs/promises';
 import {
+  DSHA_CAPABILITIES,
   DSHA_ENDPOINTS,
   DshaBridgeClient,
   dshaToolDefinitions,
   normalizeDshaBaseUrl,
   parseDshaResult,
+  readBridgeHeadersToken,
 } from '../apps/core/dsha-bridge.mjs';
+import { SYSTEM_BRIDGE_PROTOCOL_VERSION } from '../apps/core/validation.mjs';
+import { writeFile } from 'node:fs/promises';
 import { ToolSettingsStore, publicToolSettings } from '../apps/core/tool-settings.mjs';
 
 async function fakeBridge(t, results = {}) {
@@ -73,14 +77,20 @@ test('endpoint table covers the contract surface', () => {
 
 test('error prefixes map to codes; HTTP 200 is not success', () => {
   assert.deepEqual(parseDshaResult('机型 X').ok, true);
-  assert.equal(parseDshaResult('[ERR] SCREEN_TARGET_UNAVAILABLE').code, 'ERR');
+  assert.equal(parseDshaResult('[ERR] SCREEN_TARGET_UNAVAILABLE').code, 'DSHA_ERR');
+  assert.equal(parseDshaResult('[ERR] x').state, 'failed');
   assert.equal(parseDshaResult('[POLICY_BLOCKED] no').code, 'POLICY_BLOCKED');
   assert.match(parseDshaResult('[POLICY_BLOCKED] no').hint, /不可绕过/);
   const unknown = parseDshaResult('[EXECUTION_UNKNOWN] maybe');
   assert.equal(unknown.code, 'EXECUTION_UNKNOWN');
+  assert.equal(unknown.state, 'outcome_unknown');
   assert.match(unknown.hint, /禁止自动重放/);
-  assert.equal(parseDshaResult('DISABLED sensor').code, 'DISABLED');
-  assert.equal(parseDshaResult('NO_PERMISSION location').code, 'NO_PERMISSION');
+  assert.equal(parseDshaResult('DISABLED sensor').code, 'DSHA_DISABLED');
+  assert.equal(parseDshaResult('NO_PERMISSION location').code, 'DSHA_NO_PERMISSION');
+  assert.equal(parseDshaResult('[POLICY_BLOCKED] no').state, 'failed');
+  const json = parseDshaResult('{"displayId":2,"frameSeq":7}');
+  assert.equal(json.state, 'succeeded');
+  assert.deepEqual(json.value, { displayId: 2, frameSeq: 7 });
 });
 
 test('GET + query encoding, credential only in X-Token header', async (t) => {
@@ -116,7 +126,7 @@ test('unconfigured and unreachable bridges return human errors', async (t) => {
     resolveConfig: async () => ({ baseUrl: 'http://127.0.0.1:3090', token: '', configured: false }),
   });
   const envelope = await unconfigured.call('uiDump', {});
-  assert.equal(envelope.code, 'DISABLED');
+  assert.equal(envelope.code, 'DSHA_DISABLED');
   assert.match(envelope.output, /未配置/);
 
   const bridge = await fakeBridge(t);
@@ -145,12 +155,10 @@ test('tool definitions: MCP semantic names as builtins, approval list, rhythm ru
   ])
     assert.ok(byName.has(name), name);
   assert.ok(definitions.every((definition) => definition.group === 'dsha'));
+  // requiresApproval aligned to report §4.1; write/execute risk still
+  // drives approval in ask mode for the others.
   for (const name of [
     'android_click',
-    'android_type',
-    'android_key',
-    'android_swipe',
-    'app_launch',
     'app_clipboard_read',
     'app_clipboard_write',
     'app_export',
@@ -159,6 +167,8 @@ test('tool definitions: MCP semantic names as builtins, approval list, rhythm ru
     assert.equal(byName.get(name).requiresApproval, true, name);
     assert.ok(byName.get(name).approvalPrompt, name);
   }
+  for (const name of ['android_type', 'android_key', 'android_swipe', 'app_launch', 'app_ask'])
+    assert.equal(byName.get(name).requiresApproval, false, name);
   assert.equal(byName.get('android_get_state').requiresApproval, false);
   assert.match(byName.get('android_click').description, /最近一次 android_get_state/);
   assert.match(byName.get('android_click').description, /禁止重放/);
@@ -201,4 +211,95 @@ test('base url normalization rejects credentials and query', () => {
   assert.equal(normalizeDshaBaseUrl('http://127.0.0.1:3090/app/'), 'http://127.0.0.1:3090');
   assert.throws(() => normalizeDshaBaseUrl('ftp://x'));
   assert.throws(() => normalizeDshaBaseUrl('http://x/?token=1'));
+});
+
+test('capability table device.* naming, sideEffects three-state, timeout tiers', () => {
+  assert.equal(SYSTEM_BRIDGE_PROTOCOL_VERSION, 1);
+  const byTool = new Map(DSHA_CAPABILITIES.map((entry) => [entry.tool, entry]));
+  assert.equal(byTool.get('android_get_state').capability, 'device.ui.dump');
+  assert.equal(byTool.get('android_click').capability, 'device.ui.tap');
+  assert.equal(byTool.get('app_ask').capability, 'device.ask');
+  assert.ok(DSHA_CAPABILITIES.every((entry) => entry.capability.startsWith('device.')));
+  assert.ok(
+    DSHA_CAPABILITIES.every((entry) =>
+      ['none', 'idempotent', 'unknown'].includes(entry.sideEffects),
+    ),
+  );
+  assert.equal(DSHA_ENDPOINTS.uiDump.timeoutMs, 10_000);
+  assert.equal(DSHA_ENDPOINTS.apps.timeoutMs, 10_000);
+  assert.equal(DSHA_ENDPOINTS.uiTap.timeoutMs, 15_000);
+  assert.equal(DSHA_ENDPOINTS.vscreenStatus.timeoutMs, 20_000);
+  assert.equal(DSHA_ENDPOINTS.location.timeoutMs, 30_000);
+  assert.equal(DSHA_ENDPOINTS.device.timeoutMs, 30_000);
+  assert.equal(DSHA_ENDPOINTS.ask.timeoutMs, null);
+  const definitions = dshaToolDefinitions(clientFor('http://127.0.0.1:3090'));
+  const ask = definitions.find((definition) => definition.name === 'app_ask');
+  assert.equal(ask.timeoutMs, null);
+  assert.equal(ask.capability, 'device.ask');
+  assert.equal(ask.sideEffects, 'unknown');
+  const dump = definitions.find((definition) => definition.name === 'android_get_state');
+  assert.equal(dump.timeoutMs, 25_000);
+  assert.equal(dump.sideEffects, 'none');
+});
+
+test('timeout and disconnect map to outcome_unknown DSHA_TIMEOUT', async () => {
+  const hanging = new DshaBridgeClient({
+    resolveConfig: async () => ({ baseUrl: 'http://127.0.0.1:3090', token: 't', configured: true }),
+    fetchImpl: async (url, init) => {
+      if (String(url).includes('/app/version'))
+        return new Response(JSON.stringify({ result: 'BRIDGE_PROTOCOL=3' }), { status: 200 });
+      return new Promise((_, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    },
+  });
+  const timedOut = await hanging.call('uiDump', {}, { timeoutMs: 20 });
+  assert.equal(timedOut.state, 'outcome_unknown');
+  assert.equal(timedOut.code, 'DSHA_TIMEOUT');
+  const dead = new DshaBridgeClient({
+    resolveConfig: async () => ({ baseUrl: 'http://127.0.0.1:3090', token: 't', configured: true }),
+    fetchImpl: async (url) => {
+      if (String(url).includes('/app/version'))
+        return new Response(JSON.stringify({ result: 'BRIDGE_PROTOCOL=3' }), { status: 200 });
+      throw new Error('connect ECONNREFUSED');
+    },
+  });
+  const disconnected = await dead.call('device', {});
+  assert.equal(disconnected.state, 'outcome_unknown');
+  assert.equal(disconnected.code, 'DSHA_TIMEOUT');
+});
+
+test('bridge_headers file token: parse, precedence, never in URL', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-dsha-headers-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, '.bridge_headers');
+  await writeFile(file, 'X-Token: file-secret\n', { mode: 0o600 });
+  assert.equal(await readBridgeHeadersToken(file), 'file-secret');
+  assert.equal(await readBridgeHeadersToken(path.join(directory, 'missing')), '');
+  const bridge = await fakeBridge(t);
+  const client = new DshaBridgeClient({
+    resolveConfig: async () => ({
+      baseUrl: bridge.baseUrl,
+      token: '',
+      tokenFile: file,
+      configured: true,
+    }),
+  });
+  const config = await client.config();
+  assert.equal(config.tokenSource, 'headers-file');
+  assert.equal(config.tokenConfigured, true);
+  await client.call('device', {});
+  const request = bridge.requests.find((req) => req.url.pathname === '/app/device');
+  assert.equal(request.headers['x-token'], 'file-secret');
+  assert.ok(!request.url.href.includes('file-secret'));
+  // Settings token wins over file.
+  const settingsFirst = new DshaBridgeClient({
+    resolveConfig: async () => ({
+      baseUrl: bridge.baseUrl,
+      token: 'settings-secret',
+      tokenFile: file,
+      configured: true,
+    }),
+  });
+  assert.equal((await settingsFirst.config()).tokenSource, 'settings');
 });

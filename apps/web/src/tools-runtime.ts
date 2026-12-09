@@ -27,11 +27,15 @@ export interface CatalogTool {
   unavailableReason?: string;
   requiresApproval?: boolean;
   approvalPrompt?: string;
+  capability?: string;
+  timeoutMs?: number | null;
 }
 export interface DshaSettings {
   baseUrl: string;
   configured: boolean;
   tokenConfigured: boolean;
+  tokenFile?: string;
+  tokenSource?: string;
 }
 export interface DshaStatus extends DshaSettings {
   reachable: boolean;
@@ -133,6 +137,9 @@ function catalogTool(value: unknown): CatalogTool | null {
       typeof value.unavailableReason === 'string' ? value.unavailableReason : undefined,
     requiresApproval: value.requiresApproval === true,
     approvalPrompt: typeof value.approvalPrompt === 'string' ? value.approvalPrompt : undefined,
+    capability: typeof value.capability === 'string' ? value.capability : undefined,
+    timeoutMs:
+      value.timeoutMs === null || typeof value.timeoutMs === 'number' ? value.timeoutMs : undefined,
   };
 }
 
@@ -172,6 +179,8 @@ function dshaSettings(value: unknown): DshaSettings {
     baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : 'http://127.0.0.1:3090',
     configured: raw.configured === true,
     tokenConfigured: raw.tokenConfigured === true,
+    tokenFile: typeof raw.tokenFile === 'string' ? raw.tokenFile : '',
+    tokenSource: typeof raw.tokenSource === 'string' ? raw.tokenSource : undefined,
   };
 }
 
@@ -198,7 +207,7 @@ export async function updateToolSettings(
     approvalMode: ApprovalMode;
     toolsEnabledDefault: boolean;
     tools: Record<string, { enabled: boolean }>;
-    dsha: { baseUrl?: string; token?: string | null };
+    dsha: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,
 ): Promise<ToolSettings> {
   return toolSettings(
@@ -222,6 +231,8 @@ export async function loadDshaStatus(force = false): Promise<DshaStatus> {
     message: typeof result.message === 'string' ? result.message : '',
     versionOutput: typeof result.versionOutput === 'string' ? result.versionOutput : undefined,
     fromEnv: result.fromEnv === true,
+    tokenSource: typeof result.tokenSource === 'string' ? result.tokenSource : undefined,
+    tokenFile: typeof result.tokenFile === 'string' ? result.tokenFile : '',
   };
 }
 

@@ -10,6 +10,9 @@ import { approvalArguments, argumentsSummary, redactText } from '../core/tool-se
 //   tool_result      { callId, name, status, durationMs, summary }
 //   tools_fallback   { reason }  (gateway rejected tools; plain chat reply)
 // done (sent by app.mjs) additionally carries toolSteps / toolMs / usage.
+// The reply also builds ordered segments (text / tool / approval in the
+// order they happened) so the UI renders them interleaved instead of
+// stacking approvals together and text afterwards.
 
 const OUTPUT_MAX_CHARS = 48_000;
 const MODEL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -243,10 +246,20 @@ export async function runAgentLoop({
   const toolStepDetails = [];
   let toolsFallback = false;
   let mediaFallback = false;
+  // Ordered reply segments: consecutive deltas merge into one text
+  // segment; a tool call or approval request starts a new segment, so
+  // later text lands after it, exactly as it occurred.
+  const segments = [];
+  const appendTextSegment = (text) => {
+    const last = segments[segments.length - 1];
+    if (last?.type === 'text') last.text += text;
+    else segments.push({ type: 'text', text });
+  };
 
   const emitDelta = (text) => {
     if (!text) return;
     content += text;
+    appendTextSegment(text);
     onDelta(text);
   };
 
@@ -316,6 +329,7 @@ export async function runAgentLoop({
       mediaFallback = imagesSuspect;
       content = '';
       roundText = '';
+      segments.length = 0;
       sendEvent('tools_fallback', {
         reason: mediaFallback
           ? '该模型可能不支持图片，已仅发送文本'
@@ -389,6 +403,31 @@ export async function runAgentLoop({
     const summary = argumentsSummary(args);
     const risk = tool?.risk ?? 'execute';
     const startedAt = Date.now();
+    // The tool segment is placed when the call is announced; the
+    // approval segment (if any) follows it, and the next round's text
+    // lands after both.
+    let toolSegment = null;
+    const announceTool = (status) => {
+      if (!toolSegment) {
+        toolSegment = {
+          type: 'tool',
+          name: displayName,
+          status,
+          risk,
+          argumentsSummary: summary,
+        };
+        segments.push(toolSegment);
+      } else {
+        toolSegment.status = status;
+      }
+      sendEvent('tool_call', {
+        callId,
+        name: displayName,
+        argumentsSummary: summary,
+        risk,
+        status,
+      });
+    };
     const finish = async (status, output, detailSummary) => {
       const durationMs = Date.now() - startedAt;
       toolSteps += 1;
@@ -400,6 +439,11 @@ export async function runAgentLoop({
         summary: redactText(detailSummary, 300),
       };
       toolStepDetails.push(detail);
+      if (toolSegment) {
+        toolSegment.status = status;
+        toolSegment.durationMs = durationMs;
+        toolSegment.summary = detail.summary;
+      }
       sendEvent('tool_result', {
         callId,
         name: displayName,
@@ -420,13 +464,7 @@ export async function runAgentLoop({
     };
 
     if (!tool) {
-      sendEvent('tool_call', {
-        callId,
-        name: displayName,
-        argumentsSummary: summary,
-        risk,
-        status: 'running',
-      });
+      announceTool('running');
       return finish(
         'failed',
         toolOutputText({
@@ -436,13 +474,7 @@ export async function runAgentLoop({
       );
     }
     if (parseError) {
-      sendEvent('tool_call', {
-        callId,
-        name: displayName,
-        argumentsSummary: summary,
-        risk,
-        status: 'running',
-      });
+      announceTool('running');
       return finish(
         'failed',
         toolOutputText({ error: { code: 'INVALID_TOOL_ARGUMENTS', message: parseError } }),
@@ -452,13 +484,7 @@ export async function runAgentLoop({
 
     const needsApproval = risk !== 'read' || tool.requiresApproval === true;
     if (needsApproval && approvalMode === 'deny') {
-      sendEvent('tool_call', {
-        callId,
-        name: displayName,
-        argumentsSummary: summary,
-        risk,
-        status: 'running',
-      });
+      announceTool('running');
       return finish(
         'denied',
         toolOutputText({
@@ -471,13 +497,7 @@ export async function runAgentLoop({
       );
     }
     if (needsApproval && approvalMode === 'ask') {
-      sendEvent('tool_call', {
-        callId,
-        name: displayName,
-        argumentsSummary: summary,
-        risk,
-        status: 'awaiting_approval',
-      });
+      announceTool('awaiting_approval');
       const pending = approvals.create({ timeoutMs: approvalTimeoutMs, signal });
       const approvalPrompt = tool.approvalPrompt
         ? tool.approvalPrompt
@@ -487,6 +507,14 @@ export async function runAgentLoop({
             .replace(/\s+/g, ' ')
             .trim()
         : undefined;
+      const approvalSegment = {
+        type: 'approval',
+        name: displayName,
+        risk,
+        summary,
+        ...(approvalPrompt ? { approvalPrompt } : {}),
+      };
+      segments.push(approvalSegment);
       sendEvent('approval_request', {
         approvalId: pending.approvalId,
         callId,
@@ -498,6 +526,8 @@ export async function runAgentLoop({
         expiresAt: pending.expiresAt,
       });
       const decision = await pending.promise;
+      if (decision === 'approve' || decision === 'deny' || decision === 'timeout')
+        approvalSegment.decision = decision;
       if (decision === 'aborted' || signal?.aborted) throw stoppedError();
       if (decision !== 'approve') {
         return finish(
@@ -515,13 +545,7 @@ export async function runAgentLoop({
         );
       }
     } else {
-      sendEvent('tool_call', {
-        callId,
-        name: displayName,
-        argumentsSummary: summary,
-        risk,
-        status: 'running',
-      });
+      announceTool('running');
     }
 
     if (signal?.aborted) throw stoppedError();
@@ -625,6 +649,7 @@ export async function runAgentLoop({
     error.toolSteps = toolSteps;
     error.toolMs = toolMs;
     error.toolStepDetails = toolStepDetails;
+    error.segments = segments;
     error.usage = usageSeen ? usage : null;
     error.model = replyModel;
     if (toolsFallback) error.toolsFallback = true;
@@ -639,6 +664,7 @@ export async function runAgentLoop({
     toolSteps,
     toolMs,
     toolStepDetails,
+    segments,
     toolsFallback,
     mediaFallback,
   };

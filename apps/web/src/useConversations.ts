@@ -50,13 +50,32 @@ export interface StreamingState {
   toolSteps: StreamingToolStep[];
   approvals: PendingApproval[];
   toolsFallback?: string;
+  /** Occurrence order of text / tool steps / approval cards, so they
+   * render interleaved ([approval] text [approval] text) instead of
+   * approvals stacked together with all text after them. */
+  timeline?: StreamingTimelineItem[];
 }
+export type StreamingTimelineItem =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; callId: string }
+  | { kind: 'approval'; approvalId: string }
+  | { kind: 'note'; text: string };
 const emptyStreaming = (): StreamingState => ({
   text: '',
   reasoning: '',
   toolSteps: [],
   approvals: [],
+  timeline: [],
 });
+const appendTimelineText = (
+  timeline: StreamingTimelineItem[],
+  text: string,
+): StreamingTimelineItem[] => {
+  const last = timeline[timeline.length - 1];
+  if (last?.kind === 'text')
+    return [...timeline.slice(0, -1), { kind: 'text', text: last.text + text }];
+  return [...timeline, { kind: 'text', text }];
+};
 
 export const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
 
@@ -489,7 +508,11 @@ export function useConversations({
           const prior = current[conversationId] ?? emptyStreaming();
           return {
             ...current,
-            [conversationId]: { ...prior, text: prior.text + text },
+            [conversationId]: {
+              ...prior,
+              text: prior.text + text,
+              timeline: appendTimelineText(prior.timeline ?? [], text),
+            },
           };
         });
       },
@@ -526,6 +549,9 @@ export function useConversations({
                       status: event.status,
                     },
                   ],
+              timeline: exists
+                ? (prior.timeline ?? [])
+                : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
             },
           };
         });
@@ -540,6 +566,10 @@ export function useConversations({
             [conversationId]: {
               ...prior,
               approvals: [...prior.approvals, { ...event }],
+              timeline: [
+                ...(prior.timeline ?? []),
+                { kind: 'approval' as const, approvalId: event.approvalId },
+              ],
             },
           };
         });
@@ -576,6 +606,9 @@ export function useConversations({
                       summary: event.summary,
                     },
                   ],
+              timeline: exists
+                ? (prior.timeline ?? [])
+                : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
             },
           };
         });
@@ -588,6 +621,14 @@ export function useConversations({
             ...current,
             [conversationId]: {
               ...prior,
+              // The server discards the rejected attempt's text before
+              // the plain-chat retry; mirror that so stale blank/text
+              // segments do not sit above the fallback note.
+              text: '',
+              timeline: [
+                ...(prior.timeline ?? []).filter((item) => item.kind !== 'text'),
+                { kind: 'note' as const, text: reason || '该模型不支持工具，已回退纯聊天' },
+              ],
               toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
             },
           };

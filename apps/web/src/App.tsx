@@ -1096,6 +1096,7 @@ export function App() {
               conversation={activeConversation}
               notify={setToast}
               hints={state.settings.hints}
+              enterBehavior={state.settings.enterBehavior ?? 'auto'}
               connected={!!runtime}
               chatReady={chats.ready}
               sending={

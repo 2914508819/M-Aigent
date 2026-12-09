@@ -275,6 +275,87 @@ test('chat 工具往返：delta.tool_calls 分片、role=tool 回填', async (t)
   assert.match(toolMessage.content, /a\.txt/);
 });
 
+test('段落顺序：文本与权限申请交错落库，不叠在一起', async (t) => {
+  const textAndCall = (text, name, args, callId) =>
+    sse([
+      { type: 'response.output_text.delta', delta: text },
+      {
+        type: 'response.output_item.added',
+        output_index: 1,
+        item: { id: `item_${callId}`, type: 'function_call', call_id: callId, name, arguments: '' },
+      },
+      {
+        type: 'response.output_item.done',
+        output_index: 1,
+        item: {
+          id: `item_${callId}`,
+          type: 'function_call',
+          call_id: callId,
+          name,
+          arguments: JSON.stringify(args),
+        },
+      },
+      {
+        type: 'response.completed',
+        response: { model: 'm1', usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } },
+      },
+    ]);
+  let round = 0;
+  const f = await fixture(t, {
+    handler: () => {
+      round += 1;
+      if (round === 1)
+        return textAndCall(
+          '先写第一个。',
+          'file_write',
+          { path: 'one.txt', content: '1' },
+          'call_1',
+        );
+      if (round === 2)
+        return textAndCall(
+          '再写第二个。',
+          'file_write',
+          { path: 'two.txt', content: '2' },
+          'call_2',
+        );
+      return responsesText('都写好了。');
+    },
+  });
+  const events = await f.sendStream(
+    { id: 'msg-seg1', text: '写两个文件' },
+    async ({ event, data }) => {
+      if (event === 'approval_request')
+        await f.api('POST', `/api/tool-approvals/${data.approvalId}`, { decision: 'approve' });
+    },
+  );
+  const done = doneOf(events);
+  const expectedOrder = ['text', 'tool', 'approval', 'text', 'tool', 'approval', 'text'];
+  assert.deepEqual(
+    done.segments.map((segment) => segment.type),
+    expectedOrder,
+    'done segments interleave approval and text',
+  );
+  assert.match(done.segments[0].text, /先写第一个/);
+  assert.equal(done.segments[2].decision, 'approve');
+  assert.match(done.segments[3].text, /再写第二个/);
+  assert.equal(done.segments[5].decision, 'approve');
+  assert.match(done.segments[6].text, /都写好了/);
+  // Persisted on the assistant message, same order, for history.
+  const assistant = done.conversation.messages.at(-1);
+  assert.deepEqual(
+    assistant.segments.map((segment) => segment.type),
+    expectedOrder,
+  );
+  // SSE event order itself: delta -> approval -> delta -> approval.
+  const kinds = events
+    .filter(
+      (entry) =>
+        entry.event === 'approval_request' || (entry.event === 'delta' && entry.data.text.trim()),
+    )
+    .map((entry) => entry.event);
+  assert.deepEqual(kinds, ['delta', 'approval_request', 'delta', 'approval_request', 'delta']);
+});
+
 test('审批：ask 模式拒绝后回模型继续；批准后真正执行；超时默认拒绝', async (t) => {
   let round = 0;
   const f = await fixture(t, {

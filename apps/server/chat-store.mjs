@@ -491,6 +491,84 @@ export class ChatStore {
     return clean;
   }
 
+  // Ordered reply segments (text / tool / approval as they happened),
+  // stored like tool steps so history renders interleaved.
+  _cleanSegments(segments) {
+    if (!Array.isArray(segments)) return undefined;
+    const clean = [];
+    for (const segment of segments.slice(0, 64)) {
+      if (!segment || typeof segment !== 'object') continue;
+      if (segment.type === 'text' && typeof segment.text === 'string' && segment.text)
+        clean.push({ type: 'text', text: segment.text.slice(0, 100_000) });
+      else if (
+        segment.type === 'tool' &&
+        typeof segment.name === 'string' &&
+        ['running', 'awaiting_approval', 'succeeded', 'failed', 'denied', 'timeout'].includes(
+          segment.status,
+        )
+      )
+        clean.push({
+          type: 'tool',
+          name: segment.name.slice(0, 128),
+          status: segment.status,
+          ...(Number.isFinite(segment.durationMs)
+            ? { durationMs: Math.round(segment.durationMs) }
+            : {}),
+          ...(typeof segment.summary === 'string'
+            ? { summary: segment.summary.slice(0, 300) }
+            : {}),
+          ...(['read', 'write', 'execute'].includes(segment.risk) ? { risk: segment.risk } : {}),
+          ...(typeof segment.argumentsSummary === 'string'
+            ? { argumentsSummary: segment.argumentsSummary.slice(0, 300) }
+            : {}),
+        });
+      else if (segment.type === 'approval' && typeof segment.name === 'string')
+        clean.push({
+          type: 'approval',
+          name: segment.name.slice(0, 128),
+          ...(['read', 'write', 'execute'].includes(segment.risk) ? { risk: segment.risk } : {}),
+          ...(typeof segment.summary === 'string'
+            ? { summary: segment.summary.slice(0, 300) }
+            : {}),
+          ...(typeof segment.approvalPrompt === 'string'
+            ? { approvalPrompt: segment.approvalPrompt.slice(0, 300) }
+            : {}),
+          ...(['approve', 'deny', 'timeout'].includes(segment.decision)
+            ? { decision: segment.decision }
+            : {}),
+        });
+    }
+    // Only worth storing when order actually interleaves something;
+    // a lone text segment duplicates the message text.
+    return clean.some((segment) => segment.type !== 'text') ? clean : undefined;
+  }
+
+  _segments(messageId) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`segments:${messageId}`);
+    if (!row) return undefined;
+    try {
+      return this._cleanSegments(JSON.parse(row.value));
+    } catch {
+      return undefined;
+    }
+  }
+
+  _persistSegments(messageId, segments) {
+    const clean = this._cleanSegments(segments);
+    if (clean) {
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`segments:${messageId}`, JSON.stringify(clean));
+    } else {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${messageId}`);
+    }
+    return clean;
+  }
+
   _messageNote(messageId) {
     const row = this.db
       .prepare('SELECT value FROM chat_metadata WHERE key = ?')
@@ -553,6 +631,9 @@ export class ChatStore {
           ...(this._cleanToolSteps(version.toolSteps)
             ? { toolSteps: this._cleanToolSteps(version.toolSteps) }
             : {}),
+          ...(this._cleanSegments(version.segments)
+            ? { segments: this._cleanSegments(version.segments) }
+            : {}),
           ...(typeof version.note === 'string' && version.note
             ? { note: version.note.slice(0, 300) }
             : {}),
@@ -585,6 +666,7 @@ export class ChatStore {
       .prepare('UPDATE messages SET text = ?, status = ?, updated_at = ? WHERE id = ?')
       .run(current.text, current.status, timestamp, group.assistantMessageId);
     this._persistToolSteps(group.assistantMessageId, current.toolSteps);
+    this._persistSegments(group.assistantMessageId, current.segments);
     this._persistMessageNote(group.assistantMessageId, current.note);
   }
 
@@ -611,6 +693,7 @@ export class ChatStore {
       if (!Array.isArray(attachments))
         throw databaseInvalid(new Error('stored attachments must be an array'));
       const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
+      const segments = entry.role === 'assistant' ? this._segments(entry.id) : undefined;
       const note = entry.role === 'assistant' ? this._messageNote(entry.id) : undefined;
       const version = versionByAssistant.get(entry.id);
       return {
@@ -619,6 +702,7 @@ export class ChatStore {
         text: entry.text,
         ...(attachments.length ? { attachments } : {}),
         ...(toolSteps ? { toolSteps } : {}),
+        ...(segments ? { segments } : {}),
         ...(note ? { note } : {}),
         ...(version && version.versionCount > 1 ? version : {}),
         status: entry.status,
@@ -844,7 +928,7 @@ export class ChatStore {
 
   appendAssistantMessage(
     conversationId,
-    { text, status = 'completed', toolSteps, note, anchorUserMessageId } = {},
+    { text, status = 'completed', toolSteps, segments, note, anchorUserMessageId } = {},
   ) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
@@ -886,6 +970,7 @@ export class ChatStore {
               }))
             : undefined,
         );
+        const cleanSegments = this._persistSegments(id, segments);
         this._persistMessageNote(id, note);
         // Anchor the reply in a version group under its user message so
         // retry/regenerate adds a version instead of a new turn. Only
@@ -905,6 +990,7 @@ export class ChatStore {
                   text,
                   status,
                   ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
+                  ...(cleanSegments ? { segments: cleanSegments } : {}),
                   ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
                   createdAt: timestamp,
                 },
@@ -938,6 +1024,7 @@ export class ChatStore {
     let group = this._replyGroup(anchor.id);
     if (!group || group.assistantMessageId !== assistantMessageId) {
       const toolSteps = this._toolSteps(assistantMessageId);
+      const segments = this._segments(assistantMessageId);
       const note = this._messageNote(assistantMessageId);
       group = {
         assistantMessageId,
@@ -948,6 +1035,7 @@ export class ChatStore {
             text: row.text,
             status: row.status === 'failed' ? 'failed' : 'completed',
             ...(toolSteps ? { toolSteps } : {}),
+            ...(segments ? { segments } : {}),
             ...(note ? { note } : {}),
             createdAt: row.created_at,
           },
@@ -959,7 +1047,11 @@ export class ChatStore {
 
   /** Append a regenerated/retry reply as a new version of the same
    * assistant message. No new user message, no new ordinal. */
-  addAssistantVersion(conversationId, assistantMessageId, { text, status, toolSteps, note } = {}) {
+  addAssistantVersion(
+    conversationId,
+    assistantMessageId,
+    { text, status, toolSteps, segments, note } = {},
+  ) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
       validateChatId(assistantMessageId, 'message.id');
@@ -985,11 +1077,13 @@ export class ChatStore {
               }))
             : undefined,
         );
+        const cleanSegments = this._cleanSegments(segments);
         group.versions.push({
           id: `version-${randomUUID()}`,
           text,
           status,
           ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
+          ...(cleanSegments ? { segments: cleanSegments } : {}),
           ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
           createdAt: timestamp,
         });
@@ -1064,6 +1158,7 @@ export class ChatStore {
         message.status,
       );
       if (message.toolSteps) this._persistToolSteps(newId, message.toolSteps);
+      if (message.segments) this._persistSegments(newId, message.segments);
       if (message.note) this._persistMessageNote(newId, message.note);
     });
     // Carry reply version groups across the branch, remapped to the
@@ -1089,6 +1184,7 @@ export class ChatStore {
       .prepare('SELECT id FROM messages WHERE conversation_id = ?')
       .all(id)) {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${row.id}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${row.id}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${row.id}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${row.id}`);
     }

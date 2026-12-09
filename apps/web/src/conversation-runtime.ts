@@ -104,6 +104,15 @@ function validConversation(value: unknown): value is ServerConversation {
                 ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status) &&
                 typeof step.durationMs === 'number' &&
                 typeof step.summary === 'string',
+            ))) &&
+        (message.segments === undefined ||
+          (Array.isArray(message.segments) &&
+            message.segments.every(
+              (segment) =>
+                segment &&
+                ((segment.type === 'text' && typeof segment.text === 'string') ||
+                  ((segment.type === 'tool' || segment.type === 'approval') &&
+                    typeof segment.name === 'string')),
             ))),
     )
   );

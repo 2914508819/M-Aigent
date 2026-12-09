@@ -29,8 +29,10 @@ import type {
   AttachmentRef,
   ChatMessage,
   Conversation,
+  EnterBehavior,
   MessageAttachment,
   Project,
+  ReplySegment,
   ToolStepSummary,
 } from '../domain/types';
 import { attachmentUrl, uploadAttachment } from '../conversation-runtime';
@@ -244,6 +246,72 @@ export function ApprovalCard({
   );
 }
 
+/** Settled approval in history: compact line, full card is live-only. */
+function ApprovalHistoryLine({
+  segment,
+}: {
+  segment: Extract<ReplySegment, { type: 'approval' }>;
+}) {
+  const label =
+    segment.decision === 'approve'
+      ? '已允许'
+      : segment.decision === 'timeout'
+        ? '审批超时，未执行'
+        : segment.decision === 'deny'
+          ? '已拒绝，未执行'
+          : '已申请';
+  return (
+    <p className="approval-history" role="status">
+      <ShieldCheck size={13} aria-hidden="true" />
+      <span>
+        权限申请 <span className="monospace">{segment.name}</span> · {label}
+        {segment.summary ? <small className="monospace"> {segment.summary}</small> : null}
+      </span>
+    </p>
+  );
+}
+
+/** History reply pieces in occurrence order: text, tool steps and
+ * approval lines interleaved as they happened. Consecutive tool
+ * segments share one collapsible steps area. */
+export function HistorySegments({
+  segments,
+  conversationId,
+  includeText = true,
+}: {
+  segments: ReplySegment[];
+  conversationId: string;
+  includeText?: boolean;
+}) {
+  const nodes: React.ReactNode[] = [];
+  let toolRun: DisplayToolStep[] = [];
+  const flushTools = (key: string) => {
+    if (!toolRun.length) return;
+    nodes.push(<ToolStepsDetails key={key} steps={toolRun} />);
+    toolRun = [];
+  };
+  segments.forEach((segment, index) => {
+    if (segment.type === 'tool') {
+      toolRun.push(segment);
+      return;
+    }
+    flushTools(`tools-${index}`);
+    if (segment.type === 'approval')
+      nodes.push(<ApprovalHistoryLine key={`approval-${index}`} segment={segment} />);
+    else if (includeText && segment.text.trim())
+      nodes.push(
+        <Suspense
+          key={`text-${index}`}
+          fallback={<p className="streaming-plain">{segment.text}</p>}
+        >
+          <MarkdownMessage text={segment.text} conversationId={conversationId} />
+        </Suspense>,
+      );
+  });
+  flushTools('tools-end');
+  return <>{nodes}</>;
+}
+
 export function ChatPage({
   project,
   conversation,
@@ -262,6 +330,7 @@ export function ChatPage({
   selectMessageVersion,
   openMigration,
   openStatus,
+  enterBehavior = 'auto',
 }: {
   project: Project;
   conversation: Conversation;
@@ -287,6 +356,7 @@ export function ChatPage({
   selectMessageVersion?: (messageId: string, index: number) => void;
   openMigration: () => void;
   openStatus: () => void;
+  enterBehavior?: EnterBehavior;
 }) {
   const [draft, setDraft] = useState('');
   const [openStat, setOpenStat] = useState<'session' | 'usage' | null>(null);
@@ -349,6 +419,22 @@ export function ChatPage({
     storeToolsEnabled(next);
     notify(next ? '对话工具已开启，助手可调用已启用工具。' : '对话工具已关闭，本次为纯聊天。');
   };
+  // Enter behavior: auto = desktop Enter sends / Shift+Enter newline,
+  // touch (coarse pointer) Enter only inserts a newline and sending is
+  // the send button. Settings can force either behavior.
+  const [coarsePointer, setCoarsePointer] = useState(
+    () => typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches,
+  );
+  useEffect(() => {
+    if (typeof matchMedia === 'undefined') return;
+    const media = matchMedia('(pointer: coarse)');
+    const onChange = () => setCoarsePointer(media.matches);
+    onChange();
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
+  const enterSends = enterBehavior === 'send' || (enterBehavior === 'auto' && !coarsePointer);
+  const enterHint = enterSends ? '回车发送，Shift + 回车换行' : '回车换行，点发送按钮发送';
   const chooseModel = (id: string) => {
     setSelectedModel(id);
     if (id) localStorage.setItem(SELECTED_MODEL_KEY, id);
@@ -377,6 +463,7 @@ export function ChatPage({
     streaming?.text,
     streaming?.toolSteps?.length,
     streaming?.approvals?.length,
+    streaming?.timeline?.length,
   ]);
 
   const isRoot = project.kind === 'root';
@@ -531,8 +618,18 @@ export function ChatPage({
                         )}
                       </div>
                     )}
-                    {message.role === 'assistant' && !receipt && message.toolSteps?.length ? (
+                    {message.role === 'assistant' &&
+                    !receipt &&
+                    !message.segments?.length &&
+                    message.toolSteps?.length ? (
                       <ToolStepsDetails steps={message.toolSteps as ToolStepSummary[]} />
+                    ) : null}
+                    {message.role === 'assistant' && !receipt && message.segments?.length ? (
+                      <HistorySegments
+                        segments={message.segments}
+                        conversationId={conversation.id}
+                        includeText={!failedAssistant}
+                      />
                     ) : null}
                     {failedAssistant ? (
                       <div className="message-error" role="alert">
@@ -562,6 +659,7 @@ export function ChatPage({
                         {message.text}
                       </p>
                     ) : message.role === 'assistant' ? (
+                      !message.segments?.length &&
                       message.text && (
                         <Suspense fallback={<p className="streaming-plain">{message.text}</p>}>
                           <MarkdownMessage text={message.text} conversationId={conversation.id} />
@@ -741,26 +839,80 @@ export function ChatPage({
                       <p className="streaming-reasoning">{streaming.reasoning}</p>
                     </details>
                   ) : null}
-                  {streaming?.toolSteps?.length ? (
-                    <ToolStepsDetails steps={streaming.toolSteps} live />
-                  ) : null}
-                  {(streaming?.approvals ?? []).map((approval) => (
-                    <ApprovalCard
-                      key={approval.approvalId}
-                      approval={approval}
-                      onDecide={(approvalId, decision) => decideApproval?.(approvalId, decision)}
-                    />
-                  ))}
-                  {streaming?.toolsFallback ? (
-                    <p className="tools-fallback-note" role="status">
-                      {streaming.toolsFallback}
-                    </p>
-                  ) : null}
-                  {streaming?.text ? (
-                    <p className="streaming-plain" data-streaming="text">
-                      {streaming.text}
-                    </p>
-                  ) : null}
+                  {(() => {
+                    // Render in occurrence order: [approval] text
+                    // [approval] text. Approvals still waiting must not
+                    // let later text jump above them, and text already
+                    // shown stays above the next approval card.
+                    const timeline = streaming?.timeline?.length
+                      ? streaming.timeline
+                      : [
+                          ...(streaming?.toolSteps ?? []).map((step) => ({
+                            kind: 'tool' as const,
+                            callId: step.callId,
+                          })),
+                          ...(streaming?.approvals ?? []).map((approval) => ({
+                            kind: 'approval' as const,
+                            approvalId: approval.approvalId,
+                          })),
+                          ...(streaming?.toolsFallback
+                            ? [{ kind: 'note' as const, text: streaming.toolsFallback }]
+                            : []),
+                          ...(streaming?.text
+                            ? [{ kind: 'text' as const, text: streaming.text }]
+                            : []),
+                        ];
+                    const nodes: React.ReactNode[] = [];
+                    let toolRun: DisplayToolStep[] = [];
+                    const flushTools = (key: string) => {
+                      if (!toolRun.length) return;
+                      nodes.push(<ToolStepsDetails key={key} steps={toolRun} live />);
+                      toolRun = [];
+                    };
+                    timeline.forEach((item, index) => {
+                      if (item.kind === 'tool') {
+                        const step = streaming?.toolSteps.find(
+                          (entry) => entry.callId === item.callId,
+                        );
+                        if (step) toolRun.push(step);
+                        return;
+                      }
+                      flushTools(`tools-${index}`);
+                      if (item.kind === 'approval') {
+                        const approval = streaming?.approvals.find(
+                          (entry) => entry.approvalId === item.approvalId,
+                        );
+                        if (approval)
+                          nodes.push(
+                            <ApprovalCard
+                              key={approval.approvalId}
+                              approval={approval}
+                              onDecide={(approvalId, decision) =>
+                                decideApproval?.(approvalId, decision)
+                              }
+                            />,
+                          );
+                      } else if (item.kind === 'note') {
+                        nodes.push(
+                          <p key={`note-${index}`} className="tools-fallback-note" role="status">
+                            {item.text}
+                          </p>,
+                        );
+                      } else if (item.text) {
+                        nodes.push(
+                          <p
+                            key={`text-${index}`}
+                            className="streaming-plain"
+                            data-streaming="text"
+                          >
+                            {item.text}
+                          </p>,
+                        );
+                      }
+                    });
+                    flushTools('tools-end');
+                    return nodes;
+                  })()}
                 </div>
               </article>
             )}
@@ -805,7 +957,9 @@ export function ChatPage({
             <textarea
               ref={textarea}
               aria-label="消息内容"
-              placeholder={isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}
+              placeholder={`${isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}（${enterHint}）`}
+              title={enterHint}
+              data-enter-sends={enterSends ? 'true' : 'false'}
               maxLength={4000}
               disabled={!writable}
               value={draft}
@@ -818,7 +972,14 @@ export function ChatPage({
                 }
               }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                // Ctrl/Cmd+Enter always sends; plain Enter follows the
+                // behavior setting (touch: newline only, send button
+                // sends; desktop: Enter sends, Shift+Enter newline).
+                if (event.ctrlKey || event.metaKey) {
+                  event.preventDefault();
+                  send();
+                } else if (enterSends && !event.shiftKey) {
                   event.preventDefault();
                   send();
                 }

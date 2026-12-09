@@ -6151,3 +6151,18 @@ select {
 .md-audio { width: min(360px, 100%); display: block; margin-top: 6px; }
 .md-download-card { display: inline-flex; align-items: center; gap: 8px; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--border, rgba(127,127,127,.35)); border-radius: 12px; text-decoration: none; color: inherit; }
 .md-download-card small { display: block; opacity: .65; font-size: 11px; }
+
+/* Settled approval line in history segments (0.1.6.1) */
+.approval-history {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0;
+  color: var(--text-muted, inherit);
+  font-size: 0.85em;
+  opacity: 0.85;
+}
+.approval-history small {
+  opacity: 0.75;
+  word-break: break-all;
+}

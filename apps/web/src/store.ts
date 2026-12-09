@@ -97,7 +97,9 @@ function isWorkspace(value: unknown): value is WorkspaceState {
     typeof state.settings.compact === 'boolean' &&
     typeof state.settings.hints === 'boolean' &&
     (state.settings.uiScale === undefined ||
-      ['small', 'standard', 'large'].includes(state.settings.uiScale))
+      ['small', 'standard', 'large'].includes(state.settings.uiScale)) &&
+    (state.settings.enterBehavior === undefined ||
+      ['auto', 'send', 'newline'].includes(state.settings.enterBehavior))
   );
 }
 
@@ -111,6 +113,9 @@ function withRootProject(state: WorkspaceState): WorkspaceState {
       uiScale: ['small', 'standard', 'large'].includes(state.settings.uiScale)
         ? state.settings.uiScale
         : 'small',
+      enterBehavior: ['auto', 'send', 'newline'].includes(state.settings.enterBehavior)
+        ? state.settings.enterBehavior
+        : 'auto',
     },
     projects: root
       ? state.projects.map((project) => ({

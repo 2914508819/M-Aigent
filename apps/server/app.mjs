@@ -496,6 +496,7 @@ export async function createApp(options = {}) {
         text: reply.content,
         status: 'completed',
         toolSteps: reply.toolStepDetails,
+        segments: reply.segments,
         ...(reply.mediaFallback
           ? { note: '该模型可能不支持图片，已仅发送文本' }
           : reply.toolsFallback
@@ -512,6 +513,7 @@ export async function createApp(options = {}) {
         toolSteps: reply.toolSteps,
         toolMs: reply.toolMs,
         toolStepDetails: reply.toolStepDetails,
+        segments: reply.segments,
         toolsFallback: reply.toolsFallback,
         mediaFallback: reply.mediaFallback,
       });
@@ -544,6 +546,7 @@ export async function createApp(options = {}) {
             : `模型调用失败（${modelError.code}）：${modelError.message}`,
           status: keepPartial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
+          segments: error?.segments ?? [],
           ...(error?.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天仍失败' } : {}),
         });
         sendEvent(keepPartial ? 'done' : 'error', {
@@ -556,6 +559,7 @@ export async function createApp(options = {}) {
           toolSteps: error?.toolSteps ?? 0,
           toolMs: error?.toolMs ?? 0,
           toolStepDetails: error?.toolStepDetails ?? [],
+          segments: error?.segments ?? [],
           usage: error?.usage ?? null,
           toolsFallback: error?.toolsFallback === true,
         });

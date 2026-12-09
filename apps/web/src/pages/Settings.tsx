@@ -16,7 +16,14 @@ import {
   Wrench,
 } from 'lucide-react';
 import { Badge, Modal, Switch } from '../components';
-import type { Settings, Theme, UiScale, UpdateWorkspace, WorkspaceState } from '../domain/types';
+import type {
+  EnterBehavior,
+  Settings,
+  Theme,
+  UiScale,
+  UpdateWorkspace,
+  WorkspaceState,
+} from '../domain/types';
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
 import {
@@ -677,6 +684,35 @@ export function SettingsPage({
                   aria-checked={(state.settings.uiScale ?? 'small') === id}
                   className={`ui-scale-option ${(state.settings.uiScale ?? 'small') === id ? 'selected' : ''}`}
                   onClick={() => setSetting('uiScale', id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>回车行为</h3>
+              <p>
+                自动：电脑回车发送、Shift + 回车换行；手机回车只换行，点发送按钮发送。Ctrl +
+                回车始终发送。
+              </p>
+            </div>
+            <div className="ui-scale-options" role="radiogroup" aria-label="回车行为">
+              {(
+                [
+                  { id: 'auto', label: '自动（按设备）' },
+                  { id: 'send', label: '回车发送' },
+                  { id: 'newline', label: '回车换行' },
+                ] as Array<{ id: EnterBehavior; label: string }>
+              ).map(({ id, label }) => (
+                <button
+                  type="button"
+                  key={id}
+                  role="radio"
+                  aria-checked={(state.settings.enterBehavior ?? 'auto') === id}
+                  className={`ui-scale-option ${(state.settings.enterBehavior ?? 'auto') === id ? 'selected' : ''}`}
+                  onClick={() => setSetting('enterBehavior', id)}
                 >
                   {label}
                 </button>

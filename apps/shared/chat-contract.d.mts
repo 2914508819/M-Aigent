@@ -32,6 +32,27 @@ export interface ToolStepSummary {
   durationMs: number;
   summary: string;
 }
+/** Reply pieces in occurrence order: text, tool steps and approval
+ * requests interleaved as they happened. */
+export type ReplySegment =
+  | { type: 'text'; text: string }
+  | {
+      type: 'tool';
+      name: string;
+      status: string;
+      durationMs?: number;
+      summary?: string;
+      risk?: 'read' | 'write' | 'execute';
+      argumentsSummary?: string;
+    }
+  | {
+      type: 'approval';
+      name: string;
+      risk?: 'read' | 'write' | 'execute';
+      summary?: string;
+      approvalPrompt?: string;
+      decision?: 'approve' | 'deny' | 'timeout';
+    };
 export interface ConversationSource {
   legacyProjectId: string;
   legacyProjectName: string;
@@ -43,6 +64,7 @@ export interface ServerMessage {
   attachments?: MessageAttachment[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
+  segments?: ReplySegment[];
   /** Small note under the reply (e.g. tools fallback). */
   note?: string;
   /** Reply version position when regenerated/retried (>1 versions). */

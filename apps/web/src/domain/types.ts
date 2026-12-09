@@ -8,6 +8,28 @@ export interface ToolStepSummary {
   durationMs: number;
   summary: string;
 }
+/** One piece of an assistant reply in the order it happened, so text,
+ * tool steps and approval requests render interleaved instead of
+ * stacked in separate piles. */
+export type ReplySegment =
+  | { type: 'text'; text: string }
+  | {
+      type: 'tool';
+      name: string;
+      status: string;
+      durationMs?: number;
+      summary?: string;
+      risk?: 'read' | 'write' | 'execute';
+      argumentsSummary?: string;
+    }
+  | {
+      type: 'approval';
+      name: string;
+      risk?: 'read' | 'write' | 'execute';
+      summary?: string;
+      approvalPrompt?: string;
+      decision?: 'approve' | 'deny' | 'timeout';
+    };
 export interface AttachmentRef {
   id: string;
   name: string;
@@ -23,6 +45,8 @@ export interface ChatMessage {
   attachments?: MessageAttachment[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
+  /** Reply pieces in occurrence order (text/tool/approval interleaved). */
+  segments?: ReplySegment[];
   /** Small note under the reply (e.g. tools fallback). */
   note?: string;
   /** Reply version position when regenerated/retried (>1 versions). */
@@ -82,12 +106,15 @@ export interface Memory {
   category: '偏好' | '项目' | '习惯';
 }
 export type UiScale = 'small' | 'standard' | 'large';
+/** auto: desktop Enter sends, touch Enter inserts a newline. */
+export type EnterBehavior = 'auto' | 'send' | 'newline';
 export interface Settings {
   theme: Theme;
   compact: boolean;
   hints: boolean;
   projectRoot: string;
   uiScale: UiScale;
+  enterBehavior: EnterBehavior;
 }
 export interface WorkspaceState {
   schemaVersion: 1;

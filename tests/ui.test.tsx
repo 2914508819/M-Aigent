@@ -37,8 +37,9 @@ Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
   configurable: true,
   writable: true,
 });
-const media = () => ({
-  matches: false,
+let coarsePointerMock = false;
+const media = (query: string) => ({
+  matches: coarsePointerMock && query.includes('coarse'),
   media: '',
   onchange: null,
   addListener() {},
@@ -99,6 +100,7 @@ interface ServerMessage {
   text: string;
   attachments?: string[];
   toolSteps?: { name: string; status: string; durationMs: number; summary: string }[];
+  segments?: any[];
   status: 'completed' | 'failed';
   kind: 'message' | 'receipt' | 'legacy';
   createdAt: string;
@@ -209,6 +211,7 @@ let scriptedStream: {
   frames: string[];
   assistantText: string;
   toolSteps?: any[];
+  segments?: any[];
   final?: any;
 } | null = null;
 let finishScriptedStream: (() => void) | null = null;
@@ -358,7 +361,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.6.0' },
+      app: { name: 'M-Aigent', version: '0.1.6.1' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -381,7 +384,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.6.0', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.6.1', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -673,6 +676,7 @@ globalThis.fetch = async (input, options) => {
               role: 'assistant' as const,
               text: scriptedStream.assistantText,
               ...(scriptedStream.toolSteps ? { toolSteps: scriptedStream.toolSteps } : {}),
+              ...(scriptedStream.segments ? { segments: scriptedStream.segments } : {}),
               kind: 'message' as const,
               status: 'completed' as const,
               createdAt: now,
@@ -808,6 +812,7 @@ beforeEach(() => {
   includeMcpFixture = false;
   scriptedStream = null;
   finishScriptedStream = null;
+  coarsePointerMock = false;
   dom.window.history.replaceState({}, '', '/');
   document.documentElement.dataset.theme = 'light';
 });
@@ -2106,6 +2111,162 @@ test('审批卡拒绝与过期、tools_fallback 小字提示、历史失败步�
   assert.ok(await within(card).findByText('已拒绝，未执行。', { exact: true }));
   await act(async () => finishScriptedStream?.());
   assert.ok(await screen.findByText('好的，纯聊天回答。', { exact: false }));
+});
+
+test('回车行为：电脑自动回车发送、Shift+回车换行；设置可改回车换行', async () => {
+  const user = await start();
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.dataset.enterSends, 'true');
+  assert.match(textbox.placeholder, /回车发送，Shift \+ 回车换行/);
+  await user.type(textbox, '第一行');
+  await user.keyboard('{Shift>}{Enter}{/Shift}');
+  await user.type(textbox, '第二行');
+  assert.equal(textbox.value, '第一行\n第二行');
+  assert.equal(messagePosts.length, 0, 'Shift+Enter must not send');
+  await user.keyboard('{Enter}');
+  await waitFor(() => assert.equal(messagePosts.length, 1));
+  assert.equal(messagePosts[0].text, '第一行\n第二行');
+  // Force newline behavior in settings: plain Enter no longer sends.
+  await navigate(user, '设置');
+  const group = await screen.findByRole('radiogroup', { name: '回车行为' });
+  assert.equal(
+    within(group)
+      .getByRole('radio', { name: '自动（按设备）', exact: true })
+      .getAttribute('aria-checked'),
+    'true',
+  );
+  await user.click(within(group).getByRole('radio', { name: '回车换行', exact: true }));
+  assert.equal(state().settings.enterBehavior, 'newline');
+  await navigate(user, '对话');
+  const box2 = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(box2.dataset.enterSends, 'false');
+  assert.match(box2.placeholder, /回车换行，点发送按钮发送/);
+  await user.type(box2, '手机式输入');
+  await user.keyboard('{Enter}');
+  await user.type(box2, '第二行');
+  assert.equal(box2.value, '手机式输入\n第二行');
+  assert.equal(messagePosts.length, 1, 'Enter must only insert a newline');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.equal(messagePosts.length, 2));
+});
+
+test('回车行为：触屏自动回车只换行，发送靠按钮', async () => {
+  coarsePointerMock = true;
+  const user = await start();
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.dataset.enterSends, 'false');
+  assert.match(textbox.placeholder, /回车换行，点发送按钮发送/);
+  await user.type(textbox, '触屏输入');
+  await user.keyboard('{Enter}');
+  await user.type(textbox, '换一行');
+  assert.equal(textbox.value, '触屏输入\n换一行');
+  assert.equal(messagePosts.length, 0);
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.equal(messagePosts.length, 1));
+});
+
+test('流式顺序：权限申请与文本交错渲染，不叠在一起', async () => {
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  const frame = (event: string, data: any) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  scriptedStream = {
+    frames: [
+      frame('delta', { text: '第一段话。' }),
+      frame('tool_call', {
+        callId: 'c1',
+        name: 'file_write',
+        argumentsSummary: 'path=one.txt',
+        risk: 'write',
+        status: 'awaiting_approval',
+      }),
+      frame('approval_request', {
+        approvalId: 'ap-1',
+        callId: 'c1',
+        name: 'file_write',
+        arguments: { path: 'one.txt' },
+        summary: 'path=one.txt',
+        risk: 'write',
+        expiresAt,
+      }),
+      frame('delta', { text: '第二段话。' }),
+      frame('tool_call', {
+        callId: 'c2',
+        name: 'shell_exec',
+        argumentsSummary: 'command=echo hi',
+        risk: 'execute',
+        status: 'awaiting_approval',
+      }),
+      frame('approval_request', {
+        approvalId: 'ap-2',
+        callId: 'c2',
+        name: 'shell_exec',
+        arguments: { command: 'echo hi' },
+        summary: 'command=echo hi',
+        risk: 'execute',
+        expiresAt,
+      }),
+    ],
+    assistantText: '第三段话。',
+    segments: [
+      { type: 'text', text: '第一段话。' },
+      {
+        type: 'tool',
+        name: 'file_write',
+        status: 'succeeded',
+        durationMs: 10,
+        summary: '写入完成',
+      },
+      {
+        type: 'approval',
+        name: 'file_write',
+        risk: 'write',
+        summary: 'path=one.txt',
+        decision: 'approve',
+      },
+      { type: 'text', text: '第二段话。' },
+      {
+        type: 'tool',
+        name: 'shell_exec',
+        status: 'succeeded',
+        durationMs: 10,
+        summary: '执行成功',
+      },
+      {
+        type: 'approval',
+        name: 'shell_exec',
+        risk: 'execute',
+        summary: 'command=echo hi',
+        decision: 'approve',
+      },
+      { type: 'text', text: '第三段话。' },
+    ],
+    final: { toolSteps: 2, toolMs: 20, toolStepDetails: [], toolsFallback: false },
+  };
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '写文件再跑命令');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  const card1 = await screen.findByRole('alertdialog', { name: '工具审批 file_write' });
+  const card2 = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  const firstText = screen.getByText('第一段话。', { exact: true });
+  const secondText = screen.getByText('第二段话。', { exact: true });
+  const before = (a: Element, b: Element) =>
+    !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.ok(before(firstText, card1), 'text1 before approval1');
+  assert.ok(before(card1, secondText), 'approval1 before text2');
+  assert.ok(before(secondText, card2), 'text2 before approval2');
+  await act(async () => finishScriptedStream?.());
+  // History keeps the same interleaved order and does not duplicate text.
+  const thirdText = await screen.findByText('第三段话。', { exact: false });
+  const historyApprovals = document.querySelectorAll('.approval-history');
+  assert.equal(historyApprovals.length, 2);
+  assert.match(historyApprovals[0].textContent ?? '', /权限申请 file_write · 已允许/);
+  assert.match(historyApprovals[1].textContent ?? '', /权限申请 shell_exec · 已允许/);
+  const historyFirst = screen.getByText('第一段话。', { exact: false });
+  const historySecond = screen.getByText('第二段话。', { exact: false });
+  assert.ok(before(historyFirst, historyApprovals[0]));
+  assert.ok(before(historyApprovals[0], historySecond));
+  assert.ok(before(historySecond, historyApprovals[1]));
+  assert.ok(before(historyApprovals[1], thirdText));
+  assert.equal(screen.getAllByText('第一段话。', { exact: false }).length, 1);
 });
 
 test('设置页审批模式与工具默认值保存到后端并回显，失败回滚', async () => {

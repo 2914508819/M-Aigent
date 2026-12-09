@@ -723,12 +723,28 @@ export class EmbeddedMagpieManagement {
     if (!this.status().connected)
       throw failure(409, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
   }
+  // Self-heal: a crashed/self-updated child is restarted by the runtime
+  // on demand instead of every request failing MAGPIE_NOT_RUNNING.
+  async #ensureRunning() {
+    this.#assertOpen();
+    if (this.status().connected) return;
+    if (typeof this.#runtime.ensureRunning === 'function') {
+      try {
+        await this.#runtime.ensureRunning();
+      } catch (error) {
+        throw safeError(error);
+      }
+      return;
+    }
+    this.#assertRunning();
+  }
   #serialize(task, { running = true } = {}) {
     this.#assertOpen();
     const generation = this.#generation;
-    const next = this.#queue.then(() => {
+    const next = this.#queue.then(async () => {
       this.#assertGeneration(generation);
-      if (running) this.#assertRunning();
+      if (running) await this.#ensureRunning();
+      this.#assertGeneration(generation);
       return task(generation);
     });
     this.#queue = next.catch(() => {});
@@ -824,7 +840,7 @@ export class EmbeddedMagpieManagement {
     project,
     { raw = false, gateway = false, generation = this.#generation } = {},
   ) {
-    this.#assertRunning();
+    await this.#ensureRunning();
     try {
       const body = await this.#request(generation, path, { method: 'GET' }, gateway);
       const dto = project(body);
@@ -864,10 +880,12 @@ export class EmbeddedMagpieManagement {
 
   // Full native Magpie web UI through the app server, same-origin.
   get webProxyAvailable() {
-    return typeof this.#runtime.proxyWeb === 'function' && this.status().connected;
+    // Available even while the child is down: proxyWeb self-heals by
+    // restarting it. Explicit disconnect still fails inside the runtime.
+    return typeof this.#runtime.proxyWeb === 'function';
   }
   proxyWeb(request, response, upstreamPath, options) {
-    this.#assertRunning();
+    this.#assertOpen();
     return this.#runtime.proxyWeb(request, response, upstreamPath, options);
   }
   proxyUpgrade(request, socket, head, upstreamPath) {
@@ -923,7 +941,7 @@ export class EmbeddedMagpieManagement {
       const reply = await directChat(direct.entry, direct.modelName, messages);
       return { ...reply, model: `${direct.entry.id}/${direct.modelName}` };
     }
-    this.#assertRunning();
+    await this.#ensureRunning();
     const generation = this.#generation;
     if (!model) {
       const catalog = await this.models();

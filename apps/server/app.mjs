@@ -355,7 +355,7 @@ export async function createApp(options = {}) {
           if (!magpieProxy) throw new AppError(503, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
           if (!proxyWriteAllowed())
             throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
-          modelGateway.proxyWeb(request, response, request.url.slice('/magpie'.length), {
+          await modelGateway.proxyWeb(request, response, request.url.slice('/magpie'.length), {
             prefix: '/magpie',
           });
         } else if (pathname === '/api/health') {
@@ -601,7 +601,7 @@ export async function createApp(options = {}) {
           if (!ownNamespace && magpieProxy) {
             if (!proxyWriteAllowed())
               throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
-            modelGateway.proxyWeb(request, response, request.url);
+            await modelGateway.proxyWeb(request, response, request.url);
           } else {
             throw new AppError(404, 'API_NOT_FOUND', '未找到所请求的 API。');
           }

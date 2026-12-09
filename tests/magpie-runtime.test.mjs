@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
-import { EmbeddedMagpieRuntime, injectMagpieUiTweaks } from '../apps/server/magpie-runtime.mjs';
+import {
+  EmbeddedMagpieRuntime,
+  injectMagpieUiTweaks,
+  isEmbeddedBlockedWrite,
+} from '../apps/server/magpie-runtime.mjs';
 
 const fixtureScript = `#!/usr/bin/env node
 import http from 'node:http';
@@ -23,7 +27,7 @@ const ui = http.createServer((req,res) => {
     'magpie_web_'+ui.address().port+'='+k+'; Path=/; HttpOnly'
   ]}); }
   if (req.headers.cookie?.startsWith('magpie_web_')) {
-    if (req.url === '/' || req.url.startsWith('/?view=')) { res.writeHead(200, {'content-type':'text/html; charset=utf-8', etag:'"fixture"', 'cache-control':'no-cache'}); return res.end('<!doctype html><html><head><title>magpie</title></head><body><nav id="nav"><button data-view="agents" class="on">Agents</button><button data-view="providers">Providers</button></nav></body></html>'); }
+    if (req.url === '/' || req.url.startsWith('/?view=')) { res.writeHead(200, {'content-type':'text/html; charset=utf-8', etag:'"fixture"', 'cache-control':'no-cache'}); return res.end('<!doctype html><html><head><title>magpie</title></head><body><button id="update">Update</button><button id="updateHide">x</button><nav id="nav"><button data-view="agents" class="on">Agents</button><button data-view="providers">Providers</button></nav></body></html>'); }
     if (req.url.startsWith('/app.js')) { res.writeHead(200, {'content-type':'text/javascript'}); return res.end('console.log("magpie")'); }
     return response(res, {ok:true,path:req.url});
   }
@@ -158,4 +162,76 @@ test('Magpie 界面注入隐藏 Agent 底栏入口，默认切供应商', async 
   // Non-HTML assets pass through untouched.
   const asset = await fetch(`${url}/magpie/app.js`);
   assert.equal(await asset.text(), 'console.log("magpie")');
+});
+
+test('内嵌模式隐藏更新入口并拦截自更新 API', async (t) => {
+  const injected = injectMagpieUiTweaks('<html><head></head><body></body></html>');
+  assert.match(injected, /#update,#updateHide\{display:none!important\}/);
+  assert.equal(isEmbeddedBlockedWrite('POST', '/api/update/install'), true);
+  assert.equal(isEmbeddedBlockedWrite('POST', '/api/update/check?x=1'), true);
+  assert.equal(isEmbeddedBlockedWrite('POST', '/api/restart'), true);
+  assert.equal(isEmbeddedBlockedWrite('POST', '/api/update/using'), false);
+  assert.equal(isEmbeddedBlockedWrite('GET', '/api/update'), false);
+
+  const { runtime } = await fixture(t);
+  await runtime.start();
+  const server = http.createServer(async (req, res) => {
+    try {
+      await runtime.proxyWeb(req, res, req.url, {});
+    } catch (error) {
+      res.writeHead(error.status ?? 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message, code: error.code }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const blocked = await fetch(`${url}/api/update/install`, { method: 'POST', body: '{}' });
+  assert.equal(blocked.status, 409);
+  const body = await blocked.json();
+  assert.equal(body.code, 'MAGPIE_EMBEDDED_UPDATE_DISABLED');
+  assert.match(body.error, /M-Aigent 统一升级/);
+});
+
+test('子进程被杀后自动重启，proxyWeb 请求自愈恢复', async (t) => {
+  const { runtime } = await fixture(t, { restartBaseDelayMs: 50, maxRestarts: 5 });
+  await runtime.start();
+  const oldPid = runtime.status().pid;
+  const server = http.createServer(async (req, res) => {
+    try {
+      await runtime.proxyWeb(req, res, req.url.slice('/magpie'.length), { prefix: '/magpie' });
+    } catch (error) {
+      if (!res.headersSent)
+        res.writeHead(error.status ?? 500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message, code: error.code }));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+
+  process.kill(oldPid, 'SIGKILL');
+  // No request needed: exit handler schedules a backoff restart.
+  const deadline = Date.now() + 5000;
+  while (
+    Date.now() < deadline &&
+    !(runtime.status().state === 'running' && runtime.status().pid !== oldPid)
+  )
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(runtime.status().state, 'running');
+  assert.notEqual(runtime.status().pid, oldPid);
+  // Kill again and request immediately: dead-child race recovers too.
+  process.kill(runtime.status().pid, 'SIGKILL');
+  const page = await fetch(`${url}/magpie/`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /hide-magpie-agents/);
+  assert.equal(runtime.status().state, 'running');
+  assert.notEqual(runtime.status().pid, oldPid);
+  assert.deepEqual(await runtime.gatewayRequest('/v1/models'), { object: 'list', data: [] });
+
+  // Explicit stop must not resurrect.
+  await runtime.stop();
+  const stopped = await fetch(`${url}/magpie/`);
+  assert.equal(stopped.status, 409);
+  assert.equal((await stopped.json()).code, 'MAGPIE_NOT_RUNNING');
 });

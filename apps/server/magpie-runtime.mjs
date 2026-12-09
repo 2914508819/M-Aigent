@@ -46,7 +46,11 @@ const MANAGEMENT_ROUTES = new Map([
 ]);
 
 // M-Aigent embeds Magpie for model management; its Agents page is not
-// used here, so the native UI is served without that nav entry. Magpie
+// used here, so the native UI is served without that nav entry. The
+// self-update pill is hidden too: an embedded Magpie must never replace
+// its own binary and restart outside M-Aigent's runtime management
+// (that left the proxy pointing at a dead random port). Embedded
+// upgrades ship with M-Aigent; the proxy also refuses update APIs. Magpie
 // itself supports hiding nav pages (localStorage magpie.navHidden, read
 // by navHides/start.js, which then opens Providers first); seed that
 // before app.js runs, plus CSS so the entry never flashes, plus a
@@ -54,7 +58,7 @@ const MANAGEMENT_ROUTES = new Map([
 // the Agents page anyway. Only the nav buttons are hidden, nothing else
 // mentioning agents.
 const HIDE_AGENTS_MARKER = 'data-m-aigent="hide-magpie-agents"';
-const HIDE_AGENTS_SNIPPET = `<style ${HIDE_AGENTS_MARKER}>#nav button[data-view="agents"],#ptabs button[data-ptab="agents"]{display:none!important}</style><script ${HIDE_AGENTS_MARKER}>(function(){try{var k="magpie.navHidden",v=[];try{v=JSON.parse(localStorage.getItem(k)||"[]")}catch(e){}if(!Array.isArray(v))v=[];if(v.indexOf("agents")<0){v.push("agents");localStorage.setItem(k,JSON.stringify(v))}if(localStorage.getItem("magpie.lastView")==="agents")localStorage.setItem("magpie.lastView","providers")}catch(e){}var switched=false;function fix(){var b=document.querySelector('#nav button[data-view="agents"]');if(b&&!b.hidden)b.hidden=true;var p=document.querySelector('#ptabs button[data-ptab="agents"]');if(p&&!p.hidden)p.hidden=true;if(!switched&&b&&b.classList.contains("on")){var t=document.querySelector('#nav button[data-view="providers"]');if(t){switched=true;t.click()}}}document.addEventListener("DOMContentLoaded",function(){fix();try{new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class","hidden"]})}catch(e){}setTimeout(fix,500);setTimeout(fix,2000)})})();</script>`;
+const HIDE_AGENTS_SNIPPET = `<style ${HIDE_AGENTS_MARKER}>#nav button[data-view="agents"],#ptabs button[data-ptab="agents"],#update,#updateHide{display:none!important}</style><script ${HIDE_AGENTS_MARKER}>(function(){try{var k="magpie.navHidden",v=[];try{v=JSON.parse(localStorage.getItem(k)||"[]")}catch(e){}if(!Array.isArray(v))v=[];if(v.indexOf("agents")<0){v.push("agents");localStorage.setItem(k,JSON.stringify(v))}if(localStorage.getItem("magpie.lastView")==="agents")localStorage.setItem("magpie.lastView","providers")}catch(e){}var switched=false;function fix(){var u=document.getElementById("update");if(u&&!u.hidden)u.hidden=true;var uh=document.getElementById("updateHide");if(uh&&!uh.hidden)uh.hidden=true;var b=document.querySelector('#nav button[data-view="agents"]');if(b&&!b.hidden)b.hidden=true;var p=document.querySelector('#ptabs button[data-ptab="agents"]');if(p&&!p.hidden)p.hidden=true;if(!switched&&b&&b.classList.contains("on")){var t=document.querySelector('#nav button[data-view="providers"]');if(t){switched=true;t.click()}}}document.addEventListener("DOMContentLoaded",function(){fix();try{new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class","hidden"]})}catch(e){}setTimeout(fix,500);setTimeout(fix,2000)})})();</script>`;
 
 export function injectMagpieUiTweaks(html) {
   if (typeof html !== 'string' || html.includes(HIDE_AGENTS_MARKER)) return html;
@@ -62,6 +66,21 @@ export function injectMagpieUiTweaks(html) {
   if (html.includes('</body>')) return html.replace('</body>', `${HIDE_AGENTS_SNIPPET}</body>`);
   return html + HIDE_AGENTS_SNIPPET;
 }
+
+// Self-update / self-restart write APIs refused in embedded mode.
+// /api/update/using is only page-presence reporting and stays allowed.
+const EMBEDDED_BLOCKED_WRITES = new Set([
+  '/api/update/install',
+  '/api/update/check',
+  '/api/restart',
+  '/api/gateway/restart',
+]);
+export function isEmbeddedBlockedWrite(method, upstreamPath) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return false;
+  return EMBEDDED_BLOCKED_WRITES.has(String(upstreamPath).split('?')[0]);
+}
+export const EMBEDDED_UPDATE_MESSAGE =
+  '内嵌版 Magpie 由 M-Aigent 统一升级，不能在 Magpie 里自更新。请升级 M-Aigent 后重启。';
 
 const lockedDirectories = new Set();
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -295,6 +314,12 @@ export class EmbeddedMagpieRuntime {
   #stopPromise = null;
   #closePromise = null;
   #starts = new Set();
+  #desired = false;
+  #restartAttempts = 0;
+  #restartTimer = null;
+  #stableTimer = null;
+  #maxRestarts;
+  #restartBaseDelayMs;
 
   constructor(options = {}) {
     if (!record(options))
@@ -305,6 +330,8 @@ export class EmbeddedMagpieRuntime {
       startupTimeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
       stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS,
       timeoutMs = DEFAULT_TIMEOUT_MS,
+      maxRestarts = 5,
+      restartBaseDelayMs = 500,
     } = options;
     if (
       [startupTimeoutMs, stopTimeoutMs, timeoutMs].some((value) => !validTimeout(value)) ||
@@ -313,7 +340,11 @@ export class EmbeddedMagpieRuntime {
       CONTROL.test(binaryPath) ||
       typeof dataDirectory !== 'string' ||
       !dataDirectory ||
-      CONTROL.test(dataDirectory)
+      CONTROL.test(dataDirectory) ||
+      !Number.isSafeInteger(maxRestarts) ||
+      maxRestarts < 0 ||
+      maxRestarts > 20 ||
+      !validTimeout(restartBaseDelayMs)
     )
       throw failure(500, 'MAGPIE_INVALID_RUNTIME_OPTIONS', '内置 Magpie 运行参数无效。');
     this.#binaryPath = path.resolve(binaryPath);
@@ -321,6 +352,8 @@ export class EmbeddedMagpieRuntime {
     this.#startupTimeoutMs = startupTimeoutMs;
     this.#stopTimeoutMs = stopTimeoutMs;
     this.#timeoutMs = timeoutMs;
+    this.#maxRestarts = maxRestarts;
+    this.#restartBaseDelayMs = restartBaseDelayMs;
   }
 
   status() {
@@ -333,6 +366,7 @@ export class EmbeddedMagpieRuntime {
       address: visible && run.gatewayPort ? `http://127.0.0.1:${run.gatewayPort}` : null,
       webAddress: visible && run.webPort ? `http://127.0.0.1:${run.webPort}` : null,
       version: visible ? run.version : null,
+      restartAttempts: this.#restartAttempts,
       error: this.#error ? { ...this.#error } : null,
     };
   }
@@ -344,8 +378,17 @@ export class EmbeddedMagpieRuntime {
   // Every generation has its own child, lock and cancellation set. A stop
   // cancels immediately, then joins startup cleanup before a later start runs.
   start() {
+    return this.#startIntent(false);
+  }
+
+  #startIntent(auto) {
     if (this.#closed)
       return Promise.reject(failure(503, 'MAGPIE_RUNTIME_CLOSED', '内置 Magpie 运行时已关闭。'));
+    this.#desired = true;
+    if (!auto) {
+      this.#restartAttempts = 0;
+      this.#clearRestartTimer();
+    }
     if (this.#latestIntent === 'start' && this.#startPromise) return this.#startPromise;
     if (this.#state === 'running' && this.#latestIntent !== 'stop')
       return Promise.resolve(this.status());
@@ -361,6 +404,55 @@ export class EmbeddedMagpieRuntime {
     this.#startPromise = promise;
     this.#tail = promise.catch(() => {});
     return promise;
+  }
+
+  // Self-heal entry point: if Magpie was meant to be running (started
+  // once, not explicitly stopped) but its child died — self-update
+  // restart, crash, kill — bring it back on fresh random ports with a
+  // fresh web cookie instead of reporting MAGPIE_NOT_RUNNING forever.
+  async ensureRunning() {
+    if (this.#closed) throw failure(503, 'MAGPIE_RUNTIME_CLOSED', '内置 Magpie 运行时已关闭。');
+    if (this.#state === 'running' && this.#run && !this.#run.exited) return this.status();
+    if (!this.#desired) throw failure(409, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
+    this.#clearRestartTimer();
+    return this.#startIntent(true);
+  }
+
+  // A request can race the child's death: state still says running but
+  // the socket is dead. Dispose that generation and start a fresh one.
+  async #recover(run) {
+    if (!this.#desired || this.#closed) return false;
+    this.#clearRestartTimer();
+    if (this.#run === run && !run.exited) {
+      this.#state = 'failed';
+      this.#error = { code: 'MAGPIE_EXITED', message: '内置 Magpie 进程已退出。' };
+      await this.#dispose(run).catch(() => {});
+    }
+    try {
+      await this.#startIntent(true);
+      return true;
+    } catch {
+      this.#scheduleRestart();
+      return false;
+    }
+  }
+
+  #clearRestartTimer() {
+    if (this.#restartTimer) clearTimeout(this.#restartTimer);
+    this.#restartTimer = null;
+  }
+
+  #scheduleRestart() {
+    if (!this.#desired || this.#closed || this.#restartTimer) return;
+    if (this.#restartAttempts >= this.#maxRestarts) return;
+    const delay = Math.min(10_000, this.#restartBaseDelayMs * 2 ** this.#restartAttempts);
+    this.#restartAttempts += 1;
+    this.#restartTimer = setTimeout(() => {
+      this.#restartTimer = null;
+      if (!this.#desired || this.#closed) return;
+      this.#startIntent(true).catch(() => this.#scheduleRestart());
+    }, delay);
+    this.#restartTimer.unref?.();
   }
 
   #assertCurrent(run) {
@@ -477,8 +569,12 @@ export class EmbeddedMagpieRuntime {
           if (this.#run === run && !run.stopping) {
             this.#state = 'failed';
             this.#error = { code: 'MAGPIE_EXITED', message: '内置 Magpie 进程已退出。' };
+            if (this.#stableTimer) clearTimeout(this.#stableTimer);
+            this.#stableTimer = null;
             this.#cancel(run);
-            void this.#dispose(run).catch(() => {});
+            void this.#dispose(run)
+              .catch(() => {})
+              .finally(() => this.#scheduleRestart());
           }
         });
       });
@@ -486,6 +582,12 @@ export class EmbeddedMagpieRuntime {
       await this.#waitUntilReady(run, webKey);
       this.#assertCurrent(run);
       this.#state = 'running';
+      if (this.#stableTimer) clearTimeout(this.#stableTimer);
+      this.#stableTimer = setTimeout(() => {
+        this.#restartAttempts = 0;
+        this.#stableTimer = null;
+      }, 30_000);
+      this.#stableTimer.unref?.();
       return this.status();
     } catch (error) {
       // Only our own fixed-message AppErrors leave this class. Native spawn/fs
@@ -564,6 +666,10 @@ export class EmbeddedMagpieRuntime {
   }
 
   stop() {
+    this.#desired = false;
+    this.#clearRestartTimer();
+    if (this.#stableTimer) clearTimeout(this.#stableTimer);
+    this.#stableTimer = null;
     if (this.#latestIntent === 'stop' && this.#stopPromise) return this.#stopPromise;
     for (const token of this.#starts) token.cancelled = true;
     if (this.#run) {
@@ -634,20 +740,29 @@ export class EmbeddedMagpieRuntime {
   }
 
   async request(requestPath, options = {}) {
-    const run = this.#running();
     const request = requestOptions(options);
     if (typeof requestPath !== 'string' || !MANAGEMENT_ROUTES.has(requestPath))
       throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 管理路径无效。');
     if (!MANAGEMENT_ROUTES.get(requestPath).includes(request.method))
       throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 管理方法无效。');
-    return this.#requestRaw(run, run.webPort, requestPath, {
-      ...request,
-      headers: { Cookie: run.cookie },
-    });
+    await this.ensureRunning();
+    const run = this.#running();
+    try {
+      return await this.#requestRaw(run, run.webPort, requestPath, {
+        ...request,
+        headers: { Cookie: run.cookie },
+      });
+    } catch (error) {
+      if (error?.code !== 'MAGPIE_UNAVAILABLE' || !(await this.#recover(run))) throw error;
+      const fresh = this.#running();
+      return this.#requestRaw(fresh, fresh.webPort, requestPath, {
+        ...request,
+        headers: { Cookie: fresh.cookie },
+      });
+    }
   }
 
   async gatewayRequest(requestPath, options = {}) {
-    const run = this.#running();
     if (!record(options))
       throw failure(400, 'MAGPIE_INVALID_REQUEST', '内置 Magpie 请求参数无效。');
     const { period, tz, ...transport } = options;
@@ -659,15 +774,22 @@ export class EmbeddedMagpieRuntime {
         (path === '/v1/chat/completions' || path === '/v1/responses') &&
         request.body !== undefined);
     if (!allowed) throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 请求方法无效。');
-    return this.#requestRaw(run, run.gatewayPort, path, request);
+    await this.ensureRunning();
+    const run = this.#running();
+    try {
+      return await this.#requestRaw(run, run.gatewayPort, path, request);
+    } catch (error) {
+      if (error?.code !== 'MAGPIE_UNAVAILABLE' || !(await this.#recover(run))) throw error;
+      const fresh = this.#running();
+      return this.#requestRaw(fresh, fresh.gatewayPort, path, request);
+    }
   }
 
   // Full native Magpie web UI, proxied same-origin by the app server.
   // Only ever targets this run's random web port; the in-memory web key
   // cookie is injected here and never handed to the browser. `prefix` is
   // the public mount (e.g. /magpie) used to rewrite redirect locations.
-  proxyWeb(request, response, upstreamPath, { prefix = '' } = {}) {
-    const run = this.#running();
+  async proxyWeb(request, response, upstreamPath, { prefix = '', retried = false } = {}) {
     if (
       typeof upstreamPath !== 'string' ||
       !upstreamPath.startsWith('/') ||
@@ -676,6 +798,16 @@ export class EmbeddedMagpieRuntime {
       CONTROL.test(upstreamPath)
     )
       throw failure(400, 'MAGPIE_INVALID_PATH', '内置 Magpie 页面路径无效。');
+    if (isEmbeddedBlockedWrite(request.method, upstreamPath)) {
+      request.resume?.();
+      response.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+      response.end(
+        JSON.stringify({ error: EMBEDDED_UPDATE_MESSAGE, code: 'MAGPIE_EMBEDDED_UPDATE_DISABLED' }),
+      );
+      return;
+    }
+    await this.ensureRunning();
+    const run = this.#running();
     const headers = { ...request.headers };
     for (const name of [
       'host',
@@ -786,6 +918,28 @@ export class EmbeddedMagpieRuntime {
       },
     );
     upstream.once('error', () => {
+      // Dead-child race: state said running, socket was dead. Recover
+      // and replay idempotent reads once on the fresh generation.
+      if (
+        !retried &&
+        ['GET', 'HEAD'].includes(request.method) &&
+        !response.headersSent &&
+        this.#desired &&
+        !this.#closed
+      ) {
+        void this.#recover(run).then((recovered) => {
+          if (recovered && !response.destroyed)
+            return this.proxyWeb(request, response, upstreamPath, { prefix, retried: true });
+          if (!response.headersSent)
+            response.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+          if (!response.writableEnded)
+            response.end(
+              JSON.stringify({ error: '内置 Magpie 页面暂不可用。', code: 'MAGPIE_UNAVAILABLE' }),
+            );
+          return null;
+        });
+        return;
+      }
       if (!response.headersSent)
         response.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       if (!response.writableEnded)
@@ -799,9 +953,10 @@ export class EmbeddedMagpieRuntime {
 
   // WebSocket (or other upgrade) passthrough for the native UI / plugin
   // pages. Same target and cookie rules as proxyWeb.
-  proxyUpgrade(request, socket, head, upstreamPath) {
+  async proxyUpgrade(request, socket, head, upstreamPath) {
     let run;
     try {
+      await this.ensureRunning();
       run = this.#running();
     } catch {
       socket.destroy();

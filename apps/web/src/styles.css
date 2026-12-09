@@ -6593,7 +6593,7 @@ select {
   cursor: pointer;
 }
 
-/* Chat page spacing / follow / footer data (0.1.7.3): the last output
+/* Chat page spacing / follow / footer data (0.1.7.4): the last output
  * line must not stick to the composer, the jump button rides above
  * the composer (and soft keyboard), and each reply carries its
  * output data + copy action. */
@@ -6680,4 +6680,74 @@ select {
   background: #d64545;
   color: #fff;
   font-weight: 600;
+}
+
+/* Bottom gap true fix + stats pill (0.1.7.4).
+ * Root cause of the sticky last line: .messages was a stretched flex
+ * child of the scroll container, so when content overflowed its
+ * padding-bottom sat at the container's bottom edge and was eaten by
+ * the scrollable overflow — raising the padding only raised the
+ * composer. The composer (input + stats pills + floating-nav
+ * clearance) is a flex sibling below the scroller, measured at
+ * runtime into --composer-height; the scroller is block layout so
+ * .messages grows with its content, and a real end-spacer box inside
+ * the scroll content guarantees the constant gap. */
+.conversation-panel {
+  --composer-height: 0px;
+}
+.conversation-body.has-messages {
+  display: block;
+  scroll-padding-bottom: calc(var(--composer-height) + 24px);
+}
+.messages {
+  min-height: 100%;
+  padding-bottom: 0;
+}
+.messages-end-spacer {
+  flex: none;
+  height: calc(32px + env(safe-area-inset-bottom));
+}
+.message-stats-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.message-stats-pill:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--purple) 35%, var(--line));
+}
+.message-stats-card {
+  flex: 1 1 100%;
+  margin: 6px 0 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+  max-width: 360px;
+}
+.message-stats-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+.message-stats-row dt {
+  color: var(--muted);
+  flex: none;
+}
+.message-stats-row dd {
+  margin: 0;
+  color: var(--text);
+  text-align: right;
+  overflow-wrap: anywhere;
 }

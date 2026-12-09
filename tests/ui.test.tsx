@@ -370,7 +370,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.3' },
+      app: { name: 'M-Aigent', version: '0.1.7.4' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -423,7 +423,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.3', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.4', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -3550,10 +3550,17 @@ test('流式增量 Markdown：稳定块定稿渲染，尾部纯文本；上滚�
   await user.click(screen.getByRole('button', { name: '回到底部' }));
   assert.equal(scrollToCalls, 1);
   assert.equal(screen.queryByRole('button', { name: '回到底部' }), null);
-  // Constant bottom gap incl. safe area is in the stylesheet.
+  // Bottom gap true fix: block scroller (padding on a stretched flex
+  // child is eaten by overflow), real end spacer, measured composer.
   const { readFileSync } = await import('node:fs');
   const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
-  assert.ok(styles.includes('padding-bottom: calc(40px + env(safe-area-inset-bottom))'));
+  assert.ok(styles.includes('.conversation-body.has-messages'));
+  assert.ok(styles.includes('scroll-padding-bottom: calc(var(--composer-height) + 24px)'));
+  assert.ok(styles.includes('.messages-end-spacer'));
+  assert.ok(styles.includes('height: calc(32px + env(safe-area-inset-bottom))'));
+  assert.ok(document.querySelector('.messages-end-spacer'), '消息末尾应有间隔块');
+  const panel = document.querySelector('.conversation-panel') as HTMLElement;
+  assert.match(panel.style.getPropertyValue('--composer-height'), /^\d+px$/);
 });
 
 test('键盘弹出不误触发回到底部；跟随最新行，上滚才停用跟随', async () => {
@@ -3694,13 +3701,22 @@ test('消息底部输出数据与复制按钮（AI 与用户）', async () => {
       />,
     );
   });
-  const stats = document.querySelector('.message-stats');
-  assert.ok(stats, 'AI 输出底部应有输出数据');
-  assert.match(stats!.textContent ?? '', /example\/model-x/);
-  assert.match(stats!.textContent ?? '', /耗时/);
-  assert.match(stats!.textContent ?? '', /输入 100 · 输出 50 tok/);
-  assert.match(stats!.textContent ?? '', /工具 1 步/);
+  // Stats are a pill next to copy/regenerate showing only duration;
+  // the messy one-line stats text is gone until expanded.
+  assert.equal(document.querySelector('.message-stats'), null);
+  const pill = screen.getByRole('button', { name: '展开输出数据' });
+  assert.match(pill.textContent ?? '', /耗时 4s/);
+  assert.equal(document.querySelector('.message-stats-card'), null);
   const user = userEvent.setup({ document: dom.window.document });
+  await user.click(pill);
+  const card = document.querySelector('.message-stats-card');
+  assert.ok(card, '点击药丸应展开数据卡片');
+  assert.match(card!.textContent ?? '', /example\/model-x/);
+  assert.match(card!.textContent ?? '', /输入100 tok/);
+  assert.match(card!.textContent ?? '', /输出50 tok/);
+  assert.match(card!.textContent ?? '', /工具1 步/);
+  await user.click(screen.getByRole('button', { name: '收起输出数据' }));
+  assert.equal(document.querySelector('.message-stats-card'), null, '再点药丸应收起');
   Object.defineProperty(navigator, 'clipboard', {
     value: { writeText: async (text: string) => copied.push(text) },
     configurable: true,

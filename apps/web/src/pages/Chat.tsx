@@ -119,24 +119,73 @@ function CopyMessageButton({ text, label }: { text: string; label: string }) {
   );
 }
 
-/** One-line output data under an assistant reply: model, duration and
- * token usage when the upstream reported them, tool steps, and a text
- * estimate only when no usage was reported. */
-function messageStatsLine(message: ChatMessage, estimateTokens: (text: string) => number) {
+/** Compact duration for the stats pill: 14s, then X分Y秒. */
+function formatPillDuration(ms: number) {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  return formatDurationMs(ms);
+}
+
+/** Output data under an assistant reply as a pill next to copy /
+ * regenerate: the pill shows only the duration (耗时 14s); tapping it
+ * expands a card with model / token usage / cache / tool steps, and
+ * tapping again collapses it. A text estimate stands in only when the
+ * upstream reported no usage. */
+function MessageStatsPill({
+  message,
+  estimateTokens,
+}: {
+  message: ChatMessage;
+  estimateTokens: (text: string) => number;
+}) {
+  const [open, setOpen] = useState(false);
   const stats = message.stats;
-  const parts: string[] = [];
-  if (stats?.model) parts.push(stats.model);
-  if (stats?.durationMs != null) parts.push(`耗时 ${formatDurationMs(stats.durationMs)}`);
-  if (stats?.promptTokens != null || stats?.completionTokens != null)
-    parts.push(
-      `输入 ${formatCount(stats.promptTokens ?? 0)} · 输出 ${formatCount(stats.completionTokens ?? 0)} tok`,
-    );
-  else if (stats?.totalTokens != null) parts.push(`${formatCount(stats.totalTokens)} tok`);
-  else if (message.text) parts.push(`约 ${formatCount(estimateTokens(message.text))} tok`);
-  if (stats?.cachedTokens) parts.push(`缓存 ${formatCount(stats.cachedTokens)} tok`);
   const toolCount = message.toolSteps?.length ?? 0;
-  if (toolCount) parts.push(`工具 ${toolCount} 步`);
-  return parts.join(' · ');
+  const rows: Array<[string, string]> = [];
+  if (stats?.model) rows.push(['模型', stats.model]);
+  if (stats?.durationMs != null) rows.push(['耗时', formatDurationMs(stats.durationMs)]);
+  if (stats?.promptTokens != null) rows.push(['输入', `${formatCount(stats.promptTokens)} tok`]);
+  if (stats?.completionTokens != null)
+    rows.push(['输出', `${formatCount(stats.completionTokens)} tok`]);
+  if (stats?.totalTokens != null) rows.push(['总计', `${formatCount(stats.totalTokens)} tok`]);
+  else if (stats?.promptTokens == null && stats?.completionTokens == null && message.text)
+    rows.push(['约', `${formatCount(estimateTokens(message.text))} tok（估算）`]);
+  if (stats?.cachedTokens) rows.push(['缓存', `${formatCount(stats.cachedTokens)} tok`]);
+  if (toolCount) rows.push(['工具', `${toolCount} 步`]);
+  if (!rows.length) return null;
+  const label =
+    stats?.durationMs != null
+      ? `耗时 ${formatPillDuration(stats.durationMs)}`
+      : stats?.totalTokens != null
+        ? `${formatCount(stats.totalTokens)} tok`
+        : message.text
+          ? `约 ${formatCount(estimateTokens(message.text))} tok`
+          : '输出数据';
+  return (
+    <>
+      <button
+        type="button"
+        className="message-stats-pill"
+        aria-expanded={open}
+        aria-label={open ? '收起输出数据' : '展开输出数据'}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Clock size={12} aria-hidden="true" />
+        {label}
+        {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+      </button>
+      {open && (
+        <dl className="message-stats-card" aria-label="输出数据详情">
+          {rows.map(([name, value]) => (
+            <div key={name} className="message-stats-row">
+              <dt>{name}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </>
+  );
 }
 
 export interface DisplayToolStep {
@@ -635,6 +684,8 @@ export function ChatPage({
   const fileInput = useRef<HTMLInputElement>(null);
   const messageEnd = useRef<HTMLDivElement>(null);
   const scrollBody = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const composerAreaRef = useRef<HTMLDivElement>(null);
   // Stick-to-bottom only while the user is at (or near) the bottom.
   // Scrolling up during output releases the pin immediately and shows
   // a jump-to-bottom button instead of dragging the view back down.
@@ -667,6 +718,28 @@ export function ChatPage({
     } else body.scrollTop = body.scrollHeight;
     lastScrollTop.current = body.scrollTop;
   };
+  // Measure the real composer block (input box + stats pills + the
+  // floating-nav clearance its bottom padding reserves) and publish it
+  // as --composer-height on the panel. The message scroller is a flex
+  // sibling above the composer (never covered by it), and the scroll
+  // padding / end spacer use this so the last line keeps a constant
+  // gap above the composer even when it grows (attachments, multiline
+  // draft, soft keyboard).
+  useEffect(() => {
+    const area = composerAreaRef.current;
+    const panel = panelRef.current;
+    if (!area || !panel) return;
+    const publish = () => {
+      panel.style.setProperty('--composer-height', `${area.offsetHeight}px`);
+      if (pinnedToBottom.current) scrollToBottom();
+    };
+    publish();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(publish);
+    observer.observe(area);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const onScrollBody = () => {
     const body = scrollBody.current;
     if (!body) return;
@@ -866,7 +939,7 @@ export function ChatPage({
 
   return (
     <div className="chat-layout">
-      <section className="conversation-panel" aria-label="项目对话">
+      <section className="conversation-panel" aria-label="项目对话" ref={panelRef}>
         <div className="conversation-body has-messages" ref={scrollBody} onScroll={onScrollBody}>
           <div className="messages" aria-live="polite">
             {isRoot && conversation.messages.length === 0 && (
@@ -1022,12 +1095,8 @@ export function ChatPage({
                     )}
                     {message.role === 'assistant' && !receipt && message.text && (
                       <div className="message-actions">
-                        {messageStatsLine(message, estimateTokens) && (
-                          <span className="message-stats">
-                            {messageStatsLine(message, estimateTokens)}
-                          </span>
-                        )}
                         <CopyMessageButton text={message.text} label="复制回复" />
+                        <MessageStatsPill message={message} estimateTokens={estimateTokens} />
                         {message.kind !== 'legacy' && conversation.storage === 'server' && (
                           <>
                             {(message.versionCount ?? 1) > 1 && (
@@ -1215,9 +1284,13 @@ export function ChatPage({
               </article>
             )}
             <div ref={messageEnd} />
+            {/* Real end spacer inside the scroll content: padding on a
+                stretched flex child is eaten by the overflow, an actual
+                box is not. Keeps the last line off the composer. */}
+            <div className="messages-end-spacer" aria-hidden="true" />
           </div>
         </div>
-        <div className="composer-area">
+        <div className="composer-area" ref={composerAreaRef}>
           {showJumpToBottom && (
             <button
               type="button"

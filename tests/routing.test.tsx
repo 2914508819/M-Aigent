@@ -2,6 +2,7 @@ import { JSDOM } from 'jsdom';
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
+import { readFileSync } from 'node:fs';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost:4173/routing',
@@ -101,4 +102,12 @@ test('Magpie iframe 加载失败时给简短提示并可重试', async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('路由页高度链不被移动端样式打断，iframe 铺满内容区', () => {
+  const css = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.routing-main \{[^}]*display: flex;[^}]*flex-direction: column;/s);
+  assert.match(css, /\.routing-page \{[^}]*flex: 1;[^}]*height: 100%;[^}]*min-height: 0;/s);
+  assert.match(css, /\.routing-magpie-frame \{[^}]*height: 100%;[^}]*min-height: 0;/s);
+  assert.doesNotMatch(css, /\.routing-page \{[^}]*height: auto;/s);
 });

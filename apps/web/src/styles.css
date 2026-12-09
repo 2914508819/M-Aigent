@@ -1891,9 +1891,12 @@ select {
   margin-bottom: 17px;
 }
 .routing-main {
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
 }
 .routing-page {
+  flex: 1;
   height: 100%;
   min-height: 0;
   width: 100%;
@@ -1902,6 +1905,7 @@ select {
   display: block;
   width: 100%;
   height: 100%;
+  min-height: 0;
   border: 0;
 }
 .routing-failed {
@@ -3749,10 +3753,6 @@ select {
   }
   .add-tool-card {
     min-height: 190px;
-  }
-  .routing-page {
-    height: auto;
-    min-height: 100%;
   }
   .routing-placeholder {
     padding: 25px 15px;

@@ -44,6 +44,25 @@ const MANAGEMENT_ROUTES = new Map([
   ['/api/plugins/off', ['POST']],
   ['/api/plugins/remove', ['POST']],
 ]);
+
+// M-Aigent embeds Magpie for model management; its Agents page is not
+// used here, so the native UI is served without that nav entry. Magpie
+// itself supports hiding nav pages (localStorage magpie.navHidden, read
+// by navHides/start.js, which then opens Providers first); seed that
+// before app.js runs, plus CSS so the entry never flashes, plus a
+// MutationObserver fallback for deep links (?view=agents) that land on
+// the Agents page anyway. Only the nav buttons are hidden, nothing else
+// mentioning agents.
+const HIDE_AGENTS_MARKER = 'data-m-aigent="hide-magpie-agents"';
+const HIDE_AGENTS_SNIPPET = `<style ${HIDE_AGENTS_MARKER}>#nav button[data-view="agents"],#ptabs button[data-ptab="agents"]{display:none!important}</style><script ${HIDE_AGENTS_MARKER}>(function(){try{var k="magpie.navHidden",v=[];try{v=JSON.parse(localStorage.getItem(k)||"[]")}catch(e){}if(!Array.isArray(v))v=[];if(v.indexOf("agents")<0){v.push("agents");localStorage.setItem(k,JSON.stringify(v))}if(localStorage.getItem("magpie.lastView")==="agents")localStorage.setItem("magpie.lastView","providers")}catch(e){}var switched=false;function fix(){var b=document.querySelector('#nav button[data-view="agents"]');if(b&&!b.hidden)b.hidden=true;var p=document.querySelector('#ptabs button[data-ptab="agents"]');if(p&&!p.hidden)p.hidden=true;if(!switched&&b&&b.classList.contains("on")){var t=document.querySelector('#nav button[data-view="providers"]');if(t){switched=true;t.click()}}}document.addEventListener("DOMContentLoaded",function(){fix();try{new MutationObserver(fix).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["class","hidden"]})}catch(e){}setTimeout(fix,500);setTimeout(fix,2000)})})();</script>`;
+
+export function injectMagpieUiTweaks(html) {
+  if (typeof html !== 'string' || html.includes(HIDE_AGENTS_MARKER)) return html;
+  if (html.includes('</head>')) return html.replace('</head>', `${HIDE_AGENTS_SNIPPET}</head>`);
+  if (html.includes('</body>')) return html.replace('</body>', `${HIDE_AGENTS_SNIPPET}</body>`);
+  return html + HIDE_AGENTS_SNIPPET;
+}
+
 const lockedDirectories = new Set();
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failure = (status, code, message) => new AppError(status, code, message);
@@ -673,6 +692,17 @@ export class EmbeddedMagpieRuntime {
       delete headers[name];
     headers.host = `127.0.0.1:${run.webPort}`;
     headers.cookie = run.cookie;
+    const upstreamPathname = upstreamPath.split('?')[0];
+    const isMagpieIndex =
+      prefix && (upstreamPathname === '/' || upstreamPathname === '/index.html');
+    if (isMagpieIndex && request.method === 'GET') {
+      // Always fetch the full unencoded page: a 304 or gzip body cannot
+      // carry the injected nav tweak, and a cached pre-tweak page must
+      // not be revalidated back into use.
+      delete headers['accept-encoding'];
+      delete headers['if-none-match'];
+      delete headers['if-modified-since'];
+    }
     // Magpie's own-page guard compares Origin/Referer with its Host.
     if (headers.origin) headers.origin = `http://127.0.0.1:${run.webPort}`;
     if (headers.referer) {
@@ -706,8 +736,52 @@ export class EmbeddedMagpieRuntime {
         }
         if (prefix && typeof out.location === 'string' && out.location.startsWith('/'))
           out.location = `${prefix}${out.location}`;
-        response.writeHead(incoming.statusCode ?? 502, out);
-        incoming.pipe(response);
+        const injectable =
+          isMagpieIndex &&
+          request.method === 'GET' &&
+          incoming.statusCode === 200 &&
+          String(out['content-type'] ?? '').includes('text/html') &&
+          !out['content-encoding'];
+        if (!injectable) {
+          response.writeHead(incoming.statusCode ?? 502, out);
+          incoming.pipe(response);
+          incoming.once('error', () => response.destroy());
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        let overflow = false;
+        incoming.on('data', (chunk) => {
+          if (overflow) {
+            response.write(chunk);
+            return;
+          }
+          size += chunk.length;
+          if (size > MAX_RESPONSE_BYTES) {
+            overflow = true;
+            response.writeHead(incoming.statusCode ?? 502, out);
+            for (const buffered of chunks) response.write(buffered);
+            chunks.length = 0;
+            response.write(chunk);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        incoming.once('end', () => {
+          if (overflow) {
+            response.end();
+            return;
+          }
+          const body = Buffer.from(
+            injectMagpieUiTweaks(Buffer.concat(chunks).toString('utf8')),
+            'utf8',
+          );
+          delete out.etag;
+          out['cache-control'] = 'no-store';
+          out['content-length'] = String(body.length);
+          response.writeHead(incoming.statusCode ?? 502, out);
+          response.end(body);
+        });
         incoming.once('error', () => response.destroy());
       },
     );

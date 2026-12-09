@@ -339,6 +339,13 @@ test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏且窄屏不
   await expect(frame).toHaveAttribute('src', '/magpie/');
   await expect(page.getByRole('tablist', { name: '路由分类', exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const heights = await page.evaluate(() => {
+    const main = document.querySelector('main.routing-main')!.getBoundingClientRect();
+    const frame = document.querySelector('iframe.routing-magpie-frame')!.getBoundingClientRect();
+    return { main: main.height, frame: frame.height, frameBottom: frame.bottom, mainBottom: main.bottom };
+  });
+  expect(Math.abs(heights.frame - heights.main)).toBeLessThanOrEqual(1);
+  expect(Math.abs(heights.frameBottom - heights.mainBottom)).toBeLessThanOrEqual(1);
 });
 
 test('主题、紧凑布局、数据导出与重置确认', async ({ page }) => {

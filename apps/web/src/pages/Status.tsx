@@ -79,6 +79,22 @@ interface ScheduledRun {
   conversationId: string | null;
   error: string | null;
 }
+interface SubagentRecord {
+  id: string;
+  label: string;
+  task: string;
+  status: string;
+  parentConversationId: string;
+  projectId: string;
+  conversationId: string | null;
+  model: string | null;
+  permissionMode: PermissionMode;
+  result: string | null;
+  error: string | null;
+  startedAt: string;
+  endedAt: string | null;
+  durationMs: number | null;
+}
 interface StatusData {
   tasks: {
     active: {
@@ -91,6 +107,8 @@ interface StatusData {
     logs: ToolLog[];
     scheduled: ScheduledTask[];
     scheduledRuns: ScheduledRun[];
+    subagents?: SubagentRecord[];
+    subagentLimit?: number;
     timezone: string;
     scheduledNote: string;
   };
@@ -150,6 +168,13 @@ const RUN_STATUS_LABEL: Record<string, string> = {
   succeeded: '成功',
   failed: '失败',
   skipped: '已跳过',
+};
+const SUBAGENT_STATUS_LABEL: Record<string, string> = {
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  stopped: '已停止',
+  interrupted: '已中断',
 };
 const TRIGGER_LABEL: Record<string, string> = {
   schedule: '定时',
@@ -304,6 +329,7 @@ export function StatusPage({
   }
 
   const scheduledTasks = data?.tasks.scheduled ?? [];
+  const subagents = data?.tasks.subagents ?? [];
   const scheduledRuns = data?.tasks.scheduledRuns ?? [];
 
   function openTaskForm(task?: ScheduledTask) {
@@ -441,6 +467,90 @@ export function StatusPage({
                   </div>
                 ))}
               </div>
+
+              <h3 className="status-section-title">
+                子代理（并发上限 {data.tasks.subagentLimit ?? 3}，深度上限 1）
+              </h3>
+              {subagents.length === 0 ? (
+                <p className="subtle-notice">
+                  还没有子代理。在对话里让 AI 派活，它会用 subagent_spawn
+                  在后台并行干活，完成后交接回主对话。
+                </p>
+              ) : (
+                <div className="task-list">
+                  {subagents.slice(0, 20).map((item) => (
+                    <article className="task-card" key={item.id}>
+                      <span className="task-symbol purple">
+                        <Activity size={21} />
+                      </span>
+                      <div className="task-content">
+                        <div className="task-title">
+                          <h3>{item.label}</h3>
+                          <Badge
+                            tone={
+                              item.status === 'running'
+                                ? 'purple'
+                                : item.status === 'completed'
+                                  ? 'green'
+                                  : item.status === 'failed'
+                                    ? 'red'
+                                    : 'gray'
+                            }
+                          >
+                            {SUBAGENT_STATUS_LABEL[item.status] ?? item.status}
+                          </Badge>
+                          <Badge>
+                            {PERMISSION_LABEL[item.permissionMode] ?? item.permissionMode}
+                          </Badge>
+                        </div>
+                        <p>{item.task}</p>
+                        {item.error && <p>{item.error}</p>}
+                        {item.result && item.status !== 'running' && (
+                          <p>{item.result.slice(0, 300)}</p>
+                        )}
+                        <div className="task-meta">
+                          <span>开始 {new Date(item.startedAt).toLocaleString()}</span>
+                          {item.durationMs != null && (
+                            <span>耗时 {Math.round(item.durationMs / 1000)} 秒</span>
+                          )}
+                          {item.model && <span>{item.model}</span>}
+                        </div>
+                        <div className="scheduled-actions">
+                          {item.conversationId && onOpenConversation && (
+                            <button
+                              type="button"
+                              className="button button-secondary button-small"
+                              onClick={() =>
+                                onOpenConversation(item.projectId, item.conversationId!)
+                              }
+                            >
+                              查看子会话
+                            </button>
+                          )}
+                          {item.status === 'running' && (
+                            <button
+                              type="button"
+                              className="button button-secondary button-small"
+                              disabled={taskBusy}
+                              onClick={() =>
+                                void taskRequest(
+                                  `/api/subagents/${item.id}/close`,
+                                  'POST',
+                                  {},
+                                  `子代理「${item.label}」正在停止。`,
+                                )
+                              }
+                            >
+                              <Pause size={14} />
+                              停止
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
 
               <div className="list-toolbar">
                 <h3 className="status-section-title">定时任务</h3>

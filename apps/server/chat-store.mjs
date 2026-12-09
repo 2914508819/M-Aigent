@@ -536,6 +536,9 @@ export class ChatStore {
           ...(['approve', 'deny', 'timeout'].includes(segment.decision)
             ? { decision: segment.decision }
             : {}),
+          ...(typeof segment.subagent === 'string'
+            ? { subagent: segment.subagent.slice(0, 80) }
+            : {}),
         });
     }
     // Only worth storing when order actually interleaves something;

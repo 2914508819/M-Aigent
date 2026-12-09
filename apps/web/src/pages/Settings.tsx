@@ -32,6 +32,7 @@ import {
   loadToolSettings,
   updateToolSettings,
   type InferenceChannel,
+  SUBAGENT_LIMIT_OPTIONS,
   TOOL_ROUND_LIMIT_OPTIONS,
   type ToolSettings,
 } from '../tools-runtime';
@@ -673,6 +674,30 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                     disabled={saving}
                     className={`ui-scale-option ${settings.toolRoundLimit === id ? 'selected' : ''}`}
                     onClick={() => void save({ toolRoundLimit: id }, `工具轮次上限「${label}」`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="setting-row approval-mode-row">
+              <div className="setting-description">
+                <h3>子代理并发上限</h3>
+                <p>
+                  主对话可派子代理在后台并行干活，完成后交接回主对话。默认同时 3
+                  个，子代理不能再派子代理（深度上限 1），授权档位不超过主对话。
+                </p>
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="子代理并发上限">
+                {SUBAGENT_LIMIT_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={label}
+                    role="radio"
+                    aria-checked={settings.subagentLimit === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.subagentLimit === id ? 'selected' : ''}`}
+                    onClick={() => void save({ subagentLimit: id }, `子代理并发上限「${label}」`)}
                   >
                     {label}
                   </button>

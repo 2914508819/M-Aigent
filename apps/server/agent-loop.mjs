@@ -20,8 +20,11 @@ const MODEL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 export class ApprovalRegistry {
   #pending = new Map();
 
-  /** Register a pending approval; promise resolves approve|deny|timeout|aborted. */
-  create({ timeoutMs, signal }) {
+  /** Register a pending approval; promise resolves approve|deny|timeout|aborted.
+   * meta (tool name, summary, subagent label...) is kept so approvals
+   * raised by a background subagent can be listed and decided from the
+   * main conversation after its stream has ended. */
+  create({ timeoutMs, signal, meta = null }) {
     const approvalId = `approval-${randomUUID()}`;
     const expiresAt = new Date(Date.now() + timeoutMs).toISOString();
     let settle;
@@ -37,7 +40,7 @@ export class ApprovalRegistry {
     const onAbort = () => finish('aborted');
     if (signal?.aborted) queueMicrotask(onAbort);
     else signal?.addEventListener('abort', onAbort, { once: true });
-    this.#pending.set(approvalId, { finish });
+    this.#pending.set(approvalId, { finish, meta, expiresAt });
     return { approvalId, expiresAt, promise };
   }
 
@@ -51,6 +54,13 @@ export class ApprovalRegistry {
 
   get size() {
     return this.#pending.size;
+  }
+
+  /** Pending approvals with their display meta, oldest first. */
+  list() {
+    return [...this.#pending.entries()]
+      .filter(([, entry]) => entry.meta)
+      .map(([approvalId, entry]) => ({ approvalId, expiresAt: entry.expiresAt, ...entry.meta }));
   }
 }
 
@@ -241,6 +251,13 @@ export async function runAgentLoop({
   // nobody will see. Tiers that auto-run (workspace file_write, full)
   // are unaffected.
   unattended = false,
+  // Tools removed from this run's table (a subagent never sees the
+  // subagent_* tools: depth is capped at 1).
+  excludeTools = null,
+  // Set for subagent runs: approval cards are labelled with which
+  // subagent raised them, in the live stream, the pending list and
+  // the persisted segments.
+  approvalLabel = null,
 }) {
   const settings = await capabilities.getToolSettings();
   // Permission tier: per-send override (conversation menu) wins, then the
@@ -270,7 +287,9 @@ export async function runAgentLoop({
   const byModelName = new Map();
   if (enabled) {
     const used = new Set();
-    catalog = (await capabilities.toolCatalog()).filter((tool) => tool.enabled);
+    catalog = (await capabilities.toolCatalog()).filter(
+      (tool) => tool.enabled && !(excludeTools && excludeTools.includes(tool.name)),
+    );
     for (const tool of catalog) {
       const name = modelToolName(tool, used);
       byModelName.set(name, { ...tool, modelName: name });
@@ -584,13 +603,14 @@ export async function runAgentLoop({
         risk,
         summary,
         decision: 'deny',
+        ...(approvalLabel ? { subagent: approvalLabel } : {}),
       });
       return finish(
         'denied',
         toolOutputText({
           error: {
             code: 'TOOL_DENIED_UNATTENDED',
-            message: `定时任务无人值守：工具 ${displayName} 需要审批，已自动拒绝且未执行。不要重试该工具，请改用无需审批的方式或直接回答并说明。`,
+            message: `${approvalLabel ? `子代理「${approvalLabel}」在无人值守运行中` : '定时任务无人值守'}：工具 ${displayName} 需要审批，已自动拒绝且未执行。不要重试该工具，请改用无需审批的方式或直接回答并说明。`,
           },
         }),
         '无人值守，审批类工具已自动拒绝，未执行',
@@ -602,7 +622,6 @@ export async function runAgentLoop({
       (permission === 'auto-review' || permission === 'workspace')
     ) {
       announceTool('awaiting_approval');
-      const pending = approvals.create({ timeoutMs: approvalTimeoutMs, signal });
       const approvalPrompt = tool.approvalPrompt
         ? tool.approvalPrompt
             .replace(/\{(\w+)\}/g, (_, key) =>
@@ -617,8 +636,23 @@ export async function runAgentLoop({
         risk,
         summary,
         ...(approvalPrompt ? { approvalPrompt } : {}),
+        ...(approvalLabel ? { subagent: approvalLabel } : {}),
       };
       segments.push(approvalSegment);
+      const pending = approvals.create({
+        timeoutMs: approvalTimeoutMs,
+        signal,
+        meta: {
+          callId,
+          conversationId,
+          name: displayName,
+          arguments: approvalArguments(args),
+          summary,
+          risk,
+          ...(approvalPrompt ? { approvalPrompt } : {}),
+          ...(approvalLabel ? { subagent: approvalLabel } : {}),
+        },
+      });
       sendEvent('approval_request', {
         approvalId: pending.approvalId,
         callId,
@@ -627,6 +661,7 @@ export async function runAgentLoop({
         summary,
         risk,
         ...(approvalPrompt ? { approvalPrompt } : {}),
+        ...(approvalLabel ? { subagent: approvalLabel } : {}),
         expiresAt: pending.expiresAt,
       });
       const decision = await pending.promise;

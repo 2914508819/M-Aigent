@@ -208,6 +208,7 @@ let toolLogsState: any[] = [];
 let personaFilesState: any[] = [];
 let scheduledTasksState: any[] = [];
 let scheduledRunsState: any[] = [];
+let subagentsState: any[] = [];
 function resetPersonaFiles() {
   personaFilesState = [
     ['global', 'system', 'SYSTEM.md', '全局系统提示词'],
@@ -321,6 +322,7 @@ globalThis.fetch = async (input, options) => {
       toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
       inferenceChannel: toolSettingsState.inferenceChannel,
       toolRoundLimit: toolSettingsState.toolRoundLimit,
+      subagentLimit: toolSettingsState.subagentLimit,
       agentLoopConnected: true,
       dsha: toolSettingsState.dsha,
     });
@@ -337,6 +339,7 @@ globalThis.fetch = async (input, options) => {
       toolSettingsState.toolsEnabledDefault = body.toolsEnabledDefault;
     if (body.inferenceChannel) toolSettingsState.inferenceChannel = body.inferenceChannel;
     if ('toolRoundLimit' in body) toolSettingsState.toolRoundLimit = body.toolRoundLimit;
+    if ('subagentLimit' in body) toolSettingsState.subagentLimit = body.subagentLimit;
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
@@ -369,6 +372,8 @@ globalThis.fetch = async (input, options) => {
         logs: structuredClone(toolLogsState),
         scheduled: structuredClone(scheduledTasksState),
         scheduledRuns: structuredClone(scheduledRunsState),
+        subagents: structuredClone(subagentsState),
+        subagentLimit: toolSettingsState.subagentLimit,
         timezone: 'Asia/Shanghai',
         scheduledNote: '调度器运行中：到点自动开会话运行，结果在对应项目会话里查看。',
       },
@@ -385,7 +390,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.1.10.0',
+        version: '0.2.1.0',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -478,6 +483,13 @@ globalThis.fetch = async (input, options) => {
   }
   if (path.startsWith('/api/tools/logs') && method === 'GET')
     return json({ logs: structuredClone(toolLogsState) });
+  if (path === '/api/tool-approvals/pending' && method === 'GET') return json({ approvals: [] });
+  const subagentClosePath = path.match(/^\/api\/subagents\/([^/]+)\/close$/);
+  if (subagentClosePath && method === 'POST') {
+    const item = subagentsState.find((entry) => entry.id === subagentClosePath[1]);
+    if (item) item.status = 'stopped';
+    return json({ id: subagentClosePath[1], stopped: true, status: 'running' });
+  }
   const approvalPath = path.match(/^\/api\/tool-approvals\/([^/]+)$/);
   if (approvalPath && method === 'POST') {
     const approvalId = decodeURIComponent(approvalPath[1]);
@@ -518,7 +530,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.10.0' },
+      app: { name: 'M-Aigent', version: '0.2.1.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -571,7 +583,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.10.0', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.1.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -1178,6 +1190,7 @@ beforeEach(() => {
     toolsEnabledDefault: true,
     inferenceChannel: 'direct',
     toolRoundLimit: 50,
+    subagentLimit: 3,
     tools: {},
     dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
   };
@@ -1185,6 +1198,7 @@ beforeEach(() => {
   toolLogsState = [];
   scheduledTasksState = [];
   scheduledRunsState = [];
+  subagentsState = [];
   resetPersonaFiles();
   approvalPosts = [];
   failCapabilities = false;
@@ -2164,6 +2178,24 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
 });
 
 test('状态页四页签真实数据：任务日志、授权档位、设备本机与过渡桥', async () => {
+  subagentsState = [
+    {
+      id: 'subagent-1',
+      label: '调研娃',
+      task: '调研某件事并汇报',
+      status: 'running',
+      parentConversationId: 'root-first-chat',
+      projectId: 'root-workspace',
+      conversationId: 'subagent-conv-1',
+      model: 'fake/fake-model-1',
+      permissionMode: 'workspace',
+      result: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      durationMs: 5000,
+    },
+  ];
   const user = await start();
   await navigate(user, '状态');
   assert.equal(
@@ -2171,6 +2203,11 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
     4,
   );
   assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '调研娃', exact: true }));
+  assert.match(document.body.textContent ?? '', /子代理（并发上限 3，深度上限 1）/);
+  assert.ok(screen.getByRole('button', { name: /查看子会话/ }));
+  await user.click(screen.getByRole('button', { name: /停止/ }));
+  assert.ok(await screen.findByText('已停止', { exact: true }));
   assert.match(document.body.textContent ?? '', /调度器运行中/);
   assert.ok(screen.getByRole('button', { name: /新建定时任务/ }));
   assert.equal(screen.queryByRole('button', { name: /演示/ }), null);
@@ -2778,6 +2815,12 @@ test('设置页授权档位保存到后端并回显，失败回滚', async () =>
   await user.click(screen.getByRole('radio', { name: '25 轮', exact: true }));
   await waitFor(() => assert.equal(toolSettingsState.toolRoundLimit, 25));
   assert.deepEqual(toolSettingsPuts.at(-1), { toolRoundLimit: 25 });
+  assert.match(document.body.textContent ?? '', /子代理并发上限/);
+  const three = screen.getByRole('radio', { name: '3 个', exact: true });
+  await waitFor(() => assert.equal(three.getAttribute('aria-checked'), 'true'));
+  await user.click(screen.getByRole('radio', { name: '5 个', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.subagentLimit, 5));
+  assert.deepEqual(toolSettingsPuts.at(-1), { subagentLimit: 5 });
   const review = screen.getByRole('radio', { name: 'Auto review EXP', exact: true });
   await waitFor(() => assert.equal(review.getAttribute('aria-checked'), 'true'));
   await user.click(screen.getByRole('radio', { name: '仅可查看', exact: true }));

@@ -22,6 +22,8 @@ import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
 import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 import { Scheduler } from './scheduler.mjs';
+import { SubagentManager } from './subagents.mjs';
+import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -306,6 +308,78 @@ export async function createApp(options = {}) {
   let chatStore;
   let capabilities;
   let modelGateway;
+  // Live run context per conversation (permission tier, model,
+  // unattended, depth, parent stream) so subagent_spawn inherits the
+  // parent's ceiling instead of amplifying it. Depth 1 = subagent.
+  const runContexts = new Map();
+  let subagentManager = null;
+  const PERMISSION_RANK = { off: 0, 'read-only': 1, 'auto-review': 2, workspace: 3, full: 4 };
+  const capPermission = (parent, requested) => {
+    if (!requested || !(requested in PERMISSION_RANK)) return parent;
+    return PERMISSION_RANK[requested] <= PERMISSION_RANK[parent] ? requested : parent;
+  };
+  const subagentHandler = {
+    async spawn(args, context) {
+      if (!subagentManager) throw new AppError(503, 'SUBAGENT_NOT_READY', '子代理尚未就绪。');
+      const parent = runContexts.get(context.conversationId);
+      if (parent?.depth >= 1 || subagentManager.isSubagentConversation(context.conversationId))
+        throw new AppError(
+          403,
+          'SUBAGENT_NESTED_FORBIDDEN',
+          '子代理不能再派子代理（嵌套深度上限 1）。请自己完成，或把结果交回主对话再派。',
+        );
+      const settings = await capabilities.getToolSettings();
+      const parentPermission =
+        parent?.permissionMode && parent.permissionMode in PERMISSION_RANK
+          ? parent.permissionMode
+          : settings.permissionMode;
+      const item = await subagentManager.spawn({
+        task: args.task,
+        label: args.label,
+        model: args.model ?? parent?.model ?? undefined,
+        parentConversationId: context.conversationId,
+        projectId: context.projectId,
+        permissionMode: capPermission(parentPermission, args.permissionMode),
+        unattended: parent?.unattended === true,
+      });
+      return {
+        id: item.id,
+        label: item.label,
+        status: item.status,
+        note: '子代理已在后台运行，主对话可继续。完成后结果会以交接消息回到本对话；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
+      };
+    },
+    async list() {
+      if (!subagentManager) return { subagents: [] };
+      return {
+        subagents: subagentManager.list().map((item) => ({
+          id: item.id,
+          label: item.label,
+          status: item.status,
+          task: item.task.slice(0, 300),
+          conversationId: item.conversationId,
+          durationMs: item.durationMs,
+          result: item.result ? item.result.slice(0, 2000) : null,
+          error: item.error,
+        })),
+      };
+    },
+    async send(args, context) {
+      if (!subagentManager) throw new AppError(503, 'SUBAGENT_NOT_READY', '子代理尚未就绪。');
+      if (runContexts.get(context.conversationId)?.depth >= 1)
+        throw new AppError(403, 'SUBAGENT_NESTED_FORBIDDEN', '子代理不能指挥其他子代理。');
+      const item = await subagentManager.send(args.id, args.message);
+      return { id: item.id, status: item.status, queued: item.queued };
+    },
+    async close(args, context) {
+      if (!subagentManager) throw new AppError(503, 'SUBAGENT_NOT_READY', '子代理尚未就绪。');
+      if (runContexts.get(context.conversationId)?.depth >= 1)
+        throw new AppError(403, 'SUBAGENT_NESTED_FORBIDDEN', '子代理不能停止其他子代理。');
+      const item = subagentManager.get(args.id);
+      if (!item) throw new AppError(404, 'SUBAGENT_NOT_FOUND', '未找到该子代理。');
+      return { id: args.id, stopped: subagentManager.close(args.id), status: item.status };
+    },
+  };
   try {
     await adapter.initialize();
     // Own a private runtime; never discover or connect to an existing user gateway.
@@ -333,6 +407,7 @@ export async function createApp(options = {}) {
       adapter,
       chatStore,
       dataDirectory: adapter.dataDirectory ?? dataDirectory,
+      subagentHandler,
     });
     // Fixtures may keep the owned runtime stopped; injected gateways retain their own lifecycle.
     if (options.modelGateway != null || autoStartEmbedded) await modelGateway.initialize?.();
@@ -419,6 +494,12 @@ export async function createApp(options = {}) {
       scheduledTask: task.name,
     });
     const startedAt = Date.now();
+    runContexts.set(conversationId, {
+      depth: 0,
+      permissionMode: task.permissionMode,
+      model: task.model ?? undefined,
+      unattended: true,
+    });
     try {
       const reply = await runAgentLoop({
         modelGateway,
@@ -471,6 +552,7 @@ export async function createApp(options = {}) {
       throw error;
     } finally {
       activeGenerations.delete(generationId);
+      runContexts.delete(conversationId);
     }
   };
   let scheduler = null;
@@ -525,6 +607,135 @@ export async function createApp(options = {}) {
     }
   };
 
+  // Subagents: each child gets its own conversation in the parent's
+  // project and its own agent loop (subagent_* tools removed, depth
+  // cap 1). Approval cards are labelled and listed for the main
+  // conversation; unattended parents (scheduled tasks) pass
+  // unattended down so approval-needing tools auto-deny. The result
+  // returns to the parent conversation as a handoff message.
+  const runSubagent = async (item, { signal, messages }) => {
+    if (typeof modelGateway.chat !== 'function')
+      throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型，子代理无法运行。');
+    let conversationId = item.conversationId;
+    if (!conversationId) {
+      conversationId = `subagent-conv-${randomUUID()}`;
+      await chatStore.createConversation({
+        id: conversationId,
+        projectId: item.projectId,
+        title: `子代理：${item.label}`.slice(0, 120),
+      });
+      item.conversationId = conversationId;
+    }
+    let lastContent = '';
+    for (const message of messages) {
+      const userMessageId = `subagent-user-${randomUUID()}`;
+      const saved = await chatStore.appendUserMessage(conversationId, {
+        id: userMessageId,
+        text: message.slice(0, 4000),
+      });
+      const generationId = randomUUID();
+      activeGenerations.set(generationId, {
+        id: generationId,
+        conversationId,
+        model: item.model,
+        startedAt: new Date().toISOString(),
+        subagent: item.label,
+      });
+      const parentStream = runContexts.get(item.parentConversationId)?.sendEvent;
+      runContexts.set(conversationId, {
+        depth: 1,
+        permissionMode: item.permissionMode,
+        model: item.model ?? undefined,
+        unattended: item.unattended,
+      });
+      const startedAt = Date.now();
+      try {
+        const reply = await runAgentLoop({
+          modelGateway,
+          capabilities,
+          approvals,
+          conversationId,
+          history: await withPersonaContext(
+            conversationId,
+            await modelHistory(conversationId, saved.conversation.messages),
+          ),
+          model: item.model ?? process.env.MAIGENT_MODEL,
+          permissionMode: item.permissionMode,
+          unattended: item.unattended,
+          excludeTools: SUBAGENT_TOOL_NAMES,
+          approvalLabel: item.label,
+          signal,
+          sendEvent: (event, data) => {
+            // Surface approval cards in the parent stream when it is
+            // still live; otherwise the pending-approvals poll in the
+            // main conversation picks them up, labelled.
+            if (event === 'approval_request') parentStream?.(event, data);
+          },
+          onDelta: () => {},
+          onReasoning: () => {},
+        });
+        lastContent = reply.content || '（子代理没有返回文本）';
+        await chatStore.appendAssistantMessage(conversationId, {
+          text: lastContent,
+          toolSteps: reply.toolStepDetails,
+          segments: reply.segments,
+          ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+          stats: {
+            model: reply.model ?? item.model,
+            durationMs: Date.now() - startedAt,
+            usage: reply.usage ?? null,
+          },
+          anchorUserMessageId: userMessageId,
+        });
+      } catch (error) {
+        const partial =
+          typeof error?.partialContent === 'string' && error.partialContent.trim()
+            ? error.partialContent
+            : null;
+        await chatStore
+          .appendAssistantMessage(conversationId, {
+            text: partial
+              ? `${partial}\n\n[子代理生成中断：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
+              : `子代理运行失败（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
+            status: partial ? 'completed' : 'failed',
+            toolSteps: error?.toolStepDetails ?? [],
+            segments: error?.segments ?? [],
+            stats: { model: item.model, durationMs: Date.now() - startedAt },
+            anchorUserMessageId: userMessageId,
+          })
+          .catch(() => {});
+        error.conversationId = conversationId;
+        throw error;
+      } finally {
+        activeGenerations.delete(generationId);
+        runContexts.delete(conversationId);
+      }
+    }
+    return { content: lastContent, conversationId };
+  };
+  subagentManager = new SubagentManager({
+    dataDirectory: adapter.dataDirectory ?? dataDirectory,
+    runner: runSubagent,
+    getLimit: async () => (await capabilities.getToolSettings()).subagentLimit,
+    onError: options.onError ?? console.error,
+    onHandoff: async (item) => {
+      const seconds =
+        item.durationMs != null ? `，耗时 ${Math.round(item.durationMs / 1000)} 秒` : '';
+      const head =
+        item.status === 'completed'
+          ? `[子代理交接]「${item.label}」已完成${seconds}。`
+          : item.status === 'stopped'
+            ? `[子代理交接]「${item.label}」已被停止${seconds}。`
+            : `[子代理交接]「${item.label}」运行失败${seconds}：${item.error ?? '未知错误'}`;
+      const body = item.result ? `\n\n${item.result.slice(0, 8000)}` : '';
+      await chatStore.appendAssistantMessage(item.parentConversationId, {
+        text: `${head}${body}`,
+        note: '子代理交接',
+      });
+    },
+  });
+  await subagentManager.initialize();
+
   scheduler =
     options.disableScheduler === true
       ? null
@@ -578,6 +789,16 @@ export async function createApp(options = {}) {
       startedAt: new Date().toISOString(),
     });
     const controller = new AbortController();
+    runContexts.set(conversationId, {
+      depth: subagentManager?.isSubagentConversation(conversationId) ? 1 : 0,
+      permissionMode:
+        permissionMode && permissionMode in PERMISSION_RANK
+          ? permissionMode
+          : (await capabilities.getToolSettings()).permissionMode,
+      model: model ?? undefined,
+      unattended: false,
+      sendEvent,
+    });
     let partial = '';
     let finished = false;
     const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 5_000);
@@ -696,6 +917,7 @@ export async function createApp(options = {}) {
       }
     } finally {
       activeGenerations.delete(generationId);
+      runContexts.delete(conversationId);
       clearInterval(heartbeat);
       if (!response.destroyed && !response.writableEnded) response.end();
     }
@@ -880,6 +1102,8 @@ export async function createApp(options = {}) {
               logs: await capabilities.listToolLogs(50),
               scheduled: scheduler ? scheduler.list().tasks : [],
               scheduledRuns: scheduler ? scheduler.list().runs : [],
+              subagents: subagentManager ? subagentManager.list() : [],
+              subagentLimit: settings.subagentLimit ?? 3,
               timezone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'local',
               scheduledNote: scheduler
                 ? '调度器运行中：到点自动开会话运行，结果在对应项目会话里查看。'
@@ -1006,6 +1230,27 @@ export async function createApp(options = {}) {
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
             throw new AppError(400, 'INVALID_LOG_LIMIT', 'limit 请填写 1–200 的整数。');
           sendJson(response, 200, { logs: await capabilities.listToolLogs(limit) });
+        } else if (pathname === '/api/subagents') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, {
+            subagents: subagentManager ? subagentManager.list() : [],
+            runningCount: subagentManager ? subagentManager.runningCount : 0,
+          });
+        } else if (/^\/api\/subagents\/[^/]+\/close$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          fields(await readJson(request, bodyLimit), [], '停止子代理请求');
+          const subagentId = pathname.split('/')[3];
+          const item = subagentManager?.get(subagentId);
+          if (!item) throw new AppError(404, 'SUBAGENT_NOT_FOUND', '未找到该子代理。');
+          sendJson(response, 200, {
+            id: subagentId,
+            stopped: subagentManager.close(subagentId),
+            status: item.status,
+          });
+        } else if (pathname === '/api/tool-approvals/pending') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, { approvals: approvals.list() });
         } else if (/^\/api\/tool-approvals\/[^/]+$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
@@ -1482,7 +1727,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {
@@ -1546,6 +1791,7 @@ export async function createApp(options = {}) {
     closingStores ??= (async () => {
       // Stop the scheduler (aborting unattended runs) before stores close.
       await scheduler?.close().catch(() => {});
+      await subagentManager?.closeAll().catch(() => {});
       const results = await Promise.allSettled([
         Promise.resolve().then(() => capabilities.close()),
         closeGateway(),
@@ -1568,6 +1814,7 @@ export async function createApp(options = {}) {
     capabilityService: { value: capabilities },
     modelGateway: { value: modelGateway },
     scheduler: { value: scheduler },
+    subagents: { value: subagentManager },
     config: {
       value: Object.freeze({
         rootDirectory: adapter.rootDirectory,

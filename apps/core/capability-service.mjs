@@ -15,6 +15,7 @@ import { workspaceToolDefinitions } from './workspace-tools.mjs';
 import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
 import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
+import { subagentToolDefinitions } from './subagent-tools.mjs';
 import {
   SYSTEM_BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
@@ -85,7 +86,11 @@ export async function createCapabilityService(options) {
   const resolveContext = async (conversationId = ROOT_CONVERSATION_ID) => {
     identifier(conversationId, 'conversationId');
     const { conversation } = await chatStore.getConversation(conversationId);
-    return { sessionId: conversation.id, projectId: conversation.projectId };
+    return {
+      sessionId: conversation.id,
+      conversationId: conversation.id,
+      projectId: conversation.projectId,
+    };
   };
   const toolSettings = options.toolSettings ?? new ToolSettingsStore(dataDirectory);
   // Host-side project directory resolution for workspace tools. The model
@@ -190,6 +195,13 @@ export async function createCapabilityService(options) {
       options.personaMemory ?? new PersonaMemoryStore({ dataDirectory, resolveProjectDirectory });
     for (const definition of memoryToolDefinitions(personaMemory))
       runtime.registerBuiltin(definition);
+    // Subagents (Muse-style delegation): handler is injected by the
+    // server, which owns conversations and the model loop. Children
+    // never see these tools (depth cap 1, enforced in the agent loop
+    // and again in the handler).
+    if (options.subagentHandler)
+      for (const definition of subagentToolDefinitions(options.subagentHandler))
+        runtime.registerBuiltin(definition);
     // DSHA is a TRANSITIONAL HTTP-bridge adapter, kept as an isolated
     // module (dsha-bridge.mjs) under M-Aigent's own tool contract. The
     // end state is direct-to-host with our own bridge: swap this adapter
@@ -342,6 +354,7 @@ export async function createCapabilityService(options) {
         toolsEnabledDefault: settings.toolsEnabledDefault,
         inferenceChannel: settings.inferenceChannel ?? 'direct',
         toolRoundLimit: settings.toolRoundLimit === undefined ? 50 : settings.toolRoundLimit,
+        subagentLimit: settings.subagentLimit === undefined ? 3 : settings.subagentLimit,
         agentLoopConnected: true,
       };
     },

@@ -1,0 +1,264 @@
+import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { AppError } from './errors.mjs';
+
+// Subagents, Muse-style: the main conversation delegates a self-contained
+// task with subagent_spawn and keeps chatting; the child runs its own
+// agent loop in its own conversation (same project, permission tier
+// capped at the parent's) and its result returns to the parent
+// conversation as a handoff message. Depth is capped at 1 — a child
+// never spawns children (the user already got clogged once by a swarm
+// against a 10-concurrency upstream), and the number of concurrently
+// running children is capped (default 3, adjustable in tool settings).
+// Records persist in the data directory so the status page can show
+// history across restarts; a child left "running" by a shutdown is
+// marked interrupted on the next boot, never silently resumed.
+
+const FILE = 'subagents.json';
+const MAX_RECORDS = 100;
+export const SUBAGENT_LIMITS = Object.freeze([1, 2, 3, 5]);
+export const DEFAULT_SUBAGENT_LIMIT = 3;
+export const SUBAGENT_STATUSES = Object.freeze([
+  'running',
+  'completed',
+  'failed',
+  'stopped',
+  'interrupted',
+]);
+
+const failure = (status, code, message) => new AppError(status, code, message);
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const clip = (value, max) => (typeof value === 'string' ? value.slice(0, max) : '');
+
+async function persistPrivate(directory, value) {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const target = path.join(directory, FILE);
+  const tmp = `${target}.tmp-${randomBytes(6).toString('hex')}`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+    await chmod(tmp, 0o600);
+    await rename(tmp, target);
+    await chmod(target, 0o600);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export class SubagentManager {
+  #directory;
+  #runner;
+  #getLimit;
+  #onHandoff;
+  #onError;
+  #records = [];
+  #live = new Map(); // id -> { controller, inbox: string[], promise }
+  #queue = Promise.resolve();
+  #initialized = false;
+
+  /**
+   * runner(record, { signal, messages }) runs one turn of the child
+   * (messages = task first, then follow-ups from subagent_send) and
+   * resolves { content, conversationId }. onHandoff(record) is called
+   * once per finished run so the app can inject the result into the
+   * parent conversation.
+   */
+  constructor({ dataDirectory, runner, getLimit, onHandoff, onError = console.error }) {
+    this.#directory = dataDirectory;
+    this.#runner = runner;
+    this.#getLimit = getLimit ?? (async () => DEFAULT_SUBAGENT_LIMIT);
+    this.#onHandoff = onHandoff ?? (async () => {});
+    this.#onError = onError;
+  }
+
+  async initialize() {
+    if (this.#initialized) return;
+    this.#initialized = true;
+    try {
+      const parsed = JSON.parse(await readFile(path.join(this.#directory, FILE), 'utf8'));
+      if (Array.isArray(parsed?.subagents))
+        this.#records = parsed.subagents.filter(record).slice(-MAX_RECORDS);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this.#records = [];
+    }
+    let changed = false;
+    for (const item of this.#records) {
+      if (item.status === 'running') {
+        item.status = 'interrupted';
+        item.endedAt = item.endedAt ?? new Date().toISOString();
+        item.error = '服务重启，子代理运行被中断，未自动续跑。';
+        changed = true;
+      }
+    }
+    if (changed) await this.#persist().catch(() => {});
+  }
+
+  #serialize(task) {
+    const next = this.#queue.then(task, task);
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  async #persist() {
+    this.#records = this.#records.slice(-MAX_RECORDS);
+    await persistPrivate(this.#directory, { subagents: this.#records });
+  }
+
+  #public(item) {
+    const started = Date.parse(item.startedAt ?? '');
+    const ended = item.endedAt ? Date.parse(item.endedAt) : Date.now();
+    return {
+      ...item,
+      durationMs:
+        Number.isFinite(started) && Number.isFinite(ended) ? Math.max(0, ended - started) : null,
+    };
+  }
+
+  list() {
+    return [...this.#records].reverse().map((item) => this.#public(item));
+  }
+
+  get(id) {
+    const item = this.#records.find((entry) => entry.id === id);
+    return item ? this.#public(item) : null;
+  }
+
+  get runningCount() {
+    return this.#live.size;
+  }
+
+  /** True when this conversation belongs to a subagent (depth guard). */
+  isSubagentConversation(conversationId) {
+    return this.#records.some((item) => item.conversationId === conversationId);
+  }
+
+  async spawn({ task, label, model, parentConversationId, projectId, permissionMode, unattended }) {
+    const text = typeof task === 'string' ? task.trim() : '';
+    if (!text || text.length > 4000)
+      throw failure(400, 'INVALID_SUBAGENT_TASK', '子代理任务说明应为 1–4000 字的自包含说明。');
+    const limit = await this.#getLimit();
+    const cap = SUBAGENT_LIMITS.includes(limit) ? limit : DEFAULT_SUBAGENT_LIMIT;
+    if (this.#live.size >= cap)
+      throw failure(
+        409,
+        'SUBAGENT_LIMIT_REACHED',
+        `子代理并发已达上限（${cap} 个正在运行）。等一个完成或先停止一个再派活，不要堆积。`,
+      );
+    const now = new Date().toISOString();
+    const item = {
+      id: `subagent-${randomUUID()}`,
+      label: clip(typeof label === 'string' && label.trim() ? label.trim() : text, 80),
+      task: text,
+      status: 'running',
+      parentConversationId,
+      projectId,
+      conversationId: null,
+      model: typeof model === 'string' && model ? model : null,
+      permissionMode,
+      unattended: unattended === true,
+      result: null,
+      error: null,
+      startedAt: now,
+      endedAt: null,
+      runs: 0,
+    };
+    this.#records.push(item);
+    await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
+    this.#start(item, [text]);
+    return this.#public(item);
+  }
+
+  /** Append an instruction: queued into the live run, or a new turn. */
+  async send(id, message) {
+    const text = typeof message === 'string' ? message.trim() : '';
+    if (!text || text.length > 4000)
+      throw failure(400, 'INVALID_SUBAGENT_MESSAGE', '追加指令应为 1–4000 字。');
+    const item = this.#records.find((entry) => entry.id === id);
+    if (!item) throw failure(404, 'SUBAGENT_NOT_FOUND', '未找到该子代理。');
+    const live = this.#live.get(id);
+    if (live) {
+      live.inbox.push(text);
+      return { ...this.#public(item), queued: true };
+    }
+    const limit = await this.#getLimit();
+    const cap = SUBAGENT_LIMITS.includes(limit) ? limit : DEFAULT_SUBAGENT_LIMIT;
+    if (this.#live.size >= cap)
+      throw failure(
+        409,
+        'SUBAGENT_LIMIT_REACHED',
+        `子代理并发已达上限（${cap} 个正在运行），稍后再追加。`,
+      );
+    item.status = 'running';
+    item.endedAt = null;
+    item.error = null;
+    item.startedAt = new Date().toISOString();
+    await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
+    this.#start(item, [text]);
+    return { ...this.#public(item), queued: false };
+  }
+
+  /** Stop a running child. Returns false when it was not running. */
+  close(id) {
+    const live = this.#live.get(id);
+    if (!live) return false;
+    live.controller.abort();
+    return true;
+  }
+
+  #start(item, messages) {
+    const controller = new AbortController();
+    const live = { controller, inbox: [], promise: null };
+    this.#live.set(item.id, live);
+    live.promise = (async () => {
+      let pending = messages;
+      try {
+        for (;;) {
+          item.runs += 1;
+          const outcome = await this.#runner(item, {
+            signal: controller.signal,
+            messages: pending,
+          });
+          if (outcome?.conversationId) item.conversationId = outcome.conversationId;
+          item.result = clip(outcome?.content ?? '', 20000) || null;
+          if (controller.signal.aborted) throw stopped();
+          if (!live.inbox.length) break;
+          pending = live.inbox.splice(0);
+        }
+        item.status = 'completed';
+        item.error = null;
+      } catch (error) {
+        if (controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED') {
+          item.status = 'stopped';
+          item.error = '子代理已被停止。';
+          if (typeof error?.partialContent === 'string' && error.partialContent.trim())
+            item.result = clip(error.partialContent, 20000);
+        } else {
+          item.status = 'failed';
+          item.error = clip(
+            `${error?.code ? `${error.code}：` : ''}${error?.message ?? '子代理运行失败。'}`,
+            1000,
+          );
+          if (typeof error?.partialContent === 'string' && error.partialContent.trim())
+            item.result = clip(error.partialContent, 20000);
+        }
+        if (error?.conversationId) item.conversationId = error.conversationId;
+      } finally {
+        item.endedAt = new Date().toISOString();
+        this.#live.delete(item.id);
+        await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
+        // Handoff back to the parent conversation (completed, failed or
+        // stopped — the parent hears about all three, honestly).
+        await this.#onHandoff(this.#public(item)).catch((error) => this.#onError(error));
+      }
+    })();
+    live.promise.catch(() => {});
+  }
+
+  async closeAll() {
+    for (const live of this.#live.values()) live.controller.abort();
+    await Promise.allSettled([...this.#live.values()].map((live) => live.promise));
+  }
+}
+
+const stopped = () => new AppError(499, 'MODEL_STREAM_STOPPED', '已停止生成。');

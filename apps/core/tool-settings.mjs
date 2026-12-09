@@ -21,6 +21,11 @@ export const INFERENCE_CHANNELS = Object.freeze(['direct', 'gateway']);
 // old hard cap of 10 ran out after a few ordinary calls.
 export const TOOL_ROUND_LIMITS = Object.freeze([10, 25, 50, 100, null]);
 export const DEFAULT_TOOL_ROUND_LIMIT = 50;
+// Concurrent subagents (Muse-style delegation). Default 3: enough to
+// parallelize, far from the swarm that once clogged a 10-concurrency
+// upstream. Depth is separately capped at 1 in the subagent manager.
+export const SUBAGENT_LIMITS = Object.freeze([1, 2, 3, 5]);
+export const DEFAULT_SUBAGENT_LIMIT = 3;
 // DSH-style permission menu tiers. approvalMode/toolsEnabledDefault are
 // kept in sync as the legacy projection so older clients/settings files
 // keep working: read-only<->deny, workspace/auto-review<->ask,
@@ -219,6 +224,9 @@ export class ToolSettingsStore {
       toolRoundLimit: TOOL_ROUND_LIMITS.includes(parsed?.toolRoundLimit)
         ? parsed.toolRoundLimit
         : DEFAULT_TOOL_ROUND_LIMIT,
+      subagentLimit: SUBAGENT_LIMITS.includes(parsed?.subagentLimit)
+        ? parsed.subagentLimit
+        : DEFAULT_SUBAGENT_LIMIT,
       tools,
       dsha,
     };
@@ -244,6 +252,7 @@ export class ToolSettingsStore {
           'permissionMode',
           'inferenceChannel',
           'toolRoundLimit',
+          'subagentLimit',
           'tools',
           'dsha',
         ].includes(key)
@@ -271,6 +280,8 @@ export class ToolSettingsStore {
         'INVALID_TOOL_SETTINGS',
         'toolRoundLimit 仅接受 10、25、50、100 或 null（不限）。',
       );
+    if (patch.subagentLimit !== undefined && !SUBAGENT_LIMITS.includes(patch.subagentLimit))
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'subagentLimit 仅接受 1、2、3 或 5。');
     if (patch.tools !== undefined) {
       if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
@@ -322,6 +333,7 @@ export class ToolSettingsStore {
       }
       if (patch.inferenceChannel !== undefined) settings.inferenceChannel = patch.inferenceChannel;
       if (patch.toolRoundLimit !== undefined) settings.toolRoundLimit = patch.toolRoundLimit;
+      if (patch.subagentLimit !== undefined) settings.subagentLimit = patch.subagentLimit;
       if (patch.dsha !== undefined) {
         // Saving bridge settings marks it configured. Empty token keeps the
         // stored one; token:null clears it. Token never leaves this file.

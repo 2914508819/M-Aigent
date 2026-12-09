@@ -31,6 +31,7 @@ export type ReplySegment =
       summary?: string;
       approvalPrompt?: string;
       decision?: 'approve' | 'deny' | 'timeout';
+      subagent?: string;
     };
 export interface AttachmentRef {
   id: string;

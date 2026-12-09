@@ -427,6 +427,7 @@ export interface ApprovalRequestEvent {
   summary: string;
   risk: 'read' | 'write' | 'execute';
   approvalPrompt?: string;
+  subagent?: string;
   expiresAt: string;
 }
 export interface ToolResultEvent {

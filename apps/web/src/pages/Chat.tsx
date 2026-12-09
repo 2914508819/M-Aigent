@@ -65,8 +65,11 @@ import {
   RISK_TONE,
   TOOL_STEP_STATUS_LABEL,
   formatToolDuration,
+  decideToolApproval,
+  loadPendingApprovals,
   loadToolSettings,
   storedPermissionMode,
+  type PendingToolApproval,
   storePermissionMode,
   updateToolSettings,
 } from '../tools-runtime';
@@ -394,6 +397,7 @@ export function ApprovalCard({
           {done ? '权限申请 ' : '请求执行工具 '}
           <span className="monospace">{approval.name}</span>
         </strong>
+        {approval.subagent && <Badge tone="purple">子代理「{approval.subagent}」</Badge>}
         {done ? (
           <ApprovalStatusBadge decision={decision} />
         ) : (
@@ -496,6 +500,7 @@ function ApprovalHistoryLine({
         )}
         <span>
           权限申请 <span className="monospace">{segment.name}</span>
+          {segment.subagent ? ` · 子代理「${segment.subagent}」` : ''}
         </span>
         <ApprovalStatusBadge decision={segment.decision} />
         {hasDetails && (
@@ -733,6 +738,30 @@ export function ChatPage({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [permissionMenuOpen]);
+  // Approvals raised by background subagents: the parent stream may
+  // already have ended, so poll the pending list and render labelled
+  // cards here in the main conversation. Cards already in the live
+  // stream are filtered out by approvalId.
+  const [pendingApprovals, setPendingApprovals] = useState<PendingToolApproval[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      loadPendingApprovals()
+        .then((items) => {
+          if (alive) setPendingApprovals(items.filter((item) => item.subagent));
+        })
+        .catch(() => {});
+    void load();
+    const timer = setInterval(load, 3000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [conversation.id]);
+  const decidePendingApproval = (approvalId: string, decision: 'approve' | 'deny') => {
+    setPendingApprovals((items) => items.filter((item) => item.approvalId !== approvalId));
+    void decideToolApproval(approvalId, decision).catch(() => {});
+  };
   const permissionMode = permissionChoice ?? permissionDefault ?? 'auto-review';
   const choosePermission = (mode: PermissionMode) => {
     setPermissionChoice(mode);
@@ -1667,6 +1696,18 @@ export function ChatPage({
                 </div>
               </article>
             )}
+            {pendingApprovals
+              .filter(
+                (item) =>
+                  !streaming?.approvals?.some((live) => live.approvalId === item.approvalId),
+              )
+              .map((item) => (
+                <ApprovalCard
+                  key={item.approvalId}
+                  approval={item}
+                  onDecide={decidePendingApproval}
+                />
+              ))}
             <div ref={messageEnd} />
             {/* Real end spacer inside the scroll content: padding on a
                 stretched flex child is eaten by the overflow, an actual

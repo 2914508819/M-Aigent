@@ -24,6 +24,14 @@ export const TOOL_ROUND_LIMIT_OPTIONS: Array<{ id: ToolRoundLimit; label: string
   { id: null, label: '不限' },
 ];
 export type ToolStepStatus = 'succeeded' | 'failed' | 'denied' | 'timeout';
+/** Concurrent subagents; depth is separately capped at 1. */
+export type SubagentLimit = 1 | 2 | 3 | 5;
+export const SUBAGENT_LIMIT_OPTIONS: Array<{ id: SubagentLimit; label: string }> = [
+  { id: 1, label: '1 个' },
+  { id: 2, label: '2 个' },
+  { id: 3, label: '3 个' },
+  { id: 5, label: '5 个' },
+];
 
 export interface CatalogTool {
   kind: ToolKind;
@@ -80,6 +88,7 @@ export interface Capabilities {
   toolsEnabledDefault: boolean;
   inferenceChannel: InferenceChannel;
   toolRoundLimit: ToolRoundLimit;
+  subagentLimit: SubagentLimit;
   agentLoopConnected: boolean;
   dsha?: DshaSettings;
 }
@@ -89,6 +98,7 @@ export interface ToolSettings {
   toolsEnabledDefault: boolean;
   inferenceChannel: InferenceChannel;
   toolRoundLimit: ToolRoundLimit;
+  subagentLimit: SubagentLimit;
   tools: Record<string, { enabled: boolean }>;
   dsha: DshaSettings;
 }
@@ -173,6 +183,8 @@ const inferenceChannel = (value: unknown): InferenceChannel =>
   value === 'gateway' ? 'gateway' : 'direct';
 const toolRoundLimit = (value: unknown): ToolRoundLimit =>
   value === null || value === 10 || value === 25 || value === 100 ? value : 50;
+const subagentLimit = (value: unknown): SubagentLimit =>
+  value === 1 || value === 2 || value === 5 ? value : 3;
 
 function catalogTool(value: unknown): CatalogTool | null {
   if (!record(value) || typeof value.key !== 'string' || typeof value.name !== 'string')
@@ -229,6 +241,7 @@ export async function loadCapabilities(): Promise<Capabilities> {
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
     toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
+    subagentLimit: subagentLimit(result.subagentLimit),
     agentLoopConnected: result.agentLoopConnected === true,
     dsha: dshaSettings(result.dsha),
   };
@@ -257,6 +270,7 @@ function toolSettings(result: unknown): ToolSettings {
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
     toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
+    subagentLimit: subagentLimit(result.subagentLimit),
     tools,
     dsha: dshaSettings(result.dsha),
   };
@@ -273,6 +287,7 @@ export async function updateToolSettings(
     toolsEnabledDefault: boolean;
     inferenceChannel: InferenceChannel;
     toolRoundLimit: ToolRoundLimit;
+    subagentLimit: SubagentLimit;
     tools: Record<string, { enabled: boolean }>;
     dsha: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,
@@ -317,6 +332,46 @@ export async function loadToolLogs(limit = 100): Promise<ToolLogEntry[]> {
     argumentsSummary: typeof log.argumentsSummary === 'string' ? log.argumentsSummary : '',
     summary: typeof log.summary === 'string' ? log.summary : '',
   }));
+}
+
+export interface PendingToolApproval {
+  approvalId: string;
+  callId: string;
+  conversationId?: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  summary: string;
+  risk: 'read' | 'write' | 'execute';
+  approvalPrompt?: string;
+  /** Label of the subagent that raised this approval, when applicable. */
+  subagent?: string;
+  expiresAt: string;
+}
+
+/** Approvals waiting anywhere (incl. background subagents). */
+export async function loadPendingApprovals(): Promise<PendingToolApproval[]> {
+  const result = await request<{ approvals?: unknown }>('/api/tool-approvals/pending');
+  if (!Array.isArray(result.approvals)) return [];
+  return result.approvals.filter(record).flatMap((item) =>
+    typeof item.approvalId === 'string' && typeof item.name === 'string'
+      ? [
+          {
+            approvalId: item.approvalId,
+            callId: typeof item.callId === 'string' ? item.callId : '',
+            conversationId:
+              typeof item.conversationId === 'string' ? item.conversationId : undefined,
+            name: item.name,
+            arguments: record(item.arguments) ? item.arguments : {},
+            summary: typeof item.summary === 'string' ? item.summary : '',
+            risk: item.risk === 'read' || item.risk === 'execute' ? item.risk : 'write',
+            approvalPrompt:
+              typeof item.approvalPrompt === 'string' ? item.approvalPrompt : undefined,
+            subagent: typeof item.subagent === 'string' ? item.subagent : undefined,
+            expiresAt: typeof item.expiresAt === 'string' ? item.expiresAt : '',
+          } as PendingToolApproval,
+        ]
+      : [],
+  );
 }
 
 export async function decideToolApproval(

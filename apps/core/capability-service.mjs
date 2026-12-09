@@ -12,6 +12,7 @@ import { ToolJournal } from './tool-journal.mjs';
 import { SkillRegistry } from './skills.mjs';
 import { McpConnections } from './mcp-client.mjs';
 import { workspaceToolDefinitions } from './workspace-tools.mjs';
+import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
 import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
 import {
@@ -79,6 +80,7 @@ export async function createCapabilityService(options) {
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
   let runtime;
   let dshaClient;
+  let personaMemory;
   const failures = [];
   const resolveContext = async (conversationId = ROOT_CONVERSATION_ID) => {
     identifier(conversationId, 'conversationId');
@@ -182,9 +184,18 @@ export async function createCapabilityService(options) {
     });
     for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
       runtime.registerBuiltin(definition);
-    // DSHA is an HTTP-bridge builtin tool group under M-Aigent's own tool
-    // contract. The MCP layer stays on the official SDK definitions and is
-    // not reshaped after DSHA's hand-rolled MCP surface.
+    // Persona/memory files (SYSTEM/SOUL/MEMORY.md). The memory tools are
+    // confined to MEMORY.md; persona files are user-edited only.
+    personaMemory =
+      options.personaMemory ?? new PersonaMemoryStore({ dataDirectory, resolveProjectDirectory });
+    for (const definition of memoryToolDefinitions(personaMemory))
+      runtime.registerBuiltin(definition);
+    // DSHA is a TRANSITIONAL HTTP-bridge adapter, kept as an isolated
+    // module (dsha-bridge.mjs) under M-Aigent's own tool contract. The
+    // end state is direct-to-host with our own bridge: swap this adapter
+    // and drop the DSHA status surface, core stays untouched. The MCP
+    // layer stays on the official SDK definitions and is not reshaped
+    // after DSHA's hand-rolled MCP surface.
     dshaClient =
       options.dshaClient ??
       new DshaBridgeClient({
@@ -281,6 +292,7 @@ export async function createCapabilityService(options) {
     mcp,
     journal,
     toolSettings,
+    personaMemory,
     resolveContext,
     resolveProjectDirectory,
     agentConfig: {

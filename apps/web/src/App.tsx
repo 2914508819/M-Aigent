@@ -1140,11 +1140,12 @@ export function App() {
           )}
           {page === 'status' && (
             <StatusPage
-              state={state}
-              update={update}
               notify={setToast}
               activeTab={statusTab}
               onTabChange={setStatusTab}
+              projectId={activeProject.id}
+              projectName={activeProject.name}
+              onOpenSettings={() => navigate('settings')}
             />
           )}
           {page === 'tools' && <ToolsPage hints={state.settings.hints} notify={setToast} />}

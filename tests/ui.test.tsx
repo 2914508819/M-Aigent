@@ -205,6 +205,28 @@ let fetchRequests: { url: string; method: string }[] = [];
 let toolSettingsState: any;
 let toolSettingsPuts: any[] = [];
 let toolLogsState: any[] = [];
+let personaFilesState: any[] = [];
+function resetPersonaFiles() {
+  personaFilesState = [
+    ['global', 'system', 'SYSTEM.md', '全局系统提示词'],
+    ['project', 'system', 'SYSTEM.md', '项目系统提示词'],
+    ['global', 'soul', 'SOUL.md', '全局人设'],
+    ['project', 'soul', 'SOUL.md', '项目人设'],
+    ['global', 'memory', 'MEMORY.md', '全局记忆'],
+    ['project', 'memory', 'MEMORY.md', '项目记忆'],
+  ].map(([scope, kind, filename, label]) => ({
+    scope,
+    kind,
+    filename,
+    label,
+    path: `/root/${filename}`,
+    content: '<!-- 模板注释 -->\n',
+    bytes: 20,
+    updatedAt: new Date().toISOString(),
+    injectable: false,
+  }));
+}
+resetPersonaFiles();
 let approvalPosts: any[] = [];
 let failCapabilities = false;
 let failToolSettingsPut = false;
@@ -330,6 +352,69 @@ globalThis.fetch = async (input, options) => {
         ? 'DSHA 桥已连接。'
         : 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
     });
+
+  if (path.startsWith('/api/status') && method === 'GET')
+    return json({
+      tasks: {
+        active: [],
+        logs: structuredClone(toolLogsState),
+        scheduled: [],
+        scheduledNote: '定时任务尚未接入：当前没有调度器，不会后台自动运行。',
+      },
+      permissions: {
+        permissionMode: toolSettingsState.permissionMode,
+        inferenceChannel: toolSettingsState.inferenceChannel,
+        toolRoundLimit: toolSettingsState.toolRoundLimit,
+        toolsByKind: { builtin: { total: 3, enabled: 3 }, dsha: { total: 1, enabled: 0 } },
+        toolsTotal: 4,
+        toolsEnabled: 3,
+        dsha: toolSettingsState.dsha,
+      },
+      device: {
+        platform: 'linux',
+        arch: 'arm64',
+        node: 'v24.19.0',
+        version: '0.1.9.0',
+        uptimeSeconds: 3661,
+        rootDirectory: '/root',
+        dataDirectory: '/root/.data',
+        dsha: {
+          ...toolSettingsState.dsha,
+          reachable: false,
+          protocol: null,
+          message: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
+        },
+      },
+      personaFiles: [],
+    });
+  if (path.startsWith('/api/persona-memory') && method === 'GET') {
+    const url = new URL(path, 'http://local');
+    const q = url.searchParams.get('q');
+    if (q)
+      return json({
+        results: personaFilesState
+          .filter((file: any) => file.content.includes(q))
+          .map((file: any) => ({
+            scope: file.scope,
+            kind: file.kind,
+            filename: file.filename,
+            label: file.label,
+            line: 1,
+            text: file.content.split('\n').find((line: string) => line.includes(q)) ?? '',
+          })),
+      });
+    return json({ files: structuredClone(personaFilesState) });
+  }
+  if (path === '/api/persona-memory' && method === 'PUT') {
+    const body = JSON.parse(String(options?.body));
+    const file = personaFilesState.find(
+      (item: any) => item.scope === body.scope && item.kind === body.kind,
+    );
+    file.content = body.content;
+    file.bytes = body.content.length;
+    file.injectable = body.content.replace(/<!--[\s\S]*?-->/g, '').trim().length > 0;
+    return json({ file: structuredClone(file) });
+  }
   if (path.startsWith('/api/tools/logs') && method === 'GET')
     return json({ logs: structuredClone(toolLogsState) });
   const approvalPath = path.match(/^\/api\/tool-approvals\/([^/]+)$/);
@@ -372,7 +457,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.8.1' },
+      app: { name: 'M-Aigent', version: '0.1.9.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -425,7 +510,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.8.1', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.9.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -1037,6 +1122,7 @@ beforeEach(() => {
   };
   toolSettingsPuts = [];
   toolLogsState = [];
+  resetPersonaFiles();
   approvalPosts = [];
   failCapabilities = false;
   failToolSettingsPut = false;
@@ -1294,10 +1380,9 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
       assert.equal(within(page).queryByText(/配置示例|演示已启用|未接入/), null);
       assert.equal(within(page).queryByRole('button', { name: /添加/ }), null);
     } else {
-      const label = '演示数据';
-      const badge = await waitFor(() => within(page).getByText(label, { exact: true }));
-      assert.ok(badge.closest('.badge'));
-      assert.equal(badge.closest('.page-toolbar'), firstContent);
+      // 状态页真实数据：任务页签来自后端，不再有演示数据徽章。
+      assert.ok(await within(page).findByText(/当前没有进行中的生成|正在生成回复/));
+      assert.equal(within(page).queryByText('演示数据', { exact: true }), null);
     }
   }
 });
@@ -2015,24 +2100,24 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
   assert.equal(messagePosts.length, 1);
 });
 
-test('状态页四项顶栏，暂停与继续只改变示例，授权仅保存本地偏好', async () => {
+test('状态页四页签真实数据：任务日志、授权档位、设备本机与过渡桥', async () => {
   const user = await start();
   await navigate(user, '状态');
   assert.equal(
     within(screen.getByRole('tablist', { name: '状态分类' })).getAllByRole('tab').length,
     4,
   );
-  await user.click(screen.getByRole('button', { name: '暂停演示 构思我的专属助手' }));
-  assert.equal(state().tasks[0].status, 'waiting');
-  await user.click(screen.getByRole('button', { name: '继续演示 构思我的专属助手' }));
-  assert.equal(state().tasks[0].status, 'running');
+  assert.ok(await screen.findByText('当前没有进行中的生成', { exact: true }));
+  assert.match(document.body.textContent ?? '', /定时任务尚未接入/);
+  assert.equal(screen.queryByRole('button', { name: /演示/ }), null);
   await user.click(screen.getByRole('tab', { name: '授权', exact: true }));
-  await user.click(screen.getByRole('switch', { name: '命令执行演示授权' }));
-  assert.equal(state().permissions.shell, true);
-  assert.ok(screen.getByText('这些设置不会申请或更改 Android、Linux、Windows、macOS 的系统权限。'));
+  assert.match(document.body.textContent ?? '', /当前授权档位：/);
+  assert.ok(screen.getByRole('button', { name: '去设置修改', exact: true }));
   await user.click(screen.getByRole('tab', { name: '设备', exact: true }));
-  assert.ok(screen.getByRole('heading', { name: 'Linux 工作节点', exact: true }));
-  assert.equal(screen.getAllByText('待接入', { exact: true }).length, 4);
+  assert.ok(screen.getByText('本机运行中', { exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '自有桥（待写）', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
+  assert.match(document.body.textContent ?? '', /过渡通道，后续移除/);
 });
 
 test('状态与工具分类在浅深主题切换时始终只有一个选中按钮', async () => {
@@ -2063,23 +2148,25 @@ test('状态与工具分类在浅深主题切换时始终只有一个选中按�
   assert.equal(importPosts.length, 0);
 });
 
-test('演示任务与记忆可以添加，记忆可检索和移除', async () => {
+test('记忆页签编辑真实人设文件：保存生效、搜索命中', async () => {
   const user = await start();
   await navigate(user, '状态');
-  await user.click(screen.getByRole('button', { name: '添加演示任务', exact: true }));
-  await user.type(screen.getByLabelText('任务名称', { exact: true }), '待办测试');
-  await user.click(screen.getByRole('button', { name: '保存到本地', exact: true }));
-  assert.equal(state().tasks.at(-1).title, '待办测试');
   await user.click(screen.getByRole('tab', { name: '记忆', exact: true }));
-  await user.click(screen.getByRole('button', { name: '添加记忆', exact: true }));
-  await user.type(screen.getByLabelText('记忆标题', { exact: true }), '新的偏好');
-  await user.type(screen.getByLabelText('记忆内容', { exact: true }), '喜欢干净的界面');
-  await user.click(screen.getByRole('button', { name: '保存到本地', exact: true }));
-  await user.type(screen.getByRole('textbox', { name: '搜索记忆' }), '干净');
-  assert.ok(screen.getByRole('heading', { name: '新的偏好', exact: true }));
-  await user.click(screen.getByRole('button', { name: '移除记忆 新的偏好', exact: true }));
-  assert.equal(state().memories.length, 3);
-  assert.ok(screen.getByText('没有找到这条记忆', { exact: true }));
+  const editor = await screen.findByLabelText('编辑全局人设', { exact: true });
+  await user.clear(editor);
+  await user.type(editor, '名字叫小满，说话简洁。');
+  await user.click(screen.getByRole('button', { name: '保存', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      personaFilesState.find((file: any) => file.scope === 'global' && file.kind === 'soul')
+        .content,
+      '名字叫小满，说话简洁。',
+    ),
+  );
+  assert.ok(await screen.findByText(/全局人设已保存/));
+  await user.type(screen.getByRole('textbox', { name: '搜索记忆' }), '小满');
+  await user.click(screen.getByRole('button', { name: '搜索', exact: true }));
+  assert.ok(await screen.findByText(/全局人设 · SOUL\.md:1/));
 });
 
 test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化与失败回滚、详情 schema', async () => {
@@ -2640,7 +2727,7 @@ test('项目概览可直接进入设备状态', async () => {
     screen.getByRole('tab', { name: '设备', exact: true }).getAttribute('aria-selected'),
     'true',
   );
-  assert.ok(screen.getByRole('heading', { name: 'Android 设备', exact: true }));
+  assert.ok(await screen.findByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
 });
 
 test('字段损坏但 JSON 有效的缓存也能恢复默认', async () => {

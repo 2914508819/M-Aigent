@@ -1,378 +1,485 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
-  ArrowUpRight,
   Brain,
-  Check,
   CheckCircle2,
   Clock3,
   FileText,
-  Folder,
   KeyRound,
   Laptop,
   ListTodo,
   Monitor,
-  Pause,
-  Play,
-  Plus,
+  RefreshCw,
+  Save,
   Search,
   Server,
   ShieldCheck,
   Smartphone,
-  Terminal,
-  Trash2,
-  Wifi,
 } from 'lucide-react';
-import { Badge, IconButton, Modal, Switch, Tabs } from '../components';
-import { uid } from '../domain/project';
-import type { DemoTask, StatusTab, UpdateWorkspace, WorkspaceState } from '../domain/types';
+import { Badge, Tabs } from '../components';
+import { request } from '../runtime';
+import { PERMISSION_LABEL, type PermissionMode } from '../tools-runtime';
+import type { StatusTab } from '../domain/types';
 
-const permissionItems = [
-  {
-    id: 'files',
-    title: '项目文件',
-    icon: Folder,
-    description: '在项目工作区内读取与整理资料。',
-    scope: '范围：当前项目目录',
-  },
-  {
-    id: 'network',
-    title: '网络访问',
-    icon: Wifi,
-    description: '访问网页与已配置的外部服务。',
-    scope: '范围：按工具与任务配置',
-  },
-  {
-    id: 'shell',
-    title: '命令执行',
-    icon: Terminal,
-    description: '在指定的 Linux 或 Windows 执行环境中运行程序。',
-    scope: '范围：指定执行节点',
-  },
-  {
-    id: 'devices',
-    title: '设备操作',
-    icon: Smartphone,
-    description: '通过设备适配器读取界面与执行操作。',
-    scope: '范围：指定设备与能力',
-  },
-];
-const devices = [
-  {
-    id: 'linux',
-    title: 'Linux 工作节点',
-    type: '执行环境',
-    icon: Server,
-    description: '计划支持持久工作目录、进程与浏览器。',
-    capabilities: ['文件与进程', '浏览器自动化', '后台任务'],
-    color: 'purple',
-  },
-  {
-    id: 'android',
-    title: 'Android 设备',
-    type: '设备节点',
-    icon: Smartphone,
-    description: '计划支持 Android 界面观察与应用操作。',
-    capabilities: ['界面观察', '应用操作', '结果截图'],
-    color: 'teal',
-  },
-  {
-    id: 'windows',
-    title: 'Windows',
-    type: '部署 / 管理入口',
-    icon: Monitor,
-    description: '采用跨平台 Node.js 核心，具体执行器另行适配。',
-    capabilities: ['Web 入口', 'Node.js 服务', 'Windows 执行器待实现'],
-    color: 'blue',
-  },
-  {
-    id: 'mac',
-    title: 'macOS',
-    type: '部署 / 管理入口',
-    icon: Laptop,
-    description: '复用同一套核心与界面，保留桌面封装的可能。',
-    capabilities: ['Web 入口', 'Node.js 服务', '桌面壳待评估'],
-    color: 'amber',
-  },
-];
+// Real status page (no demo data): tasks = in-flight generations +
+// tool-call logs, permissions = live permission tier / tool switches /
+// DSHA capability state, devices = this host + DSHA bridge, memory =
+// the actual SYSTEM/SOUL/MEMORY.md files that get injected on send.
+
+interface ToolLog {
+  at?: string;
+  tool?: string;
+  kind?: string;
+  status?: string;
+  durationMs?: number;
+  summary?: string;
+  argumentsSummary?: string;
+}
+interface PersonaFile {
+  scope: 'global' | 'project';
+  kind: 'system' | 'soul' | 'memory';
+  filename: string;
+  label: string;
+  path: string;
+  content: string;
+  bytes: number;
+  updatedAt: string;
+  injectable: boolean;
+}
+interface StatusData {
+  tasks: {
+    active: { id: string; conversationId: string; model: string | null; startedAt: string }[];
+    logs: ToolLog[];
+    scheduledNote: string;
+  };
+  permissions: {
+    permissionMode: PermissionMode;
+    inferenceChannel: string;
+    toolRoundLimit: number | null;
+    toolsByKind: Record<string, { total: number; enabled: number }>;
+    toolsTotal: number;
+    toolsEnabled: number;
+    dsha: { baseUrl: string; configured: boolean; tokenConfigured: boolean };
+  };
+  device: {
+    platform: string;
+    arch: string;
+    node: string;
+    version: string;
+    uptimeSeconds: number;
+    rootDirectory: string;
+    dataDirectory: string;
+    dsha: {
+      configured: boolean;
+      reachable: boolean;
+      protocol: number | null;
+      compatible?: boolean;
+      baseUrl?: string;
+      message?: string;
+    };
+  };
+}
+
+const KIND_LABEL: Record<string, string> = {
+  builtin: '内置工具',
+  dsha: 'DSHA 设备工具',
+  skill: '技能工具',
+  mcp: 'MCP 工具',
+};
+
+function formatUptime(seconds: number) {
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分钟`;
+}
 
 export function StatusPage({
-  state,
-  update,
   notify,
   activeTab: tab,
   onTabChange: setTab,
+  projectId,
+  projectName,
+  onOpenSettings,
 }: {
-  state: WorkspaceState;
-  update: UpdateWorkspace;
   notify: (text: string) => void;
   activeTab: StatusTab;
   onTabChange: (tab: StatusTab) => void;
+  projectId: string;
+  projectName: string;
+  onOpenSettings: () => void;
 }) {
-  const [filter, setFilter] = useState('all');
-  const [memoryQuery, setMemoryQuery] = useState('');
-  const [modal, setModal] = useState<'task' | 'memory' | null>(null);
-  const [detail, setDetail] = useState<{ title: string; text: string } | null>(null);
-  const [name, setName] = useState('');
-  const [content, setContent] = useState('');
+  const [data, setData] = useState<StatusData | null>(null);
+  const [error, setError] = useState('');
+  const [files, setFiles] = useState<PersonaFile[]>([]);
+  const [selected, setSelected] = useState('global:soul');
+  const [draft, setDraft] = useState('');
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<
+    { label: string; filename: string; line: number; text: string }[]
+  >([]);
+
+  const load = useCallback(async () => {
+    try {
+      const [status, persona] = await Promise.all([
+        request<StatusData>(`/api/status?projectId=${encodeURIComponent(projectId)}`),
+        request<{ files: PersonaFile[] }>(
+          `/api/persona-memory?projectId=${encodeURIComponent(projectId)}`,
+        ),
+      ]);
+      setData(status);
+      setFiles(persona.files);
+      setError('');
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : '状态加载失败。');
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const current = files.find((file) => `${file.scope}:${file.kind}` === selected);
+  useEffect(() => {
+    if (current && !dirty) setDraft(current.content);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, files.length]);
+
+  async function save() {
+    if (!current || saving) return;
+    setSaving(true);
+    try {
+      const result = await request<{ file: PersonaFile }>('/api/persona-memory', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+        body: JSON.stringify({
+          scope: current.scope,
+          kind: current.kind,
+          projectId,
+          content: draft,
+        }),
+      });
+      setFiles((list) =>
+        list.map((file) =>
+          file.scope === result.file.scope && file.kind === result.file.kind ? result.file : file,
+        ),
+      );
+      setDirty(false);
+      notify(`${result.file.label}已保存，下次发送生效。`);
+    } catch (saveError) {
+      notify(saveError instanceof Error ? saveError.message : '保存失败。');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function search() {
+    if (!query.trim()) {
+      setResults([]);
+      return;
+    }
+    try {
+      const result = await request<{ results: typeof results }>(
+        `/api/persona-memory?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(query.trim())}`,
+      );
+      setResults(result.results);
+    } catch {
+      setResults([]);
+    }
+  }
+
   const tabs = [
-    { id: 'tasks' as const, label: '任务', icon: ListTodo, count: state.tasks.length },
+    { id: 'tasks' as const, label: '任务', icon: ListTodo, count: data?.tasks.active.length },
     { id: 'permissions' as const, label: '授权', icon: KeyRound },
     { id: 'devices' as const, label: '设备', icon: Monitor },
     { id: 'memory' as const, label: '记忆', icon: Brain },
   ];
-  function addEntry(event: FormEvent) {
-    event.preventDefault();
-    if (!name.trim()) return;
-    if (modal === 'task') {
-      const task: DemoTask = {
-        id: uid('task'),
-        title: name.trim(),
-        project: state.projects.find((project) => project.id === state.activeProjectId)!.name,
-        description: content.trim() || '这是一条本地演示任务，未提交给执行器。',
-        status: 'waiting',
-        progress: 0,
-      };
-      update((current) => ({ ...current, tasks: [...current.tasks, task] }));
-      notify('演示任务已保存，未启动后台执行。');
-    } else {
-      update((current) => ({
-        ...current,
-        memories: [
-          ...current.memories,
-          { id: uid('memory'), title: name.trim(), content: content.trim(), category: '偏好' },
-        ],
-      }));
-      notify('已保存一条浏览器本地演示记忆。');
-    }
-    setModal(null);
-    setName('');
-    setContent('');
-  }
-  function toggleTask(task: DemoTask) {
-    update((current) => ({
-      ...current,
-      tasks: current.tasks.map((item) =>
-        item.id === task.id
-          ? { ...item, status: item.status === 'running' ? 'waiting' : 'running' }
-          : item,
-      ),
-    }));
-    notify('已切换演示状态；没有运行或停止真实进程。');
-  }
-  const filteredTasks = state.tasks.filter((task) => filter === 'all' || task.status === filter);
+
   return (
     <div className="page-container status-page">
       <h1 className="sr-only">状态</h1>
       <div className="page-toolbar">
         <Tabs items={tabs} active={tab} onChange={setTab} label="状态分类" />
-        <Badge tone="purple">
-          <span className="tiny-dot" />
-          演示数据
-        </Badge>
+        <button type="button" className="button button-secondary button-small" onClick={load}>
+          <RefreshCw size={14} />
+          刷新
+        </button>
       </div>
-      <div
-        className="tab-panel"
-        role="tabpanel"
-        aria-label={tabs.find((item) => item.id === tab)?.label}
-      >
-        {tab === 'tasks' && (
-          <>
-            <div className="stats-grid">
-              {[
-                { label: '全部任务', value: state.tasks.length, icon: ListTodo, color: 'purple' },
-                {
-                  label: '示例进行中',
-                  value: state.tasks.filter((task) => task.status === 'running').length,
-                  icon: Activity,
-                  color: 'teal',
-                },
-                {
-                  label: '等待继续',
-                  value: state.tasks.filter((task) => task.status === 'waiting').length,
-                  icon: Clock3,
-                  color: 'amber',
-                },
-                {
-                  label: '示例已完成',
-                  value: state.tasks.filter((task) => task.status === 'completed').length,
-                  icon: CheckCircle2,
-                  color: 'blue',
-                },
-              ].map(({ label, value, icon: Icon, color }) => (
-                <div className="stat-card" key={label}>
-                  <span className={`stat-icon ${color}`}>
-                    <Icon size={19} />
-                  </span>
-                  <div>
-                    <span>{label}</span>
-                    <strong>{value.toString().padStart(2, '0')}</strong>
-                  </div>
-                  <span className="stat-decoration">↗</span>
-                </div>
-              ))}
-            </div>
-            <div className="list-toolbar">
-              <div className="filter-pills" aria-label="任务筛选">
+      {error && (
+        <div className="notice-card">
+          <ShieldCheck size={19} />
+          <div>
+            <strong>状态加载失败</strong>
+            <p>{error}</p>
+          </div>
+        </div>
+      )}
+      {!data && !error && <p className="subtle-notice">正在读取真实状态…</p>}
+      {data && (
+        <div
+          className="tab-panel"
+          role="tabpanel"
+          aria-label={tabs.find((item) => item.id === tab)?.label}
+        >
+          {tab === 'tasks' && (
+            <>
+              <div className="stats-grid">
                 {[
-                  { id: 'all', text: '全部' },
-                  { id: 'running', text: '进行中' },
-                  { id: 'waiting', text: '等待中' },
-                  { id: 'completed', text: '已完成' },
-                ].map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    className={filter === item.id ? 'active' : ''}
-                    onClick={() => setFilter(item.id)}
-                  >
-                    {item.text}
-                  </button>
+                  { label: '进行中生成', value: data.tasks.active.length, icon: Activity },
+                  {
+                    label: '工具调用记录',
+                    value: data.tasks.logs.length,
+                    icon: ListTodo,
+                  },
+                  {
+                    label: '调用成功',
+                    value: data.tasks.logs.filter((log) => log.status === 'succeeded').length,
+                    icon: CheckCircle2,
+                  },
+                  {
+                    label: '失败/拒绝',
+                    value: data.tasks.logs.filter((log) =>
+                      ['failed', 'denied', 'timeout'].includes(log.status ?? ''),
+                    ).length,
+                    icon: Clock3,
+                  },
+                ].map(({ label, value, icon: Icon }) => (
+                  <div className="stat-card" key={label}>
+                    <span className="stat-icon purple">
+                      <Icon size={19} />
+                    </span>
+                    <div>
+                      <span>{label}</span>
+                      <strong>{value.toString().padStart(2, '0')}</strong>
+                    </div>
+                  </div>
                 ))}
               </div>
-              <button
-                type="button"
-                className="button button-primary button-small"
-                onClick={() => setModal('task')}
-              >
-                <Plus size={15} />
-                添加演示任务
-              </button>
-            </div>
-            <div className="task-list">
-              {filteredTasks.map((task) => (
-                <article className="task-card" key={task.id}>
-                  <span
-                    className={`task-symbol ${task.status === 'completed' ? 'teal' : task.status === 'waiting' ? 'amber' : 'purple'}`}
-                  >
-                    {task.status === 'completed' ? (
-                      <Check size={21} />
-                    ) : task.status === 'waiting' ? (
-                      <Clock3 size={21} />
-                    ) : (
-                      <SparklesIcon />
-                    )}
-                  </span>
-                  <div className="task-content">
-                    <div className="task-title">
-                      <h3>{task.title}</h3>
-                      <Badge
-                        tone={
-                          task.status === 'running'
-                            ? 'purple'
-                            : task.status === 'completed'
-                              ? 'green'
-                              : 'amber'
-                        }
-                      >
-                        {task.status === 'running'
-                          ? '进行中 · 示例'
-                          : task.status === 'completed'
-                            ? '已完成 · 示例'
-                            : '等待中 · 示例'}
-                      </Badge>
-                    </div>
-                    <p>{task.description}</p>
-                    <div className="task-meta">
-                      <span>
-                        <Folder size={12} />
-                        {task.project}
+              {data.tasks.active.length > 0 ? (
+                <div className="task-list">
+                  {data.tasks.active.map((task) => (
+                    <article className="task-card" key={task.id}>
+                      <span className="task-symbol purple">
+                        <Activity size={21} />
                       </span>
-                      <span>本地原型</span>
-                    </div>
-                    {task.status === 'running' && (
-                      <div className="progress-track">
-                        <span style={{ width: `${task.progress}%` }} />
+                      <div className="task-content">
+                        <div className="task-title">
+                          <h3>正在生成回复</h3>
+                          <Badge tone="purple">进行中</Badge>
+                        </div>
+                        <p>
+                          会话 {task.conversationId}
+                          {task.model ? ` · ${task.model}` : ''} · 开始于{' '}
+                          {new Date(task.startedAt).toLocaleTimeString()}
+                        </p>
                       </div>
-                    )}
-                  </div>
-                  <IconButton
-                    icon={
-                      task.status === 'completed'
-                        ? ArrowUpRight
-                        : task.status === 'running'
-                          ? Pause
-                          : Play
-                    }
-                    label={
-                      task.status === 'completed'
-                        ? `查看记录 ${task.title}`
-                        : task.status === 'running'
-                          ? `暂停演示 ${task.title}`
-                          : `继续演示 ${task.title}`
-                    }
-                    onClick={() =>
-                      task.status === 'completed'
-                        ? setDetail({
-                            title: task.title,
-                            text: `${task.description}\n\n这是一条 UI 演示记录，没有对应的真实执行日志或生成文件。`,
-                          })
-                        : toggleTask(task)
-                    }
-                  />
-                </article>
-              ))}
-              {filteredTasks.length === 0 && (
+                    </article>
+                  ))}
+                </div>
+              ) : (
                 <div className="empty-list">
                   <ListTodo size={28} />
-                  <h3>暂无演示任务</h3>
-                  <p>这个分类还没有演示任务。</p>
+                  <h3>当前没有进行中的生成</h3>
+                  <p>在对话页发送消息后，这里会显示真实的进行中任务。</p>
                 </div>
               )}
-            </div>
-            <div className="subtle-notice">
-              <ShieldCheck size={14} />
-              这里展示状态与交互，不代表后台正在执行任务。真实调度将在核心阶段接入。
-            </div>
-          </>
-        )}
-        {tab === 'permissions' && (
-          <>
-            <div className="notice-card">
-              <ShieldCheck size={19} />
-              <div>
-                <strong>本轮开关仅用于体验</strong>
-                <p>这些设置不会申请或更改 Android、Linux、Windows、macOS 的系统权限。</p>
-              </div>
-              <Badge>未接入权限服务</Badge>
-            </div>
-            <div className="settings-card permission-card">
-              {permissionItems.map(({ id, title, icon: Icon, description, scope }) => (
-                <div className="permission-row" key={id}>
-                  <span className="permission-icon">
-                    <Icon size={21} />
-                  </span>
-                  <div className="setting-description">
-                    <h3>
-                      {title}
-                      <Badge>演示开关</Badge>
-                    </h3>
-                    <p>{description}</p>
-                    <small>{scope}</small>
-                  </div>
-                  <Switch
-                    checked={state.permissions[id]}
-                    label={`${title}演示授权`}
-                    onChange={() => {
-                      update((current) => ({
-                        ...current,
-                        permissions: { ...current.permissions, [id]: !current.permissions[id] },
-                      }));
-                      notify('演示偏好已保存，系统权限未发生变化。');
-                    }}
-                  />
+              <h3 className="status-section-title">最近工具调用</h3>
+              {data.tasks.logs.length === 0 ? (
+                <p className="subtle-notice">还没有工具调用记录。</p>
+              ) : (
+                <div className="task-list">
+                  {data.tasks.logs.slice(0, 30).map((log, index) => (
+                    <article className="task-card" key={`${log.at ?? ''}-${index}`}>
+                      <div className="task-content">
+                        <div className="task-title">
+                          <h3>{log.tool ?? '工具'}</h3>
+                          <Badge
+                            tone={
+                              log.status === 'succeeded'
+                                ? 'green'
+                                : log.status === 'denied'
+                                  ? 'red'
+                                  : 'amber'
+                            }
+                          >
+                            {log.status ?? '未知'}
+                          </Badge>
+                        </div>
+                        <p>{log.argumentsSummary || log.summary || ''}</p>
+                        <div className="task-meta">
+                          <span>
+                            {log.at ? new Date(log.at).toLocaleString() : ''}
+                            {typeof log.durationMs === 'number' ? ` · ${log.durationMs}ms` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
                 </div>
-              ))}
-            </div>
-          </>
-        )}
-        {tab === 'devices' && (
-          <>
+              )}
+              <div className="subtle-notice">
+                <Clock3 size={14} />
+                {data.tasks.scheduledNote}
+              </div>
+            </>
+          )}
+          {tab === 'permissions' && (
+            <>
+              <div className="notice-card">
+                <ShieldCheck size={19} />
+                <div>
+                  <strong>
+                    当前授权档位：
+                    {PERMISSION_LABEL[data.permissions.permissionMode] ??
+                      data.permissions.permissionMode}
+                  </strong>
+                  <p>
+                    推理通道{' '}
+                    {data.permissions.inferenceChannel === 'gateway' ? 'Magpie 代理' : '直连'}
+                    {' · '}工具轮次上限{' '}
+                    {data.permissions.toolRoundLimit === null
+                      ? '不限'
+                      : `${data.permissions.toolRoundLimit} 轮`}
+                    {' · '}工具开启 {data.permissions.toolsEnabled}/{data.permissions.toolsTotal}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="button button-primary button-small"
+                  onClick={onOpenSettings}
+                >
+                  去设置修改
+                </button>
+              </div>
+              <div className="settings-card permission-card">
+                {Object.entries(data.permissions.toolsByKind).map(([kind, counts]) => (
+                  <div className="permission-row" key={kind}>
+                    <span className="permission-icon">
+                      <KeyRound size={21} />
+                    </span>
+                    <div className="setting-description">
+                      <h3>{KIND_LABEL[kind] ?? kind}</h3>
+                      <p>
+                        已开启 {counts.enabled} / 共 {counts.total}
+                        {kind === 'dsha'
+                          ? data.permissions.dsha.configured
+                            ? ' · DSHA 桥已配置'
+                            : ' · DSHA 桥未配置，设备工具不可用'
+                          : ''}
+                      </p>
+                    </div>
+                    <Badge tone={counts.enabled > 0 ? 'green' : 'gray'}>
+                      {counts.enabled > 0 ? '部分开启' : '全部关闭'}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+              <div className="subtle-notice">
+                <ShieldCheck size={14} />
+                授权档位与每个工具的开关都在设置「工具与审批」与工具页修改，这里只读展示真实状态。
+              </div>
+            </>
+          )}
+          {tab === 'devices' && (
             <div className="device-grid">
-              {devices.map(({ id, title, type, icon: Icon, description, capabilities, color }) => (
-                <article className="device-card" key={id}>
+              <article className="device-card">
+                <div className="card-topline">
+                  <span className="device-icon purple">
+                    <Server size={25} strokeWidth={1.5} />
+                  </span>
+                  <Badge tone="green">
+                    <span className="tiny-dot" />
+                    本机运行中
+                  </Badge>
+                </div>
+                <span className="card-eyebrow">常驻端（宿主）</span>
+                <h3>
+                  {data.device.platform}/{data.device.arch}
+                </h3>
+                <p>
+                  M-Aigent {data.device.version} · Node {data.device.node} · 已运行{' '}
+                  {formatUptime(data.device.uptimeSeconds)}
+                </p>
+                <div className="capability-tags">
+                  <span>工作根 {data.device.rootDirectory}</span>
+                  <span>数据目录 {data.device.dataDirectory}</span>
+                </div>
+              </article>
+              <article className="device-card">
+                <div className="card-topline">
+                  <span className="device-icon blue">
+                    <Smartphone size={25} strokeWidth={1.5} />
+                  </span>
+                  <Badge>
+                    <span className="offline-dot" />
+                    预留
+                  </Badge>
+                </div>
+                <span className="card-eyebrow">自有本机桥 · 直连</span>
+                <h3>自有桥（待写）</h3>
+                <p>
+                  目标形态：脱离第三方 Agent，M-Aigent 直连本机、单独写桥。
+                  桥层是独立适配模块，换自有桥只换适配层，不动核心。
+                </p>
+                <div className="capability-tags">
+                  <span>状态位预留</span>
+                  <span>尚未接入</span>
+                </div>
+              </article>
+              <article className="device-card">
+                <div className="card-topline">
+                  <span className="device-icon teal">
+                    <Smartphone size={25} strokeWidth={1.5} />
+                  </span>
+                  <Badge tone={data.device.dsha.reachable ? 'green' : 'gray'}>
+                    {data.device.dsha.reachable
+                      ? '桥已连接'
+                      : data.device.dsha.configured
+                        ? '已配置未连通'
+                        : '未配置'}
+                  </Badge>
+                </div>
+                <span className="card-eyebrow">过渡通道 · 可移除</span>
+                <h3>DSHA 设备桥（过渡）</h3>
+                <p>
+                  {data.device.dsha.message ??
+                    (data.device.dsha.reachable
+                      ? `协议 BRIDGE_PROTOCOL=${data.device.dsha.protocol ?? '未知'}`
+                      : '在设置「工具与审批」填桥地址与 token 后可用。')}
+                </p>
+                <div className="capability-tags">
+                  <span>{data.device.dsha.baseUrl ?? 'http://127.0.0.1:3090'}</span>
+                  <span>过渡通道，后续移除</span>
+                  <span>
+                    协议 {data.device.dsha.protocol ?? '未知'}
+                    {data.device.dsha.compatible ? ' · 兼容' : ''}
+                  </span>
+                </div>
+                <button type="button" className="card-footer-button" onClick={onOpenSettings}>
+                  去设置配置
+                </button>
+              </article>
+              {[
+                {
+                  title: 'Windows 执行器',
+                  icon: Monitor,
+                  text: '跨平台 Node 核心可运行，专属执行器待接入。',
+                },
+                {
+                  title: 'macOS 桌面壳',
+                  icon: Laptop,
+                  text: '复用同一套核心与界面，桌面封装待评估。',
+                },
+                {
+                  title: '设备互联（B/C 端工具侧）',
+                  icon: Smartphone,
+                  text: '主体寄生常驻端、其余设备作工具侧的互联方案待后续设计，尚未接入。',
+                },
+              ].map(({ title, icon: Icon, text }) => (
+                <article className="device-card" key={title}>
                   <div className="card-topline">
-                    <span className={`device-icon ${color}`}>
+                    <span className="device-icon blue">
                       <Icon size={25} strokeWidth={1.5} />
                     </span>
                     <Badge>
@@ -380,177 +487,114 @@ export function StatusPage({
                       待接入
                     </Badge>
                   </div>
-                  <span className="card-eyebrow">{type}</span>
                   <h3>{title}</h3>
-                  <p>{description}</p>
-                  <div className="capability-tags">
-                    {capabilities.map((capability) => (
-                      <span key={capability}>{capability}</span>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    className="card-footer-button"
-                    onClick={() =>
-                      setDetail({
-                        title: `${title} · 接入规划`,
-                        text: `${description}\n\n计划能力：${capabilities.join('、')}。\n\n本轮只有界面与能力规划，尚未连接、检测或操作这台设备，也未完成该平台运行测试。`,
-                      })
-                    }
-                  >
-                    查看接入规划
-                    <ArrowUpRight size={15} />
-                  </button>
+                  <p>{text}</p>
                 </article>
               ))}
             </div>
-          </>
-        )}
-        {tab === 'memory' && (
-          <>
-            <div className="list-toolbar memory-toolbar">
-              <label className="search-input memory-search">
-                <Search size={16} />
-                <input
-                  aria-label="搜索记忆"
-                  placeholder="搜索记忆…"
-                  value={memoryQuery}
-                  onChange={(event) => setMemoryQuery(event.target.value)}
-                />
-              </label>
-              <button
-                type="button"
-                className="button button-primary button-small"
-                onClick={() => setModal('memory')}
-              >
-                <Plus size={15} />
-                添加记忆
-              </button>
-            </div>
-            <div className="memory-grid">
-              {state.memories
-                .filter((memory) =>
-                  `${memory.title}${memory.content}`
-                    .toLowerCase()
-                    .includes(memoryQuery.toLowerCase()),
-                )
-                .map((memory) => (
-                  <article className="memory-card" key={memory.id}>
-                    <div className="card-topline">
-                      <Badge
-                        tone={
-                          memory.category === '偏好'
-                            ? 'purple'
-                            : memory.category === '习惯'
-                              ? 'green'
-                              : 'amber'
-                        }
-                      >
-                        {memory.category}
-                      </Badge>
-                      <IconButton
-                        icon={Trash2}
-                        label={`移除记忆 ${memory.title}`}
-                        onClick={() => {
-                          update((current) => ({
-                            ...current,
-                            memories: current.memories.filter((item) => item.id !== memory.id),
-                          }));
-                          notify('已从浏览器演示数据中移除。');
-                        }}
-                      />
-                    </div>
-                    <h3>{memory.title}</h3>
-                    <p>{memory.content}</p>
-                    <div className="memory-source">
-                      <Brain size={12} />
-                      本地演示记忆
-                    </div>
-                  </article>
-                ))}
-            </div>
-            {!state.memories.some((memory) =>
-              `${memory.title}${memory.content}`.toLowerCase().includes(memoryQuery.toLowerCase()),
-            ) && (
-              <div className="empty-list">
-                <Brain size={28} />
-                <h3>没有找到这条记忆</h3>
-                <p>换个关键词，或添加一条新的本地记忆。</p>
+          )}
+          {tab === 'memory' && (
+            <>
+              <div className="subtle-notice">
+                <FileText size={14} />
+                真实文件，发送时按「系统提示词 → 人设 → 记忆 → 历史」注入（全局在前、项目在后）。
+                当前项目：{projectName}。只有注释的文件不注入，默认不预设性格。
               </div>
-            )}
-            <div className="subtle-notice">
-              <FileText size={14} />
-              记忆保存在当前浏览器中，不会自动发送给 AI 供应商。
-            </div>
-          </>
-        )}
-      </div>
-      {modal && (
-        <Modal
-          title={modal === 'task' ? '添加一件想做的事' : '留下一条值得记住的事'}
-          subtitle="仅保存到当前浏览器的演示数据。"
-          onClose={() => {
-            setModal(null);
-            setName('');
-            setContent('');
-          }}
-        >
-          <form onSubmit={addEntry}>
-            <label className="field-label" htmlFor="entry-title">
-              {modal === 'task' ? '任务名称' : '记忆标题'}
-            </label>
-            <input
-              id="entry-title"
-              className="text-input"
-              required
-              maxLength={80}
-              data-autofocus
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder="给它一个简单的名字"
-            />
-            <label className="field-label" htmlFor="entry-content">
-              {modal === 'task' ? '补充说明' : '记忆内容'}
-            </label>
-            <textarea
-              id="entry-content"
-              className="text-input form-textarea"
-              value={content}
-              onChange={(event) => setContent(event.target.value)}
-              maxLength={1000}
-              required={modal === 'memory'}
-              placeholder="可以慢慢说…"
-            />
-            <div className="modal-actions">
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => setModal(null)}
-              >
-                取消
-              </button>
-              <button className="button button-primary" type="submit">
-                保存到本地
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
-      {detail && (
-        <Modal title={detail.title} onClose={() => setDetail(null)}>
-          <p className="detail-text">{detail.text}</p>
-          <button
-            type="button"
-            className="button button-primary full-width"
-            onClick={() => setDetail(null)}
-          >
-            知道了
-          </button>
-        </Modal>
+              <div className="list-toolbar memory-toolbar">
+                <label className="search-input memory-search">
+                  <Search size={16} />
+                  <input
+                    aria-label="搜索记忆"
+                    placeholder="搜索人设与记忆文件…"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void search();
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="button button-secondary button-small"
+                  onClick={() => void search()}
+                >
+                  搜索
+                </button>
+              </div>
+              {results.length > 0 && (
+                <div className="task-list">
+                  {results.map((result, index) => (
+                    <article className="task-card" key={index}>
+                      <div className="task-content">
+                        <div className="task-title">
+                          <h3>
+                            {result.label} · {result.filename}:{result.line}
+                          </h3>
+                        </div>
+                        <p>{result.text}</p>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+              <div className="filter-pills" aria-label="人设记忆文件">
+                {files.map((file) => (
+                  <button
+                    type="button"
+                    key={`${file.scope}:${file.kind}`}
+                    className={selected === `${file.scope}:${file.kind}` ? 'active' : ''}
+                    onClick={() => {
+                      setSelected(`${file.scope}:${file.kind}`);
+                      setDirty(false);
+                      setDraft(file.content);
+                    }}
+                  >
+                    {file.label}
+                    {file.injectable ? ' · 生效中' : ''}
+                  </button>
+                ))}
+              </div>
+              {current && (
+                <div className="settings-card">
+                  <div className="setting-description">
+                    <h3>
+                      {current.label}（{current.filename}）
+                      <Badge tone={current.injectable ? 'green' : 'gray'}>
+                        {current.injectable ? '发送时注入' : '空白不注入'}
+                      </Badge>
+                    </h3>
+                    <p>
+                      {current.path} · {current.bytes} 字节 · 更新于{' '}
+                      {new Date(current.updatedAt).toLocaleString()}
+                    </p>
+                  </div>
+                  <textarea
+                    aria-label={`编辑${current.label}`}
+                    className="text-input form-textarea persona-editor"
+                    value={draft}
+                    onChange={(event) => {
+                      setDraft(event.target.value);
+                      setDirty(true);
+                    }}
+                    rows={14}
+                  />
+                  <div className="modal-actions">
+                    <button
+                      type="button"
+                      className="button button-primary"
+                      disabled={!dirty || saving}
+                      onClick={() => void save()}
+                    >
+                      <Save size={15} />
+                      {saving ? '保存中…' : '保存'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
       )}
     </div>
   );
-}
-function SparklesIcon() {
-  return <Activity size={21} />;
 }

@@ -387,6 +387,9 @@ export async function createApp(options = {}) {
     });
   const serveStatic = staticHandler(staticDirectory);
   const approvals = new ApprovalRegistry();
+  const bootAt = Date.now();
+  // In-flight generations for the status page 任务 tab (real data).
+  const activeGenerations = new Map();
   const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
   // Model history from stored messages: receipts and failed replies
@@ -428,6 +431,17 @@ export async function createApp(options = {}) {
     return history;
   };
 
+  // Persona/memory injection: system prompt -> SOUL -> MEMORY -> history.
+  const withPersonaContext = async (conversationId, history) => {
+    try {
+      const { conversation } = await chatStore.getConversation(conversationId);
+      const context = await capabilities.personaMemory.contextMessages(conversation.projectId);
+      return context.length ? [...context, ...history] : history;
+    } catch {
+      return history;
+    }
+  };
+
   // Shared SSE model reply for a fresh send and for regenerate/retry
   // (which persists as a new version of the same assistant message).
   // persist({ text, status, toolSteps, note }) stores the reply and
@@ -462,6 +476,13 @@ export async function createApp(options = {}) {
         response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
     sendEvent('saved', { conversation: initialConversation, replayed });
+    const generationId = randomUUID();
+    activeGenerations.set(generationId, {
+      id: generationId,
+      conversationId,
+      model: model ?? null,
+      startedAt: new Date().toISOString(),
+    });
     const controller = new AbortController();
     let partial = '';
     let finished = false;
@@ -480,7 +501,7 @@ export async function createApp(options = {}) {
         capabilities,
         approvals,
         conversationId,
-        history,
+        history: await withPersonaContext(conversationId, history),
         model,
         toolsEnabled,
         permissionMode,
@@ -580,6 +601,7 @@ export async function createApp(options = {}) {
         sendEvent('error', { modelError, stopped });
       }
     } finally {
+      activeGenerations.delete(generationId);
       clearInterval(heartbeat);
       if (!response.destroyed && !response.writableEnded) response.end();
     }
@@ -746,6 +768,73 @@ export async function createApp(options = {}) {
               tz: parameters.get('tz') ?? 'UTC',
             }),
           );
+        } else if (pathname === '/api/status') {
+          allowMethod(request, response, ['GET']);
+          const projectId =
+            new URL(request.url, origin).searchParams.get('projectId') ?? ROOT_PROJECT_ID;
+          const settings = await capabilities.getToolSettings();
+          const catalog = await capabilities.toolCatalog();
+          const byKind = {};
+          for (const tool of catalog) {
+            byKind[tool.kind] ??= { total: 0, enabled: 0 };
+            byKind[tool.kind].total += 1;
+            if (tool.enabled) byKind[tool.kind].enabled += 1;
+          }
+          sendJson(response, 200, {
+            tasks: {
+              active: [...activeGenerations.values()],
+              logs: await capabilities.listToolLogs(50),
+              scheduled: [],
+              scheduledNote: '定时任务尚未接入：当前没有调度器，不会后台自动运行。',
+            },
+            permissions: {
+              permissionMode: settings.permissionMode,
+              inferenceChannel: settings.inferenceChannel,
+              toolRoundLimit: settings.toolRoundLimit,
+              toolsByKind: byKind,
+              toolsTotal: catalog.length,
+              toolsEnabled: catalog.filter((tool) => tool.enabled).length,
+              dsha: settings.dsha,
+            },
+            device: {
+              platform: process.platform,
+              arch: process.arch,
+              node: process.version,
+              version: APP_VERSION,
+              uptimeSeconds: Math.floor((Date.now() - bootAt) / 1000),
+              rootDirectory: adapter.rootDirectory,
+              dataDirectory: adapter.dataDirectory ?? dataDirectory,
+              dsha: await capabilities.dshaStatus(false),
+            },
+            personaFiles: (await capabilities.personaMemory.list(projectId)).map(
+              ({ content, ...meta }) => meta,
+            ),
+          });
+        } else if (pathname === '/api/persona-memory') {
+          allowMethod(request, response, ['GET', 'PUT']);
+          if (request.method === 'GET') {
+            const params = new URL(request.url, origin).searchParams;
+            const projectId = params.get('projectId') ?? ROOT_PROJECT_ID;
+            const query = params.get('q');
+            sendJson(
+              response,
+              200,
+              query
+                ? { results: await capabilities.personaMemory.search(query, projectId) }
+                : { files: await capabilities.personaMemory.list(projectId) },
+            );
+          } else {
+            requireMutationHeaders(request);
+            const payload = await readJson(request, 256 * 1024);
+            fields(payload, ['scope', 'kind', 'projectId', 'content'], '人设记忆保存请求');
+            const file = await capabilities.personaMemory.write(
+              payload.scope,
+              payload.kind,
+              payload.projectId ?? ROOT_PROJECT_ID,
+              payload.content,
+            );
+            sendJson(response, 200, { file });
+          }
         } else if (pathname === '/api/capabilities') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await capabilities.catalog(conversationId()));
@@ -1212,7 +1301,7 @@ export async function createApp(options = {}) {
                       ? 'gateway'
                       : 'direct',
                   ...(selectedModel ? { model: selectedModel } : {}),
-                  messages: history,
+                  messages: await withPersonaContext(id, history),
                 });
                 const result = await chatStore.appendAssistantMessage(id, {
                   text: reply.content,
@@ -1258,7 +1347,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

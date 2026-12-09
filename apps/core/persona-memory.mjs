@@ -1,0 +1,295 @@
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, realpath, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { AppError } from '../server/errors.mjs';
+
+// Persona + memory files, Muse-style: plain Markdown the user owns.
+// Global files live in the data directory; project files live in the
+// project directory (root project = workspace root). Injection order on
+// every send: system prompt -> persona (SOUL) -> memory -> history,
+// global before project within each layer. Templates are comment-only,
+// so a fresh install injects nothing and presets no personality.
+
+export const PERSONA_FILE_MAX_BYTES = 64 * 1024;
+export const INJECT_SECTION_MAX_CHARS = 8_000;
+export const INJECT_TOTAL_MAX_CHARS = 24_000;
+
+export const PERSONA_FILES = [
+  { scope: 'global', kind: 'system', filename: 'SYSTEM.md', label: '全局系统提示词' },
+  { scope: 'project', kind: 'system', filename: 'SYSTEM.md', label: '项目系统提示词' },
+  { scope: 'global', kind: 'soul', filename: 'SOUL.md', label: '全局人设' },
+  { scope: 'project', kind: 'soul', filename: 'SOUL.md', label: '项目人设' },
+  { scope: 'global', kind: 'memory', filename: 'MEMORY.md', label: '全局记忆' },
+  { scope: 'project', kind: 'memory', filename: 'MEMORY.md', label: '项目记忆' },
+];
+
+const TEMPLATES = {
+  system: `<!-- 系统提示词：写在这里的内容会在每次发送时作为 system 注入，
+     排在人设与记忆之前。留空（只有注释）则不注入。 -->
+`,
+  soul: `<!-- 人设（SOUL）：写助手的名字、性格、说话风格与边界。
+     每次发送时作为 system 注入，排在系统提示词之后、记忆之前。
+     默认空白，不预设性格；删掉注释写正文即可生效。 -->
+`,
+  memory: `<!-- 记忆（MEMORY）：写值得长期记住的事实、偏好与约定。
+     每次发送时作为 system 注入，排在人设之后、对话历史之前。
+     助手可用 memory_append 工具往这里追加（写入需按授权档位审批）。 -->
+`,
+};
+
+const failure = (status, code, message) =>
+  new AppError(status, code, message, { knownFailure: true });
+
+const stripComments = (text) => text.replace(/<!--[\s\S]*?-->/g, '').trim();
+
+export class PersonaMemoryStore {
+  #dataDirectory;
+  #resolveProjectDirectory;
+
+  constructor({ dataDirectory, resolveProjectDirectory }) {
+    this.#dataDirectory = dataDirectory;
+    this.#resolveProjectDirectory = resolveProjectDirectory;
+  }
+
+  async #directoryFor(scope, projectId) {
+    if (scope === 'global') return this.#dataDirectory;
+    const directory = await this.#resolveProjectDirectory(projectId);
+    if (typeof directory !== 'string' || !directory)
+      throw failure(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前项目目录不存在。');
+    return directory;
+  }
+
+  #spec(scope, kind) {
+    const spec = PERSONA_FILES.find((file) => file.scope === scope && file.kind === kind);
+    if (!spec) throw failure(400, 'INVALID_PERSONA_FILE', 'scope/kind 不是有效的人设记忆文件。');
+    return spec;
+  }
+
+  async #pathFor(scope, kind, projectId) {
+    const spec = this.#spec(scope, kind);
+    const directory = await this.#directoryFor(scope, projectId);
+    return { spec, directory, file: path.join(directory, spec.filename) };
+  }
+
+  // Create the comment-only template when absent; never overwrite.
+  async #ensure(scope, kind, projectId) {
+    const { spec, directory, file } = await this.#pathFor(scope, kind, projectId);
+    await mkdir(directory, { recursive: true });
+    try {
+      await writeFile(file, TEMPLATES[kind], { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    return { spec, file };
+  }
+
+  async read(scope, kind, projectId) {
+    const { spec, file } = await this.#ensure(scope, kind, projectId);
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink())
+      throw failure(400, 'PERSONA_FILE_INVALID', `${spec.filename} 不是普通文件。`);
+    if (stat.size > PERSONA_FILE_MAX_BYTES)
+      throw failure(413, 'PERSONA_FILE_TOO_LARGE', `${spec.filename} 超过 64KB 上限。`);
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const content = await handle.readFile({ encoding: 'utf8' });
+      return {
+        scope,
+        kind,
+        filename: spec.filename,
+        label: spec.label,
+        path: file,
+        content,
+        bytes: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+        injectable: stripComments(content).length > 0,
+      };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async list(projectId) {
+    const files = [];
+    for (const spec of PERSONA_FILES) files.push(await this.read(spec.scope, spec.kind, projectId));
+    return files;
+  }
+
+  async write(scope, kind, projectId, content) {
+    if (typeof content !== 'string')
+      throw failure(400, 'INVALID_PERSONA_CONTENT', 'content 应为字符串。');
+    if (Buffer.byteLength(content, 'utf8') > PERSONA_FILE_MAX_BYTES)
+      throw failure(413, 'PERSONA_FILE_TOO_LARGE', '人设记忆文件上限 64KB。');
+    const { file } = await this.#ensure(scope, kind, projectId);
+    // Refuse to write through a symlink swapped in after ensure().
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink())
+      throw failure(400, 'PERSONA_FILE_INVALID', '目标不是普通文件，已拒绝写入。');
+    const temporary = `${file}.tmp-${randomUUID()}`;
+    await writeFile(temporary, content, { mode: 0o600 });
+    await rename(temporary, file);
+    return this.read(scope, kind, projectId);
+  }
+
+  async appendMemory(scope, projectId, text) {
+    if (typeof text !== 'string' || !text.trim())
+      throw failure(400, 'INVALID_MEMORY_TEXT', 'text 应为非空字符串。');
+    const current = await this.read(scope, 'memory', projectId);
+    const base = stripComments(current.content) ? current.content.replace(/\s+$/, '') : '';
+    const next = `${base ? `${base}\n` : ''}- ${text.trim()}\n`;
+    return this.write(scope, 'memory', projectId, next);
+  }
+
+  async search(query, projectId) {
+    const needle = String(query ?? '')
+      .trim()
+      .toLowerCase();
+    if (!needle) return [];
+    const results = [];
+    for (const file of await this.list(projectId)) {
+      file.content.split('\n').forEach((line, index) => {
+        if (line.toLowerCase().includes(needle) && results.length < 100)
+          results.push({
+            scope: file.scope,
+            kind: file.kind,
+            filename: file.filename,
+            label: file.label,
+            line: index + 1,
+            text: line.trim().slice(0, 300),
+          });
+      });
+    }
+    return results;
+  }
+
+  /**
+   * System messages to prepend to history, in contract order:
+   * system prompt -> persona -> memory (global before project).
+   * Comment-only templates inject nothing. Length-capped per section
+   * and in total so a huge file cannot blow up the request.
+   */
+  async contextMessages(projectId) {
+    const messages = [];
+    let total = 0;
+    for (const spec of PERSONA_FILES) {
+      let file;
+      try {
+        file = await this.read(spec.scope, spec.kind, projectId);
+      } catch {
+        continue; // a missing project directory must not break chat
+      }
+      let body = stripComments(file.content);
+      if (!body) continue;
+      if (body.length > INJECT_SECTION_MAX_CHARS)
+        body = `${body.slice(0, INJECT_SECTION_MAX_CHARS)}\n[${spec.label}过长，注入已截断]`;
+      if (total + body.length > INJECT_TOTAL_MAX_CHARS) {
+        const room = INJECT_TOTAL_MAX_CHARS - total;
+        if (room <= 0) break;
+        body = `${body.slice(0, room)}\n[人设记忆注入总量已达上限，后续已截断]`;
+      }
+      total += body.length;
+      messages.push({
+        role: 'system',
+        content: `[${spec.label} · ${spec.filename}]\n${body}`,
+      });
+    }
+    return messages;
+  }
+}
+
+/**
+ * Memory tools for the agent loop. Deliberately separate from the
+ * workspace file tools: the model can only touch MEMORY.md (global or
+ * current project), never SYSTEM/SOUL and never arbitrary data-dir
+ * files. Reads are read-risk; writes are write-risk so the permission
+ * tiers gate them like file_write.
+ */
+export function memoryToolDefinitions(store) {
+  const scopeProperty = {
+    type: 'string',
+    enum: ['global', 'project'],
+    description: 'global=全局记忆，project=当前项目记忆，默认 project',
+  };
+  const scopeOf = (args) => (args.scope === 'global' ? 'global' : 'project');
+  return [
+    {
+      id: 'memory.read',
+      name: 'memory_read',
+      description:
+        '读取记忆文件 MEMORY.md（全局或当前项目）。记忆已随每次发送注入，内容可能已在上下文中。',
+      sideEffects: 'none',
+      risk: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: { scope: scopeProperty },
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const file = await store.read(scopeOf(args), 'memory', context.projectId);
+        return { scope: file.scope, filename: file.filename, content: file.content };
+      },
+    },
+    {
+      id: 'memory.search',
+      name: 'memory_search',
+      description: '在人设与记忆文件中按关键词搜索，返回命中的行。',
+      sideEffects: 'none',
+      risk: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: { query: { type: 'string', minLength: 1, maxLength: 200 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        return { results: await store.search(args.query, context.projectId) };
+      },
+    },
+    {
+      id: 'memory.append',
+      name: 'memory_append',
+      description:
+        '往记忆文件 MEMORY.md 追加一条长期记忆（全局或当前项目）。只记值得长期保留的事实、偏好与约定。',
+      sideEffects: 'unknown',
+      risk: 'write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', minLength: 1, maxLength: 2000 },
+          scope: scopeProperty,
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const file = await store.appendMemory(scopeOf(args), context.projectId, args.text);
+        return { scope: file.scope, filename: file.filename, bytes: file.bytes, appended: true };
+      },
+    },
+    {
+      id: 'memory.write',
+      name: 'memory_write',
+      description: '整体重写记忆文件 MEMORY.md（全局或当前项目），会覆盖原有内容，慎用。',
+      sideEffects: 'unknown',
+      risk: 'write',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', maxLength: PERSONA_FILE_MAX_BYTES },
+          scope: scopeProperty,
+        },
+        required: ['content'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const file = await store.write(scopeOf(args), 'memory', context.projectId, args.content);
+        return { scope: file.scope, filename: file.filename, bytes: file.bytes, written: true };
+      },
+    },
+  ];
+}

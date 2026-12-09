@@ -202,6 +202,30 @@ globalThis.fetch = async (input, options) => {
     });
   if (path.startsWith('/api/model-gateway'))
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
+  if (path === '/api/about' && method === 'GET')
+    return json({
+      app: { name: 'M-Aigent', version: '0.1.0' },
+      magpie: {
+        version: '0.1.4989-maigent.1',
+        built: true,
+        sourceCommit: '3964cda07f0c29973e19d9f7984f4ce0d996222f',
+        pinnedVersion: '0.1.4989-maigent.1',
+        goVersion: 'go1.26.8',
+        target: 'linux-amd64',
+      },
+      node: 'v24.22.1',
+      platform: 'linux/x64',
+      projectDirectory: '/root/M-Aigent',
+      dataDirectory: '/root/.data',
+      busy: null,
+    });
+  if (path === '/api/about/check-app-update' && method === 'POST')
+    return json({
+      kind: 'not-git',
+      updateAvailable: false,
+      message:
+        '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
+    });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   if (path.startsWith('/api/projects/operations/')) {
     inspectCount++;
@@ -1369,4 +1393,16 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   await start();
   const restored = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((restored as HTMLSelectElement).value, 'fake/fake-model-2');
+});
+
+test('设置关于区显示版本，检查更新给出非 git 提示', async () => {
+  const user = await start();
+  await navigate(user, '设置');
+  assert.ok(await screen.findByRole('heading', { name: '关于与更新', exact: true }));
+  assert.ok(await screen.findByText('0.1.4989-maigent.1', { exact: true }));
+  assert.ok(screen.getByText('3964cda07f0c', { exact: true }));
+  assert.ok(screen.getByText('v24.22.1', { exact: true }));
+  await user.click(screen.getByRole('button', { name: /检查更新/ }));
+  assert.ok((await screen.findAllByText(/不是 git 仓库/)).length >= 1);
+  assert.ok(screen.getByRole('button', { name: /重建并更新 Magpie/ }));
 });

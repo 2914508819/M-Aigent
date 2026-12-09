@@ -4210,3 +4210,33 @@ select {
   color: var(--purple-text);
   white-space: nowrap;
 }
+
+/* About & updates (settings) */
+.about-row {
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+.about-value {
+  font-size: 10px;
+  color: var(--secondary);
+  text-align: right;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.about-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.about-result {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px) {
+  .about-actions {
+    justify-content: flex-start;
+  }
+  .about-value {
+    text-align: left;
+  }
+}

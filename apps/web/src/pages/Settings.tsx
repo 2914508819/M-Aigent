@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Check,
   Download,
@@ -8,6 +8,8 @@ import {
   Monitor,
   Palette,
   RotateCcw,
+  Info,
+  RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
@@ -16,6 +18,175 @@ import { Badge, Modal, Switch } from '../components';
 import type { Settings, Theme, UpdateWorkspace, WorkspaceState } from '../domain/types';
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
+
+interface AboutInfo {
+  app: { name: string; version: string };
+  magpie: {
+    version: string;
+    built: boolean;
+    sourceCommit: string | null;
+    pinnedVersion: string | null;
+    goVersion: string | null;
+    target: string;
+  };
+  node: string;
+  platform: string;
+  projectDirectory: string;
+  dataDirectory: string;
+  busy: string | null;
+}
+interface UpdateResult {
+  kind: string;
+  message: string;
+  updateAvailable?: boolean;
+  updated?: boolean;
+  output?: string;
+  info?: AboutInfo;
+}
+
+async function aboutRequest<T>(path: string, method: 'GET' | 'POST'): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    cache: 'no-store',
+    headers:
+      method === 'POST' ? { 'Content-Type': 'application/json', 'X-M-Aigent': '1' } : undefined,
+    body: method === 'POST' ? '{}' : undefined,
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || '请求失败，请确认服务已启动。');
+  return result as T;
+}
+
+function AboutSection({ notify }: { notify: (text: string) => void }) {
+  const [info, setInfo] = useState<AboutInfo | null>(null);
+  const [busy, setBusy] = useState('');
+  const [result, setResult] = useState<UpdateResult | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    aboutRequest<AboutInfo>('/api/about', 'GET')
+      .then((value) => {
+        if (!cancelled) setInfo(value);
+      })
+      .catch((failure) => {
+        if (!cancelled) setError(failure instanceof Error ? failure.message : '版本信息读取失败。');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  async function run(action: string, path: string) {
+    setBusy(action);
+    setError('');
+    try {
+      const value = await aboutRequest<UpdateResult>(path, 'POST');
+      setResult(value);
+      if (value.info) setInfo(value.info);
+      notify(value.message);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '操作失败。');
+    } finally {
+      setBusy('');
+    }
+  }
+  const rows: Array<[string, string]> = info
+    ? [
+        ['M-Aigent 版本', info.app.version],
+        [
+          '内嵌 Magpie 版本',
+          info.magpie.built ? info.magpie.version : `${info.magpie.version}（尚未构建）`,
+        ],
+        ['Magpie 固定源码提交', info.magpie.sourceCommit?.slice(0, 12) ?? '未知'],
+        ['Magpie 构建 Go 版本', info.magpie.goVersion ?? '未知'],
+        ['Node 版本', info.node],
+        ['运行平台', info.platform],
+        ['项目目录', info.projectDirectory],
+        ['数据目录', info.dataDirectory],
+      ]
+    : [];
+  return (
+    <section className="settings-section">
+      <div className="settings-section-heading">
+        <span>
+          <Info size={19} />
+        </span>
+        <div>
+          <h2>关于与更新</h2>
+        </div>
+        {info && <Badge>v{info.app.version}</Badge>}
+      </div>
+      <div className="settings-card">
+        {rows.map(([label, value]) => (
+          <div className="setting-row about-row" key={label}>
+            <div className="setting-description">
+              <h3>{label}</h3>
+            </div>
+            <span className="about-value monospace">{value}</span>
+          </div>
+        ))}
+        {!info && !error && (
+          <div className="setting-row">
+            <div className="setting-description">
+              <p>正在读取版本信息…</p>
+            </div>
+          </div>
+        )}
+        <div className="setting-row">
+          <div className="setting-description">
+            <h3>M-Aigent 更新</h3>
+            <p>
+              git 仓库安装可检查并拉取最新提交，更新后重启服务生效；解压包安装请到仓库拉取最新包。
+            </p>
+          </div>
+          <div className="about-actions">
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              disabled={Boolean(busy)}
+              onClick={() => void run('check', '/api/about/check-app-update')}
+            >
+              <RefreshCw size={14} />
+              {busy === 'check' ? '正在检查…' : '检查更新'}
+            </button>
+            {result?.updateAvailable && (
+              <button
+                type="button"
+                className="button button-primary button-small"
+                disabled={Boolean(busy)}
+                onClick={() => void run('app', '/api/about/update-app')}
+              >
+                {busy === 'app' ? '正在更新…' : '立即更新 M-Aigent'}
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="setting-row">
+          <div className="setting-description">
+            <h3>内嵌 Magpie 更新</h3>
+            <p>
+              内嵌版不在 Magpie 界面里自更新。这里会按固定源码重建 Magpie
+              二进制并重启它，需要本机有固定版 Go 工具链。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="button button-secondary button-small"
+            disabled={Boolean(busy)}
+            onClick={() => void run('magpie', '/api/about/update-magpie')}
+          >
+            <RefreshCw size={14} />
+            {busy === 'magpie' ? '正在构建 Magpie…' : '重建并更新 Magpie'}
+          </button>
+        </div>
+        {(result || error) && (
+          <div className="platform-note about-result" role="status">
+            <span>{error || result?.message}</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
 
 export function SettingsPage({
   state,
@@ -238,6 +409,7 @@ export function SettingsPage({
           </div>
         </div>
       </section>
+      <AboutSection notify={notify} />
       <div className="settings-footer">
         <span className="footer-wordmark">
           M·Aigent <Badge>UI 0.1</Badge>

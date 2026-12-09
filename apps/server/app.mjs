@@ -11,6 +11,7 @@ import { EmbeddedMagpieManagement } from './magpie-management.mjs';
 import { MagpieAdapter } from './magpie-adapter.mjs';
 import { AppError } from './errors.mjs';
 import { ChatStore } from './chat-store.mjs';
+import { createAboutService } from './about-update.mjs';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
@@ -329,6 +330,16 @@ export async function createApp(options = {}) {
     ]);
     throw error;
   }
+  const aboutService =
+    options.aboutService ??
+    createAboutService({
+      projectDirectory: repositoryDirectory,
+      dataDirectory: adapter.dataDirectory ?? dataDirectory,
+      magpieStop:
+        typeof modelGateway.disconnect === 'function' ? () => modelGateway.disconnect() : undefined,
+      magpieStart:
+        typeof modelGateway.connect === 'function' ? () => modelGateway.connect({}) : undefined,
+    });
   const serveStatic = staticHandler(staticDirectory);
   const app = http.createServer(
     { requestTimeout: 300_000, headersTimeout: 15_000 },
@@ -366,6 +377,25 @@ export async function createApp(options = {}) {
             rootDirectory: adapter.rootDirectory,
             version: '0.1.0',
           });
+        } else if (pathname === '/api/about') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, await aboutService.info());
+        } else if (
+          pathname === '/api/about/check-app-update' ||
+          pathname === '/api/about/update-app' ||
+          pathname === '/api/about/update-magpie'
+        ) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, []);
+          const action =
+            pathname === '/api/about/check-app-update'
+              ? 'checkAppUpdate'
+              : pathname === '/api/about/update-app'
+                ? 'updateApp'
+                : 'updateMagpie';
+          sendJson(response, 200, await aboutService[action]());
         } else if (pathname === '/api/model-gateway') {
           allowMethod(request, response, ['GET']);
           gatewayQuery(request, origin);
@@ -595,7 +625,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|mcp|model-gateway|health|capabilities|bridges|skills|workspace)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|mcp|model-gateway|health|capabilities|bridges|skills|workspace|about)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

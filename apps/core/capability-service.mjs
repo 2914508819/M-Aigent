@@ -284,10 +284,12 @@ export async function createCapabilityService(options) {
     resolveContext,
     resolveProjectDirectory,
     agentConfig: {
+      // Explicit constructor override (tests/internal); null means the
+      // persisted toolRoundLimit setting decides (default 50).
       maxSteps:
         Number.isSafeInteger(options.maxToolSteps) && options.maxToolSteps > 0
-          ? Math.min(options.maxToolSteps, 50)
-          : 10,
+          ? options.maxToolSteps
+          : null,
       approvalTimeoutMs:
         Number.isSafeInteger(options.approvalTimeoutMs) && options.approvalTimeoutMs > 0
           ? Math.min(options.approvalTimeoutMs, 600_000)
@@ -327,6 +329,7 @@ export async function createCapabilityService(options) {
         permissionMode: settings.permissionMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,
         inferenceChannel: settings.inferenceChannel ?? 'direct',
+        toolRoundLimit: settings.toolRoundLimit === undefined ? 50 : settings.toolRoundLimit,
         agentLoopConnected: true,
       };
     },

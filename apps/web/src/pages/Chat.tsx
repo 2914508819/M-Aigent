@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
+import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   Ban,
   Check,
@@ -55,6 +56,7 @@ import {
   storePermissionMode,
   updateToolSettings,
 } from '../tools-runtime';
+import { splitStreamingBlocks } from '../stream-smoother';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
@@ -393,6 +395,48 @@ export function HistorySegments({
   return <>{nodes}</>;
 }
 
+/** One finished streaming block: rendered as Markdown once and memoized
+ * by content, so later characters never re-parse or re-layout it. */
+const StableStreamBlock = memo(function StableStreamBlock({
+  text,
+  conversationId,
+}: {
+  text: string;
+  conversationId: string;
+}) {
+  return (
+    <Suspense fallback={<p className="streaming-plain">{text}</p>}>
+      <MarkdownMessage text={text} conversationId={conversationId} />
+    </Suspense>
+  );
+});
+
+/** Streaming reply text: finished blocks are stable Markdown, only the
+ * in-progress tail is plain text. Code/table tails use monospace pre
+ * blocks with row-like line height so converting to the real code
+ * block/table at completion does not jump. */
+export function StreamingText({ text, conversationId }: { text: string; conversationId: string }) {
+  const { stable, tail } = splitStreamingBlocks(text);
+  const tailClass = /^\s*(```|~~~)/.test(tail)
+    ? 'streaming-code'
+    : /^\s*\|/.test(tail)
+      ? 'streaming-table'
+      : 'streaming-plain';
+  return (
+    <div className="streaming-text" data-streaming="text">
+      {stable.map((block, index) => (
+        <StableStreamBlock key={index} text={block} conversationId={conversationId} />
+      ))}
+      {tail &&
+        (tailClass === 'streaming-plain' ? (
+          <p className={tailClass}>{tail}</p>
+        ) : (
+          <pre className={tailClass}>{tail}</pre>
+        ))}
+    </div>
+  );
+}
+
 export function ChatPage({
   project,
   conversation,
@@ -543,10 +587,35 @@ export function ChatPage({
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const messageEnd = useRef<HTMLDivElement>(null);
+  const scrollBody = useRef<HTMLDivElement>(null);
+  // Stick-to-bottom only while the user is at (or near) the bottom.
+  // Scrolling up during output releases the pin immediately and shows
+  // a jump-to-bottom button instead of dragging the view back down.
+  const pinnedToBottom = useRef(true);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
+    const body = scrollBody.current;
+    if (!body) return;
+    if (behavior === 'smooth' && typeof body.scrollTo === 'function')
+      body.scrollTo({ top: body.scrollHeight, behavior });
+    else body.scrollTop = body.scrollHeight;
+  };
+  const onScrollBody = () => {
+    const body = scrollBody.current;
+    if (!body) return;
+    const distance = body.scrollHeight - body.scrollTop - body.clientHeight;
+    const pinned = distance <= 32;
+    pinnedToBottom.current = pinned;
+    setShowJumpToBottom(!pinned);
+  };
   useEffect(() => {
     setDraft('');
     setAttachments([]);
     setOpenStat(null);
+    pinnedToBottom.current = true;
+    setShowJumpToBottom(false);
+    scrollToBottom();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversation.id]);
   useEffect(() => {
     if (!openStat) return;
@@ -556,11 +625,17 @@ export function ChatPage({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [openStat]);
+  // Follow new output only while pinned. Instant scrollTop (not smooth
+  // scrollIntoView) so per-frame character growth stays glued without
+  // animation lag, and the messages bottom padding stays visible as
+  // the constant gap above the composer.
   useEffect(() => {
-    messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (pinnedToBottom.current) scrollToBottom();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     conversation.messages.length,
     streaming?.text,
+    streaming?.reasoning,
     streaming?.toolSteps?.length,
     streaming?.approvals?.length,
     streaming?.timeline?.length,
@@ -592,6 +667,8 @@ export function ChatPage({
   }
   async function send(event?: FormEvent) {
     event?.preventDefault();
+    pinnedToBottom.current = true;
+    setShowJumpToBottom(false);
     if (
       await deliver(
         draft,
@@ -675,7 +752,7 @@ export function ChatPage({
   return (
     <div className="chat-layout">
       <section className="conversation-panel" aria-label="项目对话">
-        <div className="conversation-body has-messages">
+        <div className="conversation-body has-messages" ref={scrollBody} onScroll={onScrollBody}>
           <div className="messages" aria-live="polite">
             {isRoot && conversation.messages.length === 0 && (
               <div className="chat-empty">
@@ -1000,13 +1077,11 @@ export function ChatPage({
                         );
                       } else if (item.text) {
                         nodes.push(
-                          <p
+                          <StreamingText
                             key={`text-${index}`}
-                            className="streaming-plain"
-                            data-streaming="text"
-                          >
-                            {item.text}
-                          </p>,
+                            text={item.text}
+                            conversationId={conversation.id}
+                          />,
                         );
                       }
                     });
@@ -1019,6 +1094,21 @@ export function ChatPage({
             <div ref={messageEnd} />
           </div>
         </div>
+        {showJumpToBottom && (
+          <button
+            type="button"
+            className="jump-to-bottom"
+            aria-label="回到底部"
+            onClick={() => {
+              pinnedToBottom.current = true;
+              setShowJumpToBottom(false);
+              scrollToBottom('smooth');
+            }}
+          >
+            <ArrowDown size={14} aria-hidden="true" />
+            回到底部
+          </button>
+        )}
         <div className="composer-area">
           <form
             className="composer"

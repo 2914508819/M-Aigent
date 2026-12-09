@@ -196,6 +196,27 @@ function addUsage(total, usage) {
 
 const stoppedError = () => new AppError(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
 
+// Anti-runaway detection (the real guard when the round limit is high or
+// unlimited): the same tool with identical arguments executed
+// REPEAT_STOP_STREAK times in a row, or FAILURE_STOP_STREAK consecutive
+// failed/timed-out/denied calls, ends the loop with an explanation
+// instead of burning rounds. A system hint goes to the model earlier so
+// it can change approach before the stop.
+const REPEAT_WARN_STREAK = 2;
+const REPEAT_STOP_STREAK = 3;
+const FAILURE_WARN_STREAK = 3;
+const FAILURE_STOP_STREAK = 5;
+
+function canonicalArguments(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalArguments).join(',')}]`;
+  if (value && typeof value === 'object')
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalArguments(value[key])}`)
+      .join(',')}}`;
+  return JSON.stringify(value) ?? 'null';
+}
+
 /**
  * Run one user turn. Returns { content, model, usage, toolSteps, toolMs,
  * toolStepDetails, toolsFallback }. On failure the thrown error carries
@@ -231,6 +252,14 @@ export async function runAgentLoop({
   const enabled = permission !== 'off';
   const inferenceChannel = settings.inferenceChannel === 'gateway' ? 'gateway' : 'direct';
   const { maxSteps, approvalTimeoutMs } = capabilities.agentConfig;
+  // Round limit: explicit constructor override wins (tests/internal),
+  // otherwise the persisted setting (10/25/50/100, null = unlimited).
+  const maxRounds =
+    Number.isSafeInteger(maxSteps) && maxSteps > 0
+      ? maxSteps
+      : [10, 25, 50, 100, null].includes(settings.toolRoundLimit)
+        ? settings.toolRoundLimit
+        : 50;
 
   let catalog = [];
   const byModelName = new Map();
@@ -258,6 +287,13 @@ export async function runAgentLoop({
   const toolStepDetails = [];
   let toolsFallback = false;
   let mediaFallback = false;
+  // Anti-runaway streaks, updated in executeCall's finish().
+  let lastCallSignature = null;
+  let repeatStreak = 0;
+  let failureStreak = 0;
+  let repeatWarned = false;
+  let failureWarned = false;
+  let wrapUpHinted = false;
   // Ordered reply segments: consecutive deltas merge into one text
   // segment; a tool call or approval request starts a new segment, so
   // later text lands after it, exactly as it occurred.
@@ -414,6 +450,7 @@ export async function runAgentLoop({
       parseError = '工具参数不是有效的 JSON 对象。';
     }
     const summary = argumentsSummary(args);
+    const callSignature = `${displayName}\n${parseError ? String(call.arguments ?? '') : canonicalArguments(args)}`;
     const risk = tool?.risk ?? 'execute';
     const startedAt = Date.now();
     // The tool segment is placed when the call is announced; the
@@ -442,6 +479,16 @@ export async function runAgentLoop({
       });
     };
     const finish = async (status, output, detailSummary) => {
+      if (callSignature === lastCallSignature) repeatStreak += 1;
+      else {
+        lastCallSignature = callSignature;
+        repeatStreak = 1;
+        repeatWarned = false;
+      }
+      if (status === 'succeeded') {
+        failureStreak = 0;
+        failureWarned = false;
+      } else failureStreak += 1;
       const durationMs = Date.now() - startedAt;
       toolSteps += 1;
       toolMs += durationMs;
@@ -647,16 +694,25 @@ export async function runAgentLoop({
   }
 
   try {
-    // maxSteps bounds tool-execution rounds; one extra model round is
-    // allowed afterwards so the model can answer from the last outputs.
-    for (let step = 1; step <= maxSteps + 1; step += 1) {
+    // maxRounds bounds tool-execution rounds (null = unlimited); one
+    // extra model round is allowed afterwards so the model can answer
+    // from the last outputs. Repeat/failure streaks stop runaway loops
+    // well before any numeric cap.
+    for (let step = 1; ; step += 1) {
       if (signal?.aborted) throw stoppedError();
+      if (!wrapUpHinted && maxRounds !== null && maxRounds - (step - 1) <= 3 && step > 1) {
+        wrapUpHinted = true;
+        messages.push({
+          role: 'system',
+          content: `工具调用轮次接近上限（上限 ${maxRounds} 轮，还剩 ${Math.max(maxRounds - (step - 1), 0)} 轮）。请尽快收尾：优先用已有结果直接回答，不要再做可有可无的调用。`,
+        });
+      }
       const reply = await callModel();
       const calls = Array.isArray(reply.toolCalls) ? reply.toolCalls : [];
       if (!calls.length || toolsFallback) break;
-      if (step > maxSteps) {
+      if (maxRounds !== null && step > maxRounds) {
         emitDelta(
-          `${content && !content.endsWith('\n') ? '\n\n' : ''}[已达到工具调用步数上限（${maxSteps} 步），已停止继续调用工具。]`,
+          `${content && !content.endsWith('\n') ? '\n\n' : ''}[已达到工具调用轮次上限（${maxRounds} 轮），已停止继续调用工具。]`,
         );
         break;
       }
@@ -670,6 +726,33 @@ export async function runAgentLoop({
         })),
       });
       for (const call of calls) messages.push(await executeCall(call));
+      if (repeatStreak >= REPEAT_STOP_STREAK) {
+        emitDelta(
+          `${content && !content.endsWith('\n') ? '\n\n' : ''}[检测到同一工具以相同参数连续调用 ${repeatStreak} 次，疑似循环，已停止继续调用工具。]`,
+        );
+        break;
+      }
+      if (failureStreak >= FAILURE_STOP_STREAK) {
+        emitDelta(
+          `${content && !content.endsWith('\n') ? '\n\n' : ''}[工具连续失败 ${failureStreak} 次，已停止继续调用工具。请检查报错后换一种方式或直接说明。]`,
+        );
+        break;
+      }
+      if (repeatStreak >= REPEAT_WARN_STREAK && !repeatWarned) {
+        repeatWarned = true;
+        messages.push({
+          role: 'system',
+          content:
+            '你已用相同参数连续调用同一工具多次。不要再原样重试：换参数、换工具，或用已有结果直接回答；继续原样调用会被判定为循环并停止。',
+        });
+      }
+      if (failureStreak >= FAILURE_WARN_STREAK && !failureWarned) {
+        failureWarned = true;
+        messages.push({
+          role: 'system',
+          content: `工具已连续失败 ${failureStreak} 次。先看清报错原因再决定下一步，不要盲目重试；继续失败会被停止。`,
+        });
+      }
     }
   } catch (error) {
     error.partialContent = content;

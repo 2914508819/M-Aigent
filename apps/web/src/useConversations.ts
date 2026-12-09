@@ -33,6 +33,7 @@ import {
   type StreamHandlers,
 } from './conversation-runtime';
 import { decideToolApproval as decideToolApprovalRequest } from './tools-runtime';
+import { StreamSmoother } from './stream-smoother';
 
 // Live tool-loop state for one streaming reply: steps as they run,
 // approval cards awaiting a decision, and the pure-chat fallback note.
@@ -507,144 +508,152 @@ export function useConversations({
   );
 
   // Shared SSE handlers for a fresh send and for regenerate/retry.
-  const streamHandlers = useCallback(
-    (conversationId: string, signal: AbortSignal): StreamHandlers => ({
+  // Upstream deltas arrive in batches; a per-stream smoother queue
+  // releases them a few characters per animation frame so the reply
+  // types out continuously. Tool/approval/note events go through the
+  // same queue as barriers, preserving [approval] text [approval]
+  // order. Callers await smoother.finish() before applying the final
+  // conversation so the finished message does not jump in.
+  const streamHandlers = useCallback((conversationId: string, signal: AbortSignal) => {
+    const smoother = new StreamSmoother((kind, text) => {
+      if (!alive.current) return;
+      setStreaming((current) => {
+        const prior = current[conversationId] ?? emptyStreaming();
+        return {
+          ...current,
+          [conversationId]:
+            kind === 'reasoning'
+              ? { ...prior, reasoning: prior.reasoning + text }
+              : {
+                  ...prior,
+                  text: prior.text + text,
+                  timeline: appendTimelineText(prior.timeline ?? [], text),
+                },
+        };
+      });
+    });
+    const handlers: StreamHandlers = {
       signal,
-      onDelta: (text) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          return {
-            ...current,
-            [conversationId]: {
-              ...prior,
-              text: prior.text + text,
-              timeline: appendTimelineText(prior.timeline ?? [], text),
-            },
-          };
-        });
-      },
-      onReasoning: (text) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          return {
-            ...current,
-            [conversationId]: { ...prior, reasoning: prior.reasoning + text },
-          };
-        });
-      },
-      onToolCall: (event) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-          return {
-            ...current,
-            [conversationId]: {
-              ...prior,
-              toolSteps: exists
-                ? prior.toolSteps.map((step) =>
-                    step.callId === event.callId ? { ...step, status: event.status } : step,
-                  )
-                : [
-                    ...prior.toolSteps,
-                    {
-                      callId: event.callId,
-                      name: event.name,
-                      argumentsSummary: event.argumentsSummary ?? '',
-                      risk: event.risk ?? 'write',
-                      status: event.status,
-                    },
-                  ],
-              timeline: exists
-                ? (prior.timeline ?? [])
-                : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
-            },
-          };
-        });
-      },
-      onApprovalRequest: (event) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          if (prior.approvals.some((item) => item.approvalId === event.approvalId)) return current;
-          return {
-            ...current,
-            [conversationId]: {
-              ...prior,
-              approvals: [...prior.approvals, { ...event }],
-              timeline: [
-                ...(prior.timeline ?? []),
-                { kind: 'approval' as const, approvalId: event.approvalId },
-              ],
-            },
-          };
-        });
-      },
-      onToolResult: (event) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-          return {
-            ...current,
-            [conversationId]: {
-              ...prior,
-              toolSteps: exists
-                ? prior.toolSteps.map((step) =>
-                    step.callId === event.callId
-                      ? {
-                          ...step,
-                          status: event.status,
-                          durationMs: event.durationMs,
-                          summary: event.summary,
-                        }
-                      : step,
-                  )
-                : [
-                    ...prior.toolSteps,
-                    {
-                      callId: event.callId,
-                      name: event.name,
-                      argumentsSummary: '',
-                      risk: 'write' as const,
-                      status: event.status,
-                      durationMs: event.durationMs,
-                      summary: event.summary,
-                    },
-                  ],
-              timeline: exists
-                ? (prior.timeline ?? [])
-                : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
-            },
-          };
-        });
-      },
+      onDelta: (text) => smoother.pushText('text', text),
+      onReasoning: (text) => smoother.pushText('reasoning', text),
+      onToolCall: (event) =>
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                toolSteps: exists
+                  ? prior.toolSteps.map((step) =>
+                      step.callId === event.callId ? { ...step, status: event.status } : step,
+                    )
+                  : [
+                      ...prior.toolSteps,
+                      {
+                        callId: event.callId,
+                        name: event.name,
+                        argumentsSummary: event.argumentsSummary ?? '',
+                        risk: event.risk ?? 'write',
+                        status: event.status,
+                      },
+                    ],
+                timeline: exists
+                  ? (prior.timeline ?? [])
+                  : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
+              },
+            };
+          });
+        }),
+      onApprovalRequest: (event) =>
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            if (prior.approvals.some((item) => item.approvalId === event.approvalId))
+              return current;
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                approvals: [...prior.approvals, { ...event }],
+                timeline: [
+                  ...(prior.timeline ?? []),
+                  { kind: 'approval' as const, approvalId: event.approvalId },
+                ],
+              },
+            };
+          });
+        }),
+      onToolResult: (event) =>
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                toolSteps: exists
+                  ? prior.toolSteps.map((step) =>
+                      step.callId === event.callId
+                        ? {
+                            ...step,
+                            status: event.status,
+                            durationMs: event.durationMs,
+                            summary: event.summary,
+                          }
+                        : step,
+                    )
+                  : [
+                      ...prior.toolSteps,
+                      {
+                        callId: event.callId,
+                        name: event.name,
+                        argumentsSummary: '',
+                        risk: 'write' as const,
+                        status: event.status,
+                        durationMs: event.durationMs,
+                        summary: event.summary,
+                      },
+                    ],
+                timeline: exists
+                  ? (prior.timeline ?? [])
+                  : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
+              },
+            };
+          });
+        }),
       onToolsFallback: (reason) => {
-        if (!alive.current) return;
-        setStreaming((current) => {
-          const prior = current[conversationId] ?? emptyStreaming();
-          return {
-            ...current,
-            [conversationId]: {
-              ...prior,
-              // The server discards the rejected attempt's text before
-              // the plain-chat retry; mirror that so stale blank/text
-              // segments do not sit above the fallback note.
-              text: '',
-              timeline: [
-                ...(prior.timeline ?? []).filter((item) => item.kind !== 'text'),
-                { kind: 'note' as const, text: reason || '该模型不支持工具，已回退纯聊天' },
-              ],
-              toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
-            },
-          };
+        // The server discards the rejected attempt's text before the
+        // plain-chat retry; drop its queued characters too so stale
+        // text does not type out above the fallback note.
+        smoother.clearText('text');
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                text: '',
+                timeline: [
+                  ...(prior.timeline ?? []).filter((item) => item.kind !== 'text'),
+                  { kind: 'note' as const, text: reason || '该模型不支持工具，已回退纯聊天' },
+                ],
+                toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
+              },
+            };
+          });
         });
       },
-    }),
-    [],
-  );
+    };
+    return { handlers, smoother };
+  }, []);
   const recordUsage = useCallback(
     (
       conversationId: string,
@@ -728,19 +737,27 @@ export function useConversations({
           apply([observed]);
           return;
         }
-        const result = await appendMessageStream(
-          pending.conversationId,
-          {
-            id: pending.id,
-            text: pending.text,
-            ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
-            ...(pending.model ? { model: pending.model } : {}),
-            ...(pending.permissionMode !== undefined
-              ? { permissionMode: pending.permissionMode }
-              : {}),
-          },
-          streamHandlers(pending.conversationId, controller.signal),
-        );
+        const stream = streamHandlers(pending.conversationId, controller.signal);
+        let result;
+        try {
+          result = await appendMessageStream(
+            pending.conversationId,
+            {
+              id: pending.id,
+              text: pending.text,
+              ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
+              ...(pending.model ? { model: pending.model } : {}),
+              ...(pending.permissionMode !== undefined
+                ? { permissionMode: pending.permissionMode }
+                : {}),
+            },
+            stream.handlers,
+          );
+        } catch (failure) {
+          stream.smoother.cancel();
+          throw failure;
+        }
+        await stream.smoother.finish();
         apply([result.conversation]);
         recordUsage(pending.conversationId, result);
         if (result.modelError && !result.stopped && alive.current)
@@ -953,15 +970,23 @@ export function useConversations({
         setStreaming((current) => ({ ...current, [conversationId]: emptyStreaming() }));
       }
       try {
-        const result = await regenerateMessageStream(
-          conversationId,
-          messageId,
-          {
-            ...(model ? { model } : {}),
-            ...(permissionMode !== undefined ? { permissionMode } : {}),
-          },
-          streamHandlers(conversationId, controller.signal),
-        );
+        const stream = streamHandlers(conversationId, controller.signal);
+        let result;
+        try {
+          result = await regenerateMessageStream(
+            conversationId,
+            messageId,
+            {
+              ...(model ? { model } : {}),
+              ...(permissionMode !== undefined ? { permissionMode } : {}),
+            },
+            stream.handlers,
+          );
+        } catch (failure) {
+          stream.smoother.cancel();
+          throw failure;
+        }
+        await stream.smoother.finish();
         apply([result.conversation]);
         recordUsage(conversationId, result);
         if (result.modelError && !result.stopped && alive.current)

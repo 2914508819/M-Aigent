@@ -32,6 +32,7 @@ import {
   loadToolSettings,
   updateToolSettings,
   type InferenceChannel,
+  TOOL_ROUND_LIMIT_OPTIONS,
   type ToolSettings,
 } from '../tools-runtime';
 
@@ -652,6 +653,31 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
               <span>
                 {CHANNEL_OPTIONS.find((option) => option.id === settings.inferenceChannel)?.hint}
               </span>
+            </div>
+            <div className="setting-row approval-mode-row">
+              <div className="setting-description">
+                <h3>工具轮次上限</h3>
+                <p>
+                  每轮对话最多执行多少轮工具调用，默认 50
+                  轮。防无限循环主要靠重复检测：同一工具相同参数连续调用、或工具连续失败会提前停止并说明；接近上限时会提示
+                  AI 收尾。「不限」只去掉次数上限，重复检测仍然生效。
+                </p>
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="工具轮次上限">
+                {TOOL_ROUND_LIMIT_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={label}
+                    role="radio"
+                    aria-checked={settings.toolRoundLimit === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.toolRoundLimit === id ? 'selected' : ''}`}
+                    onClick={() => void save({ toolRoundLimit: id }, `工具轮次上限「${label}」`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
             <div className="setting-row approval-mode-row">
               <div className="setting-description">

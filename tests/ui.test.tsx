@@ -287,6 +287,7 @@ globalThis.fetch = async (input, options) => {
       approvalMode: toolSettingsState.approvalMode,
       toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
       inferenceChannel: toolSettingsState.inferenceChannel,
+      toolRoundLimit: toolSettingsState.toolRoundLimit,
       agentLoopConnected: true,
       dsha: toolSettingsState.dsha,
     });
@@ -302,6 +303,7 @@ globalThis.fetch = async (input, options) => {
     if (typeof body.toolsEnabledDefault === 'boolean')
       toolSettingsState.toolsEnabledDefault = body.toolsEnabledDefault;
     if (body.inferenceChannel) toolSettingsState.inferenceChannel = body.inferenceChannel;
+    if ('toolRoundLimit' in body) toolSettingsState.toolRoundLimit = body.toolRoundLimit;
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
@@ -368,7 +370,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.0' },
+      app: { name: 'M-Aigent', version: '0.1.7.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -421,7 +423,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.0', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.2', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -840,6 +842,7 @@ beforeEach(() => {
     approvalMode: 'ask',
     toolsEnabledDefault: true,
     inferenceChannel: 'direct',
+    toolRoundLimit: 50,
     tools: {},
     dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
   };
@@ -2369,6 +2372,15 @@ test('设置页授权档位保存到后端并回显，失败回滚', async () =>
   await waitFor(() => assert.equal(toolSettingsState.inferenceChannel, 'gateway'));
   assert.deepEqual(toolSettingsPuts.at(-1), { inferenceChannel: 'gateway' });
   assert.match(document.body.textContent ?? '', /路由页能看路由过程/);
+  assert.match(document.body.textContent ?? '', /工具轮次上限/);
+  const fifty = screen.getByRole('radio', { name: '50 轮', exact: true });
+  await waitFor(() => assert.equal(fifty.getAttribute('aria-checked'), 'true'));
+  await user.click(screen.getByRole('radio', { name: '不限', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.toolRoundLimit, null));
+  assert.deepEqual(toolSettingsPuts.at(-1), { toolRoundLimit: null });
+  await user.click(screen.getByRole('radio', { name: '25 轮', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.toolRoundLimit, 25));
+  assert.deepEqual(toolSettingsPuts.at(-1), { toolRoundLimit: 25 });
   const review = screen.getByRole('radio', { name: 'Auto review EXP', exact: true });
   await waitFor(() => assert.equal(review.getAttribute('aria-checked'), 'true'));
   await user.click(screen.getByRole('radio', { name: '仅可查看', exact: true }));
@@ -3386,4 +3398,160 @@ test('助手媒体：视频/音频播放器与下载卡片走项目媒体约定'
   const card = document.querySelector('a.md-download-card') as HTMLAnchorElement;
   assert.ok(card);
   assert.ok(card.href.includes('download=1'));
+});
+
+test('吐字队列：批式增量逐帧释放，单帧≤5字，间隔≤2帧，屏障保序', async () => {
+  const { StreamSmoother, splitStreamingBlocks } = await import('../apps/web/src/stream-smoother');
+  const frames: Array<() => void> = [];
+  const emitted: string[] = [];
+  const order: string[] = [];
+  const smoother = new StreamSmoother(
+    (kind, text) => {
+      emitted.push(text);
+      order.push(`${kind}:${text}`);
+    },
+    (callback) => {
+      frames.push(callback);
+      return frames.length;
+    },
+    () => {},
+  );
+  const pump = (count: number) => {
+    for (let index = 0; index < count; index++) {
+      const callbacks = frames.splice(0);
+      if (!callbacks.length) break;
+      for (const callback of callbacks) callback();
+    }
+  };
+  // One 30-char batch (a 300-1000ms upstream lump) must not land at once.
+  smoother.pushText('text', '一二三四五六七八九十'.repeat(3));
+  let lastGrowthFrame = -1;
+  let frameIndex = 0;
+  while (smoother.pendingChars > 0 && frameIndex < 200) {
+    const before = emitted.join('').length;
+    pump(1);
+    frameIndex += 1;
+    const grew = emitted.join('').length - before;
+    assert.ok(grew <= 5, `单帧新增 ${grew} 字超过 5`);
+    if (grew > 0) {
+      if (lastGrowthFrame >= 0)
+        assert.ok(frameIndex - lastGrowthFrame <= 2, 'DOM 增长间隔超过 2 帧（约 33ms）');
+      lastGrowthFrame = frameIndex;
+    }
+  }
+  assert.equal(emitted.join(''), '一二三四五六七八九十'.repeat(3));
+  assert.ok(frameIndex > 6, '批量文本应摊到多帧释放，而不是一帧蹦出');
+  // Barrier events keep occurrence order behind queued text.
+  order.length = 0;
+  smoother.pushText('text', '第一段话。');
+  smoother.pushEvent(() => order.push('approval'));
+  smoother.pushText('text', '第二段话。');
+  const drained = smoother.finish();
+  pump(50);
+  await drained;
+  assert.equal(order.join('|'), 'text:第一段话。|approval|text:第二段话。');
+  // Stable-block split: finished paragraphs/headings are stable, the
+  // in-progress tail (incl. unclosed fence/table) stays tail.
+  assert.deepEqual(splitStreamingBlocks('第一段。\n\n第二段还没写完'), {
+    stable: ['第一段。'],
+    tail: '第二段还没写完',
+  });
+  assert.deepEqual(splitStreamingBlocks('# 标题\n正文继续'), {
+    stable: ['# 标题'],
+    tail: '正文继续',
+  });
+  const fenced = splitStreamingBlocks('说明。\n\n```js\nconst a = 1;\n\nconst b = 2;');
+  assert.deepEqual(fenced.stable, ['说明。']);
+  assert.ok(fenced.tail.startsWith('```js'));
+  const table = splitStreamingBlocks('如下：\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |');
+  assert.deepEqual(table.stable, ['如下：']);
+  assert.ok(table.tail.startsWith('| 甲 |'));
+});
+
+test('流式增量 Markdown：稳定块定稿渲染，尾部纯文本；上滚解除吸底', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [],
+  };
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  project.conversations = [conversation];
+  const baseProps = {
+    project,
+    conversation,
+    notify: () => {},
+    hints: true,
+    connected: true,
+    chatReady: true,
+    sending: true,
+    stopStreaming: () => {},
+    sendMessage: async () => true,
+    retryMessage: () => {},
+    openMigration: () => {},
+    openStatus: () => {},
+  };
+  let view: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(
+      <ChatPage
+        {...baseProps}
+        streaming={{
+          text: '第一段**粗体**。\n\n第二段还没写完',
+          reasoning: '',
+          toolSteps: [],
+          approvals: [],
+        }}
+      />,
+    );
+  });
+  // Finished block renders as Markdown, tail stays literal plain text.
+  await waitFor(() => assert.ok(document.querySelector('.markdown-body strong')));
+  assert.equal(document.querySelector('.markdown-body strong')?.textContent, '粗体');
+  assert.ok(screen.getByText('第二段还没写完', { exact: true }));
+  // User scrolls up during output: pin releases, jump button appears,
+  // further streaming growth must not drag the view back down.
+  const body = document.querySelector('.conversation-body') as HTMLDivElement;
+  let scrollToCalls = 0;
+  Object.defineProperty(body, 'scrollHeight', { value: 1000, configurable: true });
+  Object.defineProperty(body, 'clientHeight', { value: 400, configurable: true });
+  body.scrollTop = 0;
+  (body as any).scrollTo = () => {
+    scrollToCalls += 1;
+  };
+  await act(async () => {
+    fireEvent.scroll(body);
+  });
+  assert.ok(screen.getByRole('button', { name: '回到底部' }));
+  await act(async () => {
+    view!.rerender(
+      <ChatPage
+        {...baseProps}
+        streaming={{
+          text: '第一段**粗体**。\n\n第二段还没写完，继续输出更多内容。',
+          reasoning: '',
+          toolSteps: [],
+          approvals: [],
+        }}
+      />,
+    );
+  });
+  assert.equal(scrollToCalls, 0, '上滚后不应再自动吸底');
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.click(screen.getByRole('button', { name: '回到底部' }));
+  assert.equal(scrollToCalls, 1);
+  assert.equal(screen.queryByRole('button', { name: '回到底部' }), null);
+  // Constant bottom gap incl. safe area is in the stylesheet.
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.ok(styles.includes('padding-bottom: calc(16px + env(safe-area-inset-bottom))'));
 });

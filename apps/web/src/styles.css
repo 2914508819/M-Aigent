@@ -6537,3 +6537,58 @@ select {
     text-overflow: ellipsis;
   }
 }
+
+/* Smooth streaming: stable Markdown blocks + plain tail, pinned-only
+ * stick-to-bottom, constant gap above the composer. */
+.conversation-panel {
+  position: relative;
+}
+.messages {
+  /* Last line to composer gap: at least 16px, plus the safe area on
+   * notched devices. scrollTop = scrollHeight keeps this visible. */
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+}
+.composer-area {
+  padding-top: 0;
+}
+.streaming-text .markdown-body {
+  margin-bottom: 10px;
+}
+.streaming-text .streaming-plain {
+  margin: 0;
+  font-size: calc(14px * var(--ui-scale));
+  line-height: 1.75;
+  color: var(--text);
+}
+.streaming-code,
+.streaming-table {
+  margin: 0 0 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre;
+  overflow-x: auto;
+  color: var(--text);
+}
+.jump-to-bottom {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(150px + var(--floating-nav-space));
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: 0 6px 20px #302b5830;
+  cursor: pointer;
+}

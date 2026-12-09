@@ -14,6 +14,15 @@ export type ToolKind = 'builtin' | 'dsha' | 'mcp' | 'skill';
 export type ToolRisk = 'read' | 'write' | 'execute';
 export type ApprovalMode = 'auto' | 'ask' | 'deny';
 export type InferenceChannel = 'direct' | 'gateway';
+/** Tool-execution rounds per turn; null = unlimited (repeat/failure detection still guards). */
+export type ToolRoundLimit = 10 | 25 | 50 | 100 | null;
+export const TOOL_ROUND_LIMIT_OPTIONS: Array<{ id: ToolRoundLimit; label: string }> = [
+  { id: 10, label: '10 轮' },
+  { id: 25, label: '25 轮' },
+  { id: 50, label: '50 轮' },
+  { id: 100, label: '100 轮' },
+  { id: null, label: '不限' },
+];
 export type ToolStepStatus = 'succeeded' | 'failed' | 'denied' | 'timeout';
 
 export interface CatalogTool {
@@ -70,6 +79,7 @@ export interface Capabilities {
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
   inferenceChannel: InferenceChannel;
+  toolRoundLimit: ToolRoundLimit;
   agentLoopConnected: boolean;
   dsha?: DshaSettings;
 }
@@ -78,6 +88,7 @@ export interface ToolSettings {
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
   inferenceChannel: InferenceChannel;
+  toolRoundLimit: ToolRoundLimit;
   tools: Record<string, { enabled: boolean }>;
   dsha: DshaSettings;
 }
@@ -160,6 +171,8 @@ const approvalMode = (value: unknown): ApprovalMode =>
   value === 'auto' || value === 'deny' ? value : 'ask';
 const inferenceChannel = (value: unknown): InferenceChannel =>
   value === 'gateway' ? 'gateway' : 'direct';
+const toolRoundLimit = (value: unknown): ToolRoundLimit =>
+  value === null || value === 10 || value === 25 || value === 100 ? value : 50;
 
 function catalogTool(value: unknown): CatalogTool | null {
   if (!record(value) || typeof value.key !== 'string' || typeof value.name !== 'string')
@@ -215,6 +228,7 @@ export async function loadCapabilities(): Promise<Capabilities> {
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
+    toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
     agentLoopConnected: result.agentLoopConnected === true,
     dsha: dshaSettings(result.dsha),
   };
@@ -242,6 +256,7 @@ function toolSettings(result: unknown): ToolSettings {
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
+    toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
     tools,
     dsha: dshaSettings(result.dsha),
   };
@@ -257,6 +272,7 @@ export async function updateToolSettings(
     approvalMode: ApprovalMode;
     toolsEnabledDefault: boolean;
     inferenceChannel: InferenceChannel;
+    toolRoundLimit: ToolRoundLimit;
     tools: Record<string, { enabled: boolean }>;
     dsha: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,

@@ -16,6 +16,11 @@ const LOGS_FILE = 'tool-logs.json';
 export const MAX_TOOL_LOGS = 200;
 export const APPROVAL_MODES = Object.freeze(['auto', 'ask', 'deny']);
 export const INFERENCE_CHANNELS = Object.freeze(['direct', 'gateway']);
+// Tool-execution rounds per user turn. null = unlimited (the agent loop's
+// repeat/failure detection still stops runaway loops). Default 50: the
+// old hard cap of 10 ran out after a few ordinary calls.
+export const TOOL_ROUND_LIMITS = Object.freeze([10, 25, 50, 100, null]);
+export const DEFAULT_TOOL_ROUND_LIMIT = 50;
 // DSH-style permission menu tiers. approvalMode/toolsEnabledDefault are
 // kept in sync as the legacy projection so older clients/settings files
 // keep working: read-only<->deny, workspace/auto-review<->ask,
@@ -211,6 +216,9 @@ export class ToolSettingsStore {
       inferenceChannel: INFERENCE_CHANNELS.includes(parsed?.inferenceChannel)
         ? parsed.inferenceChannel
         : 'direct',
+      toolRoundLimit: TOOL_ROUND_LIMITS.includes(parsed?.toolRoundLimit)
+        ? parsed.toolRoundLimit
+        : DEFAULT_TOOL_ROUND_LIMIT,
       tools,
       dsha,
     };
@@ -235,6 +243,7 @@ export class ToolSettingsStore {
           'toolsEnabledDefault',
           'permissionMode',
           'inferenceChannel',
+          'toolRoundLimit',
           'tools',
           'dsha',
         ].includes(key)
@@ -256,6 +265,12 @@ export class ToolSettingsStore {
       !INFERENCE_CHANNELS.includes(patch.inferenceChannel)
     )
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'inferenceChannel 仅接受 direct 或 gateway。');
+    if (patch.toolRoundLimit !== undefined && !TOOL_ROUND_LIMITS.includes(patch.toolRoundLimit))
+      throw failure(
+        400,
+        'INVALID_TOOL_SETTINGS',
+        'toolRoundLimit 仅接受 10、25、50、100 或 null（不限）。',
+      );
     if (patch.tools !== undefined) {
       if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
@@ -306,6 +321,7 @@ export class ToolSettingsStore {
         Object.assign(settings, PERMISSION_PROJECTION[settings.permissionMode]);
       }
       if (patch.inferenceChannel !== undefined) settings.inferenceChannel = patch.inferenceChannel;
+      if (patch.toolRoundLimit !== undefined) settings.toolRoundLimit = patch.toolRoundLimit;
       if (patch.dsha !== undefined) {
         // Saving bridge settings marks it configured. Empty token keeps the
         // stored one; token:null clears it. Token never leaves this file.

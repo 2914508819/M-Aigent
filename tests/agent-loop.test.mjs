@@ -423,13 +423,89 @@ test('审批：ask 模式拒绝后回模型继续；批准后真正执行；超�
 test('步数上限：超限停并提示，已生成内容落库', async (t) => {
   const f = await fixture(t, {
     capabilityOptions: { maxToolSteps: 3 },
-    handler: (body, count) => responsesToolCall('file_list', { path: '.' }, `call_${count}`),
+    handler: (body, count) =>
+      responsesToolCall('file_list', { path: `d${count}` }, `call_${count}`),
   });
+  for (let i = 1; i <= 4; i += 1) await mkdir(path.join(f.rootDirectory, `d${i}`));
   const events = await f.sendStream({ id: 'msg-s1', text: '一直列目录' });
   const done = doneOf(events);
   assert.equal(done.toolSteps, 3, 'three tool rounds execute, the fourth call is refused');
-  assert.match(done.conversation.messages.at(-1).text, /步数上限（3 步）/);
+  assert.match(done.conversation.messages.at(-1).text, /轮次上限（3 轮）/);
   assert.equal(f.requests.length, 4);
+});
+
+test('工具轮次上限：默认 50 可超旧 10 轮，设置可调含不限，非法值拒绝', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      count <= 12
+        ? responsesToolCall('file_list', { path: `d${count}` }, `call_${count}`)
+        : responsesText('十二轮跑完了'),
+  });
+  for (let i = 1; i <= 12; i += 1) await mkdir(path.join(f.rootDirectory, `d${i}`));
+  const settings = await f.api('GET', '/api/tools/settings');
+  assert.equal(settings.body.toolRoundLimit, 50, 'default round limit is 50');
+  const events = await f.sendStream({ id: 'msg-limit-1', text: '挨个列目录' });
+  const done = doneOf(events);
+  assert.equal(done.toolSteps, 12, 'more than the old 10 rounds execute by default');
+  assert.equal(done.conversation.messages.at(-1).text, '十二轮跑完了');
+  // Invalid values are rejected; null (unlimited) is accepted and echoed.
+  assert.equal((await f.api('PUT', '/api/tools/settings', { toolRoundLimit: 7 })).status, 400);
+  const unlimited = await f.api('PUT', '/api/tools/settings', { toolRoundLimit: null });
+  assert.equal(unlimited.status, 200);
+  assert.equal(unlimited.body.toolRoundLimit, null);
+  const catalog = await f.api('GET', '/api/capabilities');
+  assert.equal(catalog.body.toolRoundLimit, null);
+});
+
+test('工具轮次上限：设为 10 时第十轮后停，接近上限提示 AI 收尾', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      responsesToolCall('file_list', { path: `d${count}` }, `call_${count}`),
+  });
+  for (let i = 1; i <= 12; i += 1) await mkdir(path.join(f.rootDirectory, `d${i}`));
+  await f.api('PUT', '/api/tools/settings', { toolRoundLimit: 10 });
+  const events = await f.sendStream({ id: 'msg-limit-2', text: '一直列目录' });
+  const done = doneOf(events);
+  assert.equal(done.toolSteps, 10);
+  assert.match(done.conversation.messages.at(-1).text, /轮次上限（10 轮）/);
+  assert.equal(f.requests.length, 11);
+  assert.ok(
+    f.requests.some((body) => JSON.stringify(body).includes('接近上限')),
+    'wrap-up hint reaches the model before the cap',
+  );
+});
+
+test('防循环：不限轮次下同工具同参数连续调用被提前停止并说明', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) => responsesToolCall('file_list', { path: '.' }, `call_${count}`),
+  });
+  await f.api('PUT', '/api/tools/settings', { toolRoundLimit: null });
+  const events = await f.sendStream({ id: 'msg-loop-1', text: '一直列根目录' });
+  const done = doneOf(events);
+  assert.equal(done.toolSteps, 3, 'third identical call ends the loop');
+  assert.match(done.conversation.messages.at(-1).text, /相同参数连续调用 3 次/);
+  assert.match(done.conversation.messages.at(-1).text, /疑似循环/);
+  assert.equal(f.requests.length, 3, 'no fourth model round is burned');
+  assert.ok(
+    f.requests.some((body) => JSON.stringify(body).includes('不要再原样重试')),
+    'repeat warning reaches the model before the stop',
+  );
+});
+
+test('防循环：工具连续失败被提前停止并说明', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      responsesToolCall('file_read', { path: `missing-${count}.txt` }, `call_${count}`),
+  });
+  const events = await f.sendStream({ id: 'msg-loop-2', text: '读不存在的文件' });
+  const done = doneOf(events);
+  assert.equal(done.toolSteps, 5, 'fifth consecutive failure ends the loop');
+  assert.match(done.conversation.messages.at(-1).text, /连续失败 5 次/);
+  assert.equal(f.requests.length, 5);
+  assert.ok(
+    f.requests.some((body) => JSON.stringify(body).includes('连续失败 3 次')),
+    'failure warning reaches the model before the stop',
+  );
 });
 
 test('路径穿越防护：../ 与 symlink 逃逸都被拒绝', async (t) => {

@@ -35,11 +35,20 @@ interface AboutInfo {
   dataDirectory: string;
   busy: string | null;
 }
+interface UpdateStep {
+  id: string;
+  label: string;
+  status: 'running' | 'done' | 'failed' | 'skipped';
+  detail?: string;
+}
 interface UpdateResult {
   kind: string;
   message: string;
   updateAvailable?: boolean;
   updated?: boolean;
+  restarting?: boolean;
+  bootId?: string;
+  steps?: UpdateStep[];
   output?: string;
   info?: AboutInfo;
 }
@@ -57,11 +66,67 @@ async function aboutRequest<T>(path: string, method: 'GET' | 'POST'): Promise<T>
   return result as T;
 }
 
+async function streamAppUpdate(onStep: (step: UpdateStep) => void): Promise<UpdateResult> {
+  const response = await fetch('/api/about/update-app/stream', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+    body: '{}',
+  });
+  if (!response.ok || !response.body) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.error || '更新请求失败，请确认服务已启动。');
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let done: UpdateResult | null = null;
+  for (;;) {
+    const { value, done: finished } = await reader.read();
+    if (finished) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const event = /^event: (.+)$/m.exec(frame)?.[1];
+      const data = /^data: (.+)$/m.exec(frame)?.[1];
+      if (event && data) {
+        const parsed = JSON.parse(data);
+        if (event === 'step') onStep(parsed as UpdateStep);
+        else if (event === 'done') done = parsed as UpdateResult;
+        else if (event === 'error') throw new Error(parsed.error || '更新失败。');
+      }
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+  if (!done) throw new Error('更新连接中断，请查看服务日志后重试。');
+  return done;
+}
+
+async function waitForRestart(previousBootId?: string): Promise<boolean> {
+  const deadline = Date.now() + 120_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      const response = await fetch('/api/health', { cache: 'no-store' });
+      if (!response.ok) continue;
+      const health = await response.json().catch(() => null);
+      if (health?.service === 'm-aigent' && health.bootId && health.bootId !== previousBootId)
+        return true;
+    } catch {
+      /* server is restarting; keep polling */
+    }
+  }
+  return false;
+}
+
 function AboutSection({ notify }: { notify: (text: string) => void }) {
   const [info, setInfo] = useState<AboutInfo | null>(null);
   const [busy, setBusy] = useState('');
   const [result, setResult] = useState<UpdateResult | null>(null);
   const [error, setError] = useState('');
+  const [steps, setSteps] = useState<UpdateStep[]>([]);
   useEffect(() => {
     let cancelled = false;
     aboutRequest<AboutInfo>('/api/about', 'GET')
@@ -75,6 +140,18 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
       cancelled = true;
     };
   }, []);
+  async function afterRestart(value: UpdateResult) {
+    setResult({
+      ...value,
+      message: '服务正在自动重启，正在等待恢复，恢复后页面将自动刷新…',
+    });
+    const recovered = await waitForRestart(value.bootId);
+    if (recovered) window.location.reload();
+    else
+      setError(
+        '服务 120 秒内未恢复。请查看数据目录 logs/server.log，或手动运行启动脚本（start.sh / start.bat）。',
+      );
+  }
   async function run(action: string, path: string) {
     setBusy(action);
     setError('');
@@ -83,8 +160,33 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
       setResult(value);
       if (value.info) setInfo(value.info);
       notify(value.message);
+      if (value.restarting) await afterRestart(value);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : '操作失败。');
+    } finally {
+      setBusy('');
+    }
+  }
+  async function runUpdate() {
+    setBusy('app');
+    setError('');
+    setSteps([]);
+    try {
+      const value = await streamAppUpdate((entry) =>
+        setSteps((current) => {
+          const index = current.findIndex((item) => item.id === entry.id);
+          if (index < 0) return [...current, entry];
+          const next = [...current];
+          next[index] = entry;
+          return next;
+        }),
+      );
+      if (value.steps) setSteps(value.steps);
+      setResult(value);
+      notify(value.message);
+      if (value.restarting) await afterRestart(value);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '更新失败。');
     } finally {
       setBusy('');
     }
@@ -135,7 +237,8 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
           <div className="setting-description">
             <h3>M-Aigent 更新</h3>
             <p>
-              git 仓库安装可检查并拉取最新提交，更新后重启服务生效；解压包安装请到仓库拉取最新包。
+              git
+              仓库安装一键全自动更新：拉取代码、按需安装依赖、构建前端并自动重启，页面自动刷新；解压包安装请到仓库拉取最新包。
             </p>
           </div>
           <div className="about-actions">
@@ -148,14 +251,23 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
               <RefreshCw size={14} />
               {busy === 'check' ? '正在检查…' : '检查更新'}
             </button>
+            <button
+              type="button"
+              className="button button-secondary button-small"
+              disabled={Boolean(busy)}
+              onClick={() => void run('restart', '/api/about/restart')}
+            >
+              <RotateCcw size={14} />
+              {busy === 'restart' ? '正在重启…' : '重启服务'}
+            </button>
             {result?.updateAvailable && (
               <button
                 type="button"
                 className="button button-primary button-small"
                 disabled={Boolean(busy)}
-                onClick={() => void run('app', '/api/about/update-app')}
+                onClick={() => void runUpdate()}
               >
-                {busy === 'app' ? '正在更新…' : '立即更新 M-Aigent'}
+                {busy === 'app' ? '正在全自动更新…' : '一键更新并自动重启'}
               </button>
             )}
           </div>
@@ -178,6 +290,32 @@ function AboutSection({ notify }: { notify: (text: string) => void }) {
             {busy === 'magpie' ? '正在构建 Magpie…' : '重建并更新 Magpie'}
           </button>
         </div>
+        {steps.length > 0 && (
+          <div className="setting-row">
+            <div className="setting-description">
+              <h3>更新进度</h3>
+              <ol className="update-steps">
+                {steps.map((entry) => (
+                  <li key={entry.id} data-status={entry.status}>
+                    <span className="update-step-mark">
+                      {entry.status === 'done'
+                        ? '✓'
+                        : entry.status === 'failed'
+                          ? '✕'
+                          : entry.status === 'skipped'
+                            ? '–'
+                            : '…'}
+                    </span>
+                    {entry.label}
+                    {entry.detail ? (
+                      <span className="update-step-detail">{entry.detail}</span>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
+        )}
         {(result || error) && (
           <div className="platform-note about-result" role="status">
             <span>{error || result?.message}</span>

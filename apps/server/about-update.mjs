@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.mjs';
@@ -13,6 +14,18 @@ function truncate(text) {
 // Strip credentials that may appear in remote URLs inside git output.
 function sanitize(text) {
   return truncate(text).replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1***@');
+}
+
+// Resolve npm's CLI entry so updates work on Windows too, where spawning
+// npm.cmd directly is unreliable. Falls back to plain `npm` on PATH.
+export function resolveNpmCommand(execPath = process.execPath) {
+  const candidates = [
+    path.join(path.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(path.dirname(execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ];
+  for (const candidate of candidates)
+    if (existsSync(candidate)) return { command: execPath, prefixArgs: [candidate] };
+  return { command: process.platform === 'win32' ? 'npm.cmd' : 'npm', prefixArgs: [] };
 }
 
 export function defaultRunner(command, args, { cwd, timeoutMs }) {
@@ -65,6 +78,8 @@ export function createAboutService({
   runner = defaultRunner,
   magpieStop,
   magpieStart,
+  restartService,
+  npmCommand = resolveNpmCommand(),
   nodeVersion = process.version,
   platform = process.platform,
   arch = process.arch,
@@ -182,26 +197,150 @@ export function createAboutService({
     });
   }
 
-  async function updateApp() {
+  async function updateApp(onStep = () => {}) {
     return withLock('更新 M-Aigent', async () => {
+      const steps = [];
+      const step = (id, label, status, detail) => {
+        const entry = { id, label, status, ...(detail ? { detail } : {}) };
+        const existing = steps.findIndex((item) => item.id === id);
+        if (existing >= 0) steps[existing] = entry;
+        else steps.push(entry);
+        try {
+          onStep(entry);
+        } catch {
+          /* progress reporting must never break the update */
+        }
+      };
+      const fail = (kind, message, output, updated = false) => ({
+        kind,
+        updated,
+        restarting: false,
+        message,
+        steps,
+        ...(output ? { output } : {}),
+      });
+      step('check', '检查更新', 'running');
       const state = await gitState();
-      if (state.kind !== 'git') return { ...state, updated: false };
+      if (state.kind !== 'git') {
+        step('check', '检查更新', 'failed', state.message);
+        return { ...state, updated: false, restarting: false, steps };
+      }
       const compared = await fetchAndCompare(state);
-      if (compared.kind !== 'git' || !compared.updateAvailable)
-        return { ...compared, updated: false };
+      if (compared.kind !== 'git') {
+        step('check', '检查更新', 'failed', compared.message);
+        return { ...compared, updated: false, restarting: false, steps };
+      }
+      if (!compared.updateAvailable) {
+        step('check', '检查更新', 'done', compared.message);
+        return { ...compared, updated: false, restarting: false, steps };
+      }
+      step('check', '检查更新', 'done', compared.message);
+      const beforeHead = (await git(['rev-parse', 'HEAD'], 15_000)).stdout.trim();
+      step('pull', '拉取最新代码', 'running');
       const pulled = await git(['pull', '--ff-only', state.remote, state.branch], 120_000);
-      if (pulled.code !== 0)
+      if (pulled.code !== 0) {
+        step('pull', '拉取最新代码', 'failed');
+        return fail(
+          'update-failed',
+          `更新失败：${sanitize(pulled.stderr || pulled.stdout).trim() || 'git pull 失败'}。本地有未提交改动时请先处理，服务仍在运行旧版本。`,
+        );
+      }
+      step('pull', '拉取最新代码', 'done');
+      const changed = (await git(['diff', '--name-only', beforeHead, 'HEAD'], 15_000)).stdout
+        .split('\n')
+        .map((name) => name.trim())
+        .filter(Boolean);
+      const depsChanged = changed.some(
+        (name) => name === 'package.json' || name === 'package-lock.json',
+      );
+      if (depsChanged) {
+        step('deps', '安装依赖（npm ci）', 'running');
+        const installed = await runner(npmCommand.command, [...npmCommand.prefixArgs, 'ci'], {
+          cwd: projectDirectory,
+          timeoutMs: 10 * 60_000,
+        });
+        if (installed.code !== 0) {
+          step('deps', '安装依赖（npm ci）', 'failed');
+          return fail(
+            'deps-failed',
+            '代码已拉取，但依赖安装失败，服务仍在运行旧版本。请在项目目录手动运行 npm ci 查看报错，成功后点「重启服务」或运行启动脚本。',
+            sanitize(`${installed.stderr}\n${installed.stdout}`).trim(),
+          );
+        }
+        step('deps', '安装依赖（npm ci）', 'done');
+      } else step('deps', '安装依赖（无变化，跳过）', 'skipped');
+      step('build', '构建前端', 'running');
+      const built = await runner(npmCommand.command, [...npmCommand.prefixArgs, 'run', 'build'], {
+        cwd: projectDirectory,
+        timeoutMs: 10 * 60_000,
+      });
+      if (built.code !== 0) {
+        step('build', '构建前端', 'failed');
+        return fail(
+          'build-failed',
+          '代码已拉取，但前端构建失败，服务仍在运行旧版本。请在项目目录手动运行 npm run build 查看报错，成功后点「重启服务」或运行启动脚本。',
+          sanitize(`${built.stderr}\n${built.stdout}`).trim(),
+        );
+      }
+      step('build', '构建前端', 'done');
+      if (typeof restartService !== 'function') {
+        step('restart', '自动重启服务', 'skipped', '当前运行方式不支持自重启');
         return {
-          kind: 'update-failed',
-          updated: false,
-          message: `更新失败：${sanitize(pulled.stderr || pulled.stdout).trim() || 'git pull 失败'}。本地有未提交改动时请先处理。`,
+          ...compared,
+          updated: true,
+          restarting: false,
+          steps,
+          message:
+            'M-Aigent 已更新并构建完成。当前运行方式不支持自动重启，请手动重启服务（运行启动脚本 start.sh / start.bat，或在终端重新 npm start）。',
+          output: sanitize(pulled.stdout).trim(),
         };
+      }
+      step('restart', '自动重启服务', 'running');
+      try {
+        await restartService();
+      } catch (error) {
+        step('restart', '自动重启服务', 'failed');
+        return fail(
+          'restart-failed',
+          `M-Aigent 已更新并构建完成，但自动重启启动失败：${error?.message ?? error}。请手动重启服务（运行启动脚本 start.sh / start.bat，或在终端重新 npm start）。`,
+          undefined,
+          true,
+        );
+      }
+      step('restart', '自动重启服务', 'done', '服务正在重启，页面将自动刷新');
       return {
         ...compared,
         updated: true,
-        message:
-          'M-Aigent 已更新到最新提交。请重启服务后生效（前端如有变化还需重新 npm run build）。',
+        restarting: true,
+        steps,
+        message: 'M-Aigent 已更新，服务正在自动重启，页面将自动刷新。',
         output: sanitize(pulled.stdout).trim(),
+      };
+    });
+  }
+
+  async function restartApp() {
+    return withLock('重启 M-Aigent', async () => {
+      if (typeof restartService !== 'function')
+        return {
+          kind: 'restart-unavailable',
+          restarting: false,
+          message:
+            '当前运行方式不支持自动重启。请手动重启服务（运行启动脚本 start.sh / start.bat，或在终端重新 npm start）。',
+        };
+      try {
+        await restartService();
+      } catch (error) {
+        return {
+          kind: 'restart-failed',
+          restarting: false,
+          message: `自动重启启动失败：${error?.message ?? error}。请手动重启服务（运行启动脚本 start.sh / start.bat）。`,
+        };
+      }
+      return {
+        kind: 'restarting',
+        restarting: true,
+        message: '服务正在自动重启，页面将自动刷新。',
       };
     });
   }
@@ -221,11 +360,16 @@ export function createAboutService({
       let restarted = false;
       let restartError = null;
       if (stopped && typeof magpieStart === 'function') {
-        try {
-          await magpieStart();
-          restarted = true;
-        } catch (error) {
-          restartError = error?.message ?? '重启失败';
+        // One retry: a freshly rebuilt binary can race the old child's
+        // port/lock release. Recovery is automatic, no manual restart.
+        for (let attempt = 0; attempt < 2 && !restarted; attempt += 1) {
+          try {
+            await magpieStart();
+            restarted = true;
+            restartError = null;
+          } catch (error) {
+            restartError = error?.message ?? '重启失败';
+          }
         }
       }
       if (built.code !== 0) {
@@ -254,5 +398,5 @@ export function createAboutService({
     });
   }
 
-  return { info, checkAppUpdate, updateApp, updateMagpie };
+  return { info, checkAppUpdate, updateApp, updateMagpie, restartApp };
 }

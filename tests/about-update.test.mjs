@@ -24,7 +24,12 @@ async function fixtureProject() {
   return root;
 }
 
-function fakeGit({ behind = '0', failFetch = false } = {}) {
+function fakeGit({
+  behind = '0',
+  failFetch = false,
+  changedFiles = 'apps/web/src/App.tsx',
+  failBuild = false,
+} = {}) {
   const calls = [];
   const runner = async (command, args) => {
     calls.push([command, ...args]);
@@ -47,6 +52,17 @@ function fakeGit({ behind = '0', failFetch = false } = {}) {
       return { code: 0, stdout: `${behind}\n`, stderr: '' };
     if (key.startsWith('rev-list --count refs/')) return { code: 0, stdout: '0\n', stderr: '' };
     if (key.startsWith('pull')) return { code: 0, stdout: 'Fast-forward\n', stderr: '' };
+    if (key.startsWith('diff --name-only'))
+      return { code: 0, stdout: `${changedFiles}\n`, stderr: '' };
+    if (
+      args.some((arg) => arg.endsWith('npm-cli.js')) ||
+      command === 'npm' ||
+      command === 'npm.cmd'
+    ) {
+      if (args.includes('build') && failBuild)
+        return { code: 1, stdout: '', stderr: 'build exploded' };
+      return { code: 0, stdout: 'npm ok\n', stderr: '' };
+    }
     return { code: 1, stdout: '', stderr: `unexpected ${key}` };
   };
   return { runner, calls };
@@ -97,6 +113,95 @@ test('git check reports behind count and update pulls ff-only', async () => {
   assert.equal(updated.updated, true);
   assert.match(updated.message, /重启服务/);
   assert.ok(calls.some((call) => call.join(' ') === 'git pull --ff-only origin main'));
+});
+
+test('full auto update: deps change runs npm ci, builds, restarts, reports steps', async () => {
+  const root = await fixtureProject();
+  const { runner, calls } = fakeGit({
+    behind: '2',
+    changedFiles: 'package-lock.json\napps/server/app.mjs',
+  });
+  let restarts = 0;
+  const seen = [];
+  const service = createAboutService({
+    projectDirectory: root,
+    dataDirectory: '/data',
+    runner,
+    restartService: async () => {
+      restarts += 1;
+    },
+  });
+  const updated = await service.updateApp((entry) => seen.push(`${entry.id}:${entry.status}`));
+  assert.equal(updated.updated, true);
+  assert.equal(updated.restarting, true);
+  assert.equal(restarts, 1);
+  assert.ok(calls.some((call) => call.includes('ci')));
+  assert.ok(calls.some((call) => call.includes('build')));
+  assert.deepEqual(
+    updated.steps.map((entry) => `${entry.id}:${entry.status}`),
+    ['check:done', 'pull:done', 'deps:done', 'build:done', 'restart:done'],
+  );
+  assert.ok(seen.includes('pull:running'));
+});
+
+test('full auto update skips npm ci when dependencies unchanged', async () => {
+  const root = await fixtureProject();
+  const { runner, calls } = fakeGit({ behind: '1' });
+  const service = createAboutService({
+    projectDirectory: root,
+    dataDirectory: '/data',
+    runner,
+    restartService: async () => {},
+  });
+  const updated = await service.updateApp();
+  assert.equal(updated.restarting, true);
+  assert.ok(!calls.some((call) => call.includes('ci')));
+  assert.equal(updated.steps.find((entry) => entry.id === 'deps').status, 'skipped');
+});
+
+test('build failure keeps old service and explains manual recovery', async () => {
+  const root = await fixtureProject();
+  const { runner } = fakeGit({ behind: '1', failBuild: true });
+  let restarts = 0;
+  const service = createAboutService({
+    projectDirectory: root,
+    dataDirectory: '/data',
+    runner,
+    restartService: async () => {
+      restarts += 1;
+    },
+  });
+  const updated = await service.updateApp();
+  assert.equal(updated.updated, false);
+  assert.equal(updated.restarting, false);
+  assert.equal(restarts, 0);
+  assert.match(updated.message, /构建失败/);
+  assert.match(updated.message, /启动脚本/);
+});
+
+test('restartApp restarts when supported and explains when not', async () => {
+  const root = await fixtureProject();
+  const { runner } = fakeGit();
+  const unsupported = createAboutService({
+    projectDirectory: root,
+    dataDirectory: '/data',
+    runner,
+  });
+  const refused = await unsupported.restartApp();
+  assert.equal(refused.restarting, false);
+  assert.match(refused.message, /启动脚本/);
+  let restarts = 0;
+  const supported = createAboutService({
+    projectDirectory: root,
+    dataDirectory: '/data',
+    runner,
+    restartService: async () => {
+      restarts += 1;
+    },
+  });
+  const restarted = await supported.restartApp();
+  assert.equal(restarted.restarting, true);
+  assert.equal(restarts, 1);
 });
 
 test('fetch failure is reported honestly with credentials stripped', async () => {

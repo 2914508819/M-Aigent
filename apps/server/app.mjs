@@ -12,6 +12,8 @@ import { MagpieAdapter } from './magpie-adapter.mjs';
 import { AppError } from './errors.mjs';
 import { ChatStore } from './chat-store.mjs';
 import { createAboutService } from './about-update.mjs';
+import { scheduleSelfRestart } from './restart.mjs';
+import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
@@ -330,6 +332,33 @@ export async function createApp(options = {}) {
     ]);
     throw error;
   }
+  const bootId = randomUUID();
+  let appRef = null;
+  // Self-restart is only enabled when the process was started as the real
+  // server (server.mjs main / launcher). Embedded/test instances must never
+  // exit their host process.
+  const restartService =
+    options.selfRestart === true
+      ? async () => {
+          const address = appRef?.address();
+          if (!address || typeof address !== 'object')
+            throw new Error('服务尚未监听，无法确定重启端口。');
+          scheduleSelfRestart({
+            projectDirectory: repositoryDirectory,
+            dataDirectory: adapter.dataDirectory ?? dataDirectory,
+            host: address.address,
+            port: address.port,
+          });
+          // Give the HTTP response time to flush, then shut down cleanly
+          // and exit so the guardian can take over the port.
+          setTimeout(() => {
+            appRef
+              .shutdown()
+              .catch(() => {})
+              .finally(() => process.exit(0));
+          }, 800);
+        }
+      : undefined;
   const aboutService =
     options.aboutService ??
     createAboutService({
@@ -339,6 +368,7 @@ export async function createApp(options = {}) {
         typeof modelGateway.disconnect === 'function' ? () => modelGateway.disconnect() : undefined,
       magpieStart:
         typeof modelGateway.connect === 'function' ? () => modelGateway.connect({}) : undefined,
+      restartService,
     });
   const serveStatic = staticHandler(staticDirectory);
   const app = http.createServer(
@@ -374,16 +404,47 @@ export async function createApp(options = {}) {
           sendJson(response, 200, {
             status: 'ok',
             service: 'm-aigent',
+            bootId,
             rootDirectory: adapter.rootDirectory,
             version: '0.1.0',
           });
         } else if (pathname === '/api/about') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await aboutService.info());
+        } else if (pathname === '/api/about/update-app/stream') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, []);
+          response.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          const sendEvent = (event, data) => {
+            if (!response.destroyed && !response.writableEnded)
+              response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+          const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 10_000);
+          heartbeat.unref?.();
+          try {
+            const result = await aboutService.updateApp((entry) => sendEvent('step', entry));
+            sendEvent('done', { ...result, bootId });
+          } catch (error) {
+            sendEvent('error', {
+              error: error?.message ?? '更新失败。',
+              code: error?.code ?? 'UPDATE_FAILED',
+            });
+          } finally {
+            clearInterval(heartbeat);
+            response.end();
+          }
         } else if (
           pathname === '/api/about/check-app-update' ||
           pathname === '/api/about/update-app' ||
-          pathname === '/api/about/update-magpie'
+          pathname === '/api/about/update-magpie' ||
+          pathname === '/api/about/restart'
         ) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
@@ -394,8 +455,10 @@ export async function createApp(options = {}) {
               ? 'checkAppUpdate'
               : pathname === '/api/about/update-app'
                 ? 'updateApp'
-                : 'updateMagpie';
-          sendJson(response, 200, await aboutService[action]());
+                : pathname === '/api/about/restart'
+                  ? 'restartApp'
+                  : 'updateMagpie';
+          sendJson(response, 200, { ...(await aboutService[action]()), bootId });
         } else if (pathname === '/api/model-gateway') {
           allowMethod(request, response, ['GET']);
           gatewayQuery(request, origin);
@@ -821,6 +884,7 @@ export async function createApp(options = {}) {
     })();
     return closingStores;
   };
+  appRef = app;
   Object.defineProperties(app, {
     directoryAdapter: { value: adapter },
     chatStore: { value: chatStore },

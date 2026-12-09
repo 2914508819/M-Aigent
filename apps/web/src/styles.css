@@ -4870,3 +4870,33 @@ select {
   background: var(--red-soft);
   color: var(--red);
 }
+.update-steps {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.update-steps li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--secondary);
+}
+.update-steps li[data-status='running'] {
+  color: inherit;
+  font-weight: 600;
+}
+.update-steps li[data-status='failed'] {
+  color: var(--red, #c0392b);
+}
+.update-step-mark {
+  width: 14px;
+  text-align: center;
+  flex: none;
+}
+.update-step-detail {
+  opacity: 0.75;
+  overflow-wrap: anywhere;
+}

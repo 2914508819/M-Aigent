@@ -18,10 +18,13 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
 - **项目与目录**：真实项目目录登记与恢复核对，会话按项目组织。
 - **工具基础设施**：builtin 工具、Skill 加载、官方 SDK MCP 客户端、
   统一系统桥与调用 journal（后端已接入，工具页 UI 仍在完善）。
-- **设置 · 关于与更新**：显示 M-Aigent、内嵌 Magpie、Node 等版本，
-  提供检查/更新 M-Aigent 与重建内嵌 Magpie 的按钮。
+- **设置 · 关于与更新**：显示 M-Aigent、内嵌 Magpie、Node 等版本；
+  一键全自动更新（拉取 → 按需 `npm ci` → 构建前端 → 自动重启 →
+  页面自动刷新），另有重启服务与重建内嵌 Magpie 按钮。
+- **启动器**：`start.sh` / `start.bat` 一键拉起服务并打开浏览器，
+  `stop.sh` / `stop.bat` 一键停止（见「启动器」）。
 
-尚未完成：流式输出、完整的 Agent 工具循环、工具页与后端目录的完整绑定、
+尚未完成：完整的 Agent 工具循环、工具页与后端目录的完整绑定、
 远程认证与多用户部署。服务默认只监听本机回环地址，请勿直接暴露到公网。
 
 ## 快速开始
@@ -72,6 +75,21 @@ npm start
 打开 <http://127.0.0.1:4173/>。一个 Node 进程同时提供前端页面与同源 API，
 内嵌 Magpie 作为子进程在随机本机端口运行，数据目录与外部 Magpie 隔离。
 
+### 启动器（不用终端）
+
+不想敲命令时，双击或运行仓库根目录的启动脚本：
+
+- Linux / macOS / 安卓 Termux：`./start.sh` 启动，`./stop.sh` 停止
+- Windows：双击 `start.bat` 启动，`stop.bat` 停止
+
+启动器行为：服务已在运行时直接打开页面，不重复启动；端口被其他程序
+占用时会明确报错、不会乱杀进程；首次启动自动 `npm ci` 并构建前端；
+服务在后台运行，日志写到 `.data/logs/server.log`，进程号记录在
+`.data/server.pid`（停止脚本据此精确停止）。端口/地址可用
+`MAIGENT_PORT` / `MAIGENT_HOST` 环境变量调整；设置 `MAIGENT_NO_OPEN=1`
+可不自动打开浏览器。真正的安卓客户端（APK）等脚手架阶段专精安卓端
+时再做，现阶段 Termux 里跑 `start.sh` 即可。
+
 首次使用：在「路由」页的 Magpie 界面里添加供应商与模型，
 然后回到对话页选择模型即可聊天。供应商密钥只保存在本机数据目录，
 不会写入仓库。
@@ -94,8 +112,13 @@ npm start
 
 ## 升级
 
-- **M-Aigent**：git 克隆安装可在「设置 · 关于与更新」里检查并拉取更新，
-  更新后重启服务生效；解压包安装请重新下载最新代码。
+- **M-Aigent**：git 克隆安装在「设置 · 关于与更新」里点「一键更新并
+  自动重启」即可全自动完成：检查 → 拉取 → 依赖有变化时 `npm ci` →
+  构建前端 → 自动重启服务 → 页面轮询健康检查、恢复后自动刷新，
+  全程显示进度步骤，不用人工重启。任一步失败都会停在当前版本并
+  给出手动恢复指引（日志在 `.data/logs/server.log`，重启状态在
+  `.data/logs/restart-status.json`）。关于页另有单独的「重启服务」
+  按钮。解压包安装无法在线更新，请改用 git 克隆或重新下载最新代码。
 - **内嵌 Magpie**：自更新在嵌入模式下被禁用（更新入口隐藏、更新接口拦截），
   避免二进制被替换后脱离 M-Aigent 管理。升级方式是更新
   `scripts/magpie-source-lock.json` 的固定提交与校验值后，
@@ -111,7 +134,8 @@ apps/
               直连供应商对话、关于与更新
   shared/     前后端共享契约
   web/        React + TypeScript 前端（对话 / 状态 / 工具 / 路由 / 设置）
-scripts/      内嵌 Magpie 构建脚本与固定源码锁
+scripts/      启动器、重启守护、内嵌 Magpie 构建脚本与固定源码锁
+start.sh / stop.sh / start.bat / stop.bat  一键启动/停止
 references/   内嵌 Magpie 的许可证与第三方声明
 skills/       内置 Skill
 tests/        单元与集成测试（含 Playwright E2E 场景）

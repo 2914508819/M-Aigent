@@ -38,7 +38,7 @@ async function main() {
       'INVALID_AUTO_START_EMBEDDED',
       'MAIGENT_AUTO_START_EMBEDDED 请填写 0 或 1。',
     );
-  const app = await startServer({ autoStartEmbedded: autoStart !== '0' });
+  const app = await startServer({ autoStartEmbedded: autoStart !== '0', selfRestart: true });
   const address = app.address();
   const host =
     typeof address === 'object' && address?.family === 'IPv6'

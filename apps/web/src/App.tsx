@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
   ChevronRight,
   Folder,
   FolderPlus,
@@ -212,6 +213,8 @@ export function App() {
     useWorkspace();
   const [page, setPage] = useState<Page>(currentPage);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerExpanded, setPickerExpanded] = useState<Set<string>>(new Set());
   const [statusTab, setStatusTab] = useState<StatusTab>('tasks');
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [serverVersion, setServerVersion] = useState('');
@@ -845,7 +848,8 @@ export function App() {
         setToast(`已删除会话「${conversation.title}」。`);
       }
       setDeleteTarget(null);
-      navigate('chat');
+      // Deleting from the drawer keeps the drawer open so the user can
+      // keep managing projects; active project already fell back above.
     });
   }
 
@@ -993,13 +997,23 @@ export function App() {
               onClick={() => setSidebarOpen(true)}
             />
             {page === 'chat' ? (
-              <>
+              <button
+                type="button"
+                className="chat-topbar-picker"
+                aria-label="选择项目会话"
+                aria-haspopup="dialog"
+                onClick={() => {
+                  setPickerExpanded(new Set([activeProject.id]));
+                  setPickerOpen(true);
+                }}
+              >
                 <span className="chat-topbar-folder" aria-hidden="true">
                   <Folder size={17} className={`folder-${activeProject.color}`} />
                 </span>
                 <span className="chat-topbar-project">{activeProject.name}</span>
                 <span className="chat-topbar-conversation">{activeConversation.title}</span>
-              </>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
             ) : (
               <>
                 <span className="breadcrumb-home">
@@ -1167,6 +1181,81 @@ export function App() {
             <X size={14} />
           </button>
         </div>
+      )}
+      {pickerOpen && (
+        <Modal
+          title="选择项目会话"
+          subtitle="展开项目，点会话切换。"
+          onClose={() => setPickerOpen(false)}
+        >
+          <div className="picker-list" role="listbox" aria-label="项目会话列表">
+            {sidebarProjects.map((project) => {
+              const expanded = pickerExpanded.has(project.id);
+              return (
+                <div className="picker-group" key={project.id}>
+                  <div
+                    className={`picker-project-row ${activeProject.id === project.id ? 'selected' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      className="project-expand"
+                      aria-label={`${expanded ? '收起' : '展开'}项目「${project.name}」的会话`}
+                      aria-expanded={expanded}
+                      onClick={() =>
+                        setPickerExpanded((current) => {
+                          const next = new Set(current);
+                          if (next.has(project.id)) next.delete(project.id);
+                          else next.add(project.id);
+                          return next;
+                        })
+                      }
+                    >
+                      <ChevronRight size={16} className={expanded ? 'expanded' : ''} />
+                    </button>
+                    <button
+                      type="button"
+                      className="picker-project"
+                      aria-current={activeProject.id === project.id ? 'true' : undefined}
+                      onClick={() => {
+                        selectProject(project);
+                        setPickerOpen(false);
+                      }}
+                    >
+                      <Folder size={16} className={`folder-${project.color}`} />
+                      <span>{project.name}</span>
+                      {project.pinned && <Pin size={11} aria-label="已置顶" />}
+                    </button>
+                  </div>
+                  {expanded && (
+                    <div className="picker-conversations">
+                      {sortConversations(project).map((conversation) => {
+                        const selected =
+                          activeProject.id === project.id &&
+                          activeConversation.id === conversation.id;
+                        return (
+                          <button
+                            type="button"
+                            key={conversation.id}
+                            className={`picker-conversation ${selected ? 'selected' : ''}`}
+                            aria-current={selected ? 'true' : undefined}
+                            onClick={() => {
+                              selectProject(project, conversation.id);
+                              setPickerOpen(false);
+                            }}
+                          >
+                            <span>{conversation.title}</span>
+                            {conversation.pinned && <Pin size={10} aria-label="已置顶" />}
+                            {selected && <Check size={14} aria-label="当前会话" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Modal>
       )}
       {newProjectOpen && (
         <Modal

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -19,6 +19,9 @@ import {
 import { Badge, IconButton } from '../components';
 import type { ChatMessage, Conversation, Project } from '../domain/types';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
+const MarkdownMessage = lazy(() =>
+  import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
+);
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 
@@ -224,8 +227,14 @@ export function ChatPage({
                         <span>存储回执</span>
                         {message.text}
                       </p>
+                    ) : message.role === 'assistant' ? (
+                      message.text && (
+                        <Suspense fallback={<p className="streaming-plain">{message.text}</p>}>
+                          <MarkdownMessage text={message.text} />
+                        </Suspense>
+                      )
                     ) : (
-                      message.text && <p>{message.text}</p>
+                      message.text && <p className="user-message-text">{message.text}</p>
                     )}
                     {message.attachments?.map((name, attachmentIndex) => (
                       <div className="message-attachment" key={`${name}-${attachmentIndex}`}>
@@ -283,9 +292,18 @@ export function ChatPage({
                     </span>
                   </div>
                   {streaming?.reasoning ? (
-                    <p className="streaming-reasoning">{streaming.reasoning}</p>
+                    <details className="turn-process" data-state="reasoning">
+                      <summary aria-expanded="false">
+                        {streaming.text ? '思考过程' : '正在思考…'}
+                      </summary>
+                      <p className="streaming-reasoning">{streaming.reasoning}</p>
+                    </details>
                   ) : null}
-                  {streaming?.text ? <p>{streaming.text}</p> : null}
+                  {streaming?.text ? (
+                    <p className="streaming-plain" data-streaming="text">
+                      {streaming.text}
+                    </p>
+                  ) : null}
                 </div>
               </article>
             )}

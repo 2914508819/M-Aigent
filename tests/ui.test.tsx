@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.3.6' },
+      app: { name: 'M-Aigent', version: '0.1.4.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.3.6', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.4.0', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2019,4 +2019,221 @@ test('侧边栏菜单在底部空间不够时向上翻转', async () => {
   } finally {
     Object.defineProperty(window, 'innerHeight', { value: original, configurable: true });
   }
+});
+
+test('顶栏项目文件夹弹窗选择项目会话，当前项高亮', async () => {
+  serverProjects = [
+    {
+      id: 'project-picker',
+      name: '弹窗项目',
+      directory: '/root/弹窗项目',
+      createdAt: new Date().toISOString(),
+      directoryStatus: 'ready',
+    },
+  ];
+  serverConversations.set(
+    'conversation-picker',
+    conversationRecord('conversation-picker', 'project-picker', '弹窗里的会话'),
+  );
+  const user = await start();
+  await waitFor(() =>
+    assert.ok(state().projects.some((project: any) => project.id === 'project-picker')),
+  );
+  await user.click(screen.getByRole('button', { name: '选择项目会话', exact: true }));
+  const dialog = screen.getByRole('dialog', { name: '选择项目会话' });
+  // Current root conversation is highlighted in the picker.
+  assert.ok(within(dialog).getByLabelText('当前会话'));
+  await user.click(
+    within(dialog).getByRole('button', { name: '展开项目「弹窗项目」的会话', exact: true }),
+  );
+  await user.click(within(dialog).getByRole('button', { name: '弹窗里的会话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
+  assert.equal(state().activeProjectId, 'project-picker');
+  assert.equal(state().activeConversationId, 'conversation-picker');
+  assert.equal(document.querySelector('.chat-topbar-project')?.textContent, '弹窗项目');
+});
+
+test('侧边抽屉删除当前项目后抽屉不关闭，自动切默认项目', async () => {
+  const user = await start();
+  await ensureChatProject(user);
+  const projectId = state().activeProjectId;
+  await user.click(screen.getByRole('button', { name: '展开导航', exact: true }));
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  assert.ok(sidebar.classList.contains('open'));
+  await user.click(
+    within(sidebar).getByRole('button', { name: '项目菜单：测试项目', exact: true }),
+  );
+  const menu = screen.getByRole('menu', { name: '项目菜单：测试项目' });
+  await user.click(within(menu).getByRole('menuitem', { name: /删除/ }));
+  const dialog = screen.getByRole('dialog', { name: '删除这个项目？' });
+  await user.click(within(dialog).getByRole('button', { name: '删除', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.some((project: any) => project.id === projectId),
+      false,
+    ),
+  );
+  assert.equal(state().activeProjectId, ROOT_PROJECT);
+  // Drawer stays open and usable after deletion.
+  assert.ok(sidebar.classList.contains('open'));
+  assert.ok(within(sidebar).getByRole('button', { name: '新建项目', exact: true }));
+});
+
+test('AI 回复 Markdown 渲染：表格/代码复制/图片灯箱/XSS 消毒，用户消息纯文本', async () => {
+  const now = new Date().toISOString();
+  const root = serverConversations.get(ROOT_CONVERSATION)!;
+  root.messages = [
+    {
+      id: 'md-user',
+      role: 'user',
+      text: '**用户粗体不应渲染**',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'md-assistant',
+      role: 'assistant',
+      text: [
+        '# 标题一',
+        '',
+        '| 列A | 列B |',
+        '| --- | --- |',
+        '| 甲 | 乙 |',
+        '',
+        '- [x] 已完成任务',
+        '- ~~删除线~~ 与 `行内代码`',
+        '',
+        '```js',
+        'const answer = 42; // 注释',
+        '```',
+        '',
+        '![示例图](https://example.com/pic.png)',
+        '',
+        '![坏图](https://example.com/broken.png)',
+        '',
+        '[危险链接](javascript:alert(1)) 与 <script>alert(2)</script>',
+      ].join('\n'),
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  let copied = '';
+  const user = await start();
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => (copied = text) },
+    configurable: true,
+  });
+  // Markdown chunk is lazy-loaded; wait for the rendered table.
+  const table = await screen.findByRole('table');
+  assert.ok(within(table).getByText('列A', { exact: true }));
+  assert.ok(within(table).getByText('乙', { exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '标题一' }));
+  assert.ok(document.querySelector('.markdown-body del'));
+  assert.ok(document.querySelector('.md-inline-code'));
+  const checkbox = document.querySelector(
+    ".markdown-body input[type='checkbox']",
+  ) as HTMLInputElement;
+  assert.equal(checkbox.checked, true);
+  assert.equal(checkbox.disabled, true);
+  // Code block: language label, highlighted keyword, copy button.
+  const codeBlock = document.querySelector('.md-codeblock')!;
+  assert.equal(codeBlock.getAttribute('data-language'), 'js');
+  assert.ok(codeBlock.querySelector('.tok-keyword'));
+  await user.click(within(codeBlock as HTMLElement).getByRole('button', { name: '复制代码' }));
+  await waitFor(() => assert.match(copied, /const answer = 42;/));
+  assert.ok(within(codeBlock as HTMLElement).getByText('已复制', { exact: true }));
+  // Image lightbox opens and closes.
+  await user.click(screen.getByRole('button', { name: '放大图片：示例图', exact: true }));
+  const lightbox = screen.getByRole('dialog', { name: '示例图' });
+  assert.ok(within(lightbox).getByRole('img', { name: '示例图' }));
+  await user.click(within(lightbox).getByRole('button', { name: '关闭图片预览', exact: true }));
+  assert.equal(screen.queryByRole('dialog', { name: '示例图' }), null);
+  // Broken image falls back to a placeholder.
+  const broken = screen.getByRole('img', { name: '坏图' });
+  fireEvent.error(broken);
+  await waitFor(() => assert.ok(screen.getByText(/图片加载失败：坏图/)));
+  // XSS: javascript: link is not an anchor, raw script is not rendered.
+  assert.equal(document.querySelector('.markdown-body script'), null);
+  assert.equal(
+    [...document.querySelectorAll('.markdown-body a')].some((anchor) =>
+      (anchor.getAttribute('href') ?? '').startsWith('javascript:'),
+    ),
+    false,
+  );
+  assert.ok(document.querySelector('.md-link-blocked'));
+  // User message stays literal plain text.
+  assert.ok(screen.getByText('**用户粗体不应渲染**', { exact: true }));
+  assert.equal(document.querySelector('.message-user .markdown-body'), null);
+});
+
+test('流式期间纯文本+思考折叠，完成后再完整 Markdown 渲染', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [],
+  };
+  const baseProps = {
+    project,
+    notify: () => {},
+    hints: true,
+    connected: true,
+    chatReady: true,
+    stopStreaming: () => {},
+    sendMessage: async () => true,
+    retryMessage: () => {},
+    openMigration: () => {},
+    openStatus: () => {},
+  };
+  const streamingConversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  project.conversations = [streamingConversation];
+  let view: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(
+      <ChatPage
+        {...baseProps}
+        conversation={streamingConversation}
+        sending
+        streaming={{ text: '**还没写完', reasoning: '先想一想' }}
+      />,
+    );
+  });
+  // Streaming: literal plain text (no markdown), reasoning folded by default.
+  assert.ok(screen.getByText('**还没写完', { exact: true }));
+  assert.equal(document.querySelector('.markdown-body'), null);
+  const process = document.querySelector('details.turn-process') as HTMLDetailsElement;
+  assert.ok(process);
+  assert.equal(process.open, false);
+  assert.ok(within(process).getByText('先想一想', { exact: true }));
+  // Completed: same content renders as markdown.
+  const doneConversation: any = {
+    ...streamingConversation,
+    messages: [
+      {
+        id: 'done-1',
+        role: 'assistant',
+        text: '**写完了**',
+        status: 'completed',
+        kind: 'message',
+      },
+    ],
+  };
+  await act(async () => {
+    view!.rerender(<ChatPage {...baseProps} conversation={doneConversation} sending={false} />);
+  });
+  await waitFor(() => assert.ok(document.querySelector('.markdown-body strong')));
+  assert.equal(document.querySelector('.markdown-body strong')?.textContent, '写完了');
 });

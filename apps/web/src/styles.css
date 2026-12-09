@@ -6725,14 +6725,26 @@ select {
   color: var(--text);
   border-color: color-mix(in srgb, var(--purple) 35%, var(--line));
 }
+/* Stats card pops UPWARD as an overlay above the pill (0.1.7.5):
+ * absolute positioning, never expands the layout downward, and no
+ * bounce/slide animation — it appears crisply and closes on outside
+ * tap / Esc / re-tap, so it never lingers over the composer. */
+.message-stats-popover-wrap {
+  position: relative;
+  display: inline-flex;
+}
 .message-stats-card {
-  flex: 1 1 100%;
-  margin: 6px 0 2px;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  width: min(320px, 78vw);
+  margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: var(--soft);
-  max-width: 360px;
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgb(20 16 40 / 22%);
 }
 .message-stats-row {
   display: flex;

@@ -370,7 +370,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.4' },
+      app: { name: 'M-Aigent', version: '0.1.7.5' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -423,7 +423,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.4', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.5', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2648,7 +2648,7 @@ test('成功回复可重新生成新版本，<1/2> 切换不新增用户消息',
   serverConversations.set(ROOT_CONVERSATION, chat);
   const user = await start();
   assert.ok(screen.getByText('第一版笑话', { exact: true }));
-  await user.click(screen.getByRole('button', { name: '重新生成这条回复', exact: true }));
+  await user.click(screen.getByRole('button', { name: '重写这条回复', exact: true }));
   assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
   assert.ok(screen.getByText('2/2', { exact: true }));
   assert.equal(messagePosts.length, 0);
@@ -3701,22 +3701,46 @@ test('消息底部输出数据与复制按钮（AI 与用户）', async () => {
       />,
     );
   });
-  // Stats are a pill next to copy/regenerate showing only duration;
-  // the messy one-line stats text is gone until expanded.
+  // Action row order: [重写] [复制] [耗时药丸]; stats pill shows only
+  // duration, messy one-line stats text is gone until expanded.
   assert.equal(document.querySelector('.message-stats'), null);
+  const actions = document.querySelector('.message-actions');
+  assert.ok(actions, '回复操作行应存在');
+  const actionLabels = [
+    ...actions!.querySelectorAll(':scope > button, :scope > span > button'),
+  ].map((button) => button.textContent?.trim());
+  assert.deepEqual(actionLabels.slice(0, 3), ['重写', '复制', '耗时 4s']);
   const pill = screen.getByRole('button', { name: '展开输出数据' });
   assert.match(pill.textContent ?? '', /耗时 4s/);
   assert.equal(document.querySelector('.message-stats-card'), null);
+  // Card pops UPWARD as an overlay: absolute above the pill, no
+  // downward layout expansion, no bounce animation.
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  const cardRule = styles.match(/\.message-stats-card \{([^}]*)\}/)?.[1] ?? '';
+  assert.match(cardRule, /position:\s*absolute/);
+  assert.match(cardRule, /bottom:\s*calc\(100% \+ 8px\)/);
+  assert.doesNotMatch(cardRule, /animation|transition/);
+  assert.match(styles, /\.message-stats-popover-wrap \{\s*position:\s*relative/);
   const user = userEvent.setup({ document: dom.window.document });
   await user.click(pill);
   const card = document.querySelector('.message-stats-card');
-  assert.ok(card, '点击药丸应展开数据卡片');
+  assert.ok(card, '点击药丸应弹出数据卡片');
   assert.match(card!.textContent ?? '', /example\/model-x/);
   assert.match(card!.textContent ?? '', /输入100 tok/);
   assert.match(card!.textContent ?? '', /输出50 tok/);
   assert.match(card!.textContent ?? '', /工具1 步/);
   await user.click(screen.getByRole('button', { name: '收起输出数据' }));
   assert.equal(document.querySelector('.message-stats-card'), null, '再点药丸应收起');
+  // Outside tap and Esc also close the overlay.
+  await user.click(screen.getByRole('button', { name: '展开输出数据' }));
+  assert.ok(document.querySelector('.message-stats-card'));
+  await user.click(document.body);
+  assert.equal(document.querySelector('.message-stats-card'), null, '点外部应关闭浮层');
+  await user.click(screen.getByRole('button', { name: '展开输出数据' }));
+  assert.ok(document.querySelector('.message-stats-card'));
+  await user.keyboard('{Escape}');
+  assert.equal(document.querySelector('.message-stats-card'), null, 'Esc 应关闭浮层');
   Object.defineProperty(navigator, 'clipboard', {
     value: { writeText: async (text: string) => copied.push(text) },
     configurable: true,

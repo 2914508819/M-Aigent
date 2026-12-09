@@ -126,11 +126,12 @@ function formatPillDuration(ms: number) {
   return formatDurationMs(ms);
 }
 
-/** Output data under an assistant reply as a pill next to copy /
- * regenerate: the pill shows only the duration (耗时 14s); tapping it
- * expands a card with model / token usage / cache / tool steps, and
- * tapping again collapses it. A text estimate stands in only when the
- * upstream reported no usage. */
+/** Output data under an assistant reply as a pill after 重写 / 复制:
+ * the pill shows only the duration (耗时 14s); tapping it pops a card
+ * UPWARD as an overlay above the pill (never expanding the layout
+ * downward, no bounce animation), with model / token usage / cache /
+ * tool steps. Tapping again, tapping outside, or Esc closes it. A
+ * text estimate stands in only when the upstream reported no usage. */
 function MessageStatsPill({
   message,
   estimateTokens,
@@ -139,6 +140,22 @@ function MessageStatsPill({
   estimateTokens: (text: string) => number;
 }) {
   const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
   const stats = message.stats;
   const toolCount = message.toolSteps?.length ?? 0;
   const rows: Array<[string, string]> = [];
@@ -162,20 +179,21 @@ function MessageStatsPill({
           ? `约 ${formatCount(estimateTokens(message.text))} tok`
           : '输出数据';
   return (
-    <>
+    <span className="message-stats-popover-wrap" ref={wrapRef}>
       <button
         type="button"
         className="message-stats-pill"
         aria-expanded={open}
+        aria-haspopup="dialog"
         aria-label={open ? '收起输出数据' : '展开输出数据'}
         onClick={() => setOpen((value) => !value)}
       >
         <Clock size={12} aria-hidden="true" />
         {label}
-        {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+        {open ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
       </button>
       {open && (
-        <dl className="message-stats-card" aria-label="输出数据详情">
+        <dl className="message-stats-card" role="dialog" aria-label="输出数据详情">
           {rows.map(([name, value]) => (
             <div key={name} className="message-stats-row">
               <dt>{name}</dt>
@@ -184,7 +202,7 @@ function MessageStatsPill({
           ))}
         </dl>
       )}
-    </>
+    </span>
   );
 }
 
@@ -1095,6 +1113,21 @@ export function ChatPage({
                     )}
                     {message.role === 'assistant' && !receipt && message.text && (
                       <div className="message-actions">
+                        {message.kind !== 'legacy' &&
+                          conversation.storage === 'server' &&
+                          !failedAssistant &&
+                          (isProject || isRoot) && (
+                            <button
+                              type="button"
+                              className="message-regenerate"
+                              aria-label="重写这条回复"
+                              disabled={sending || !writable}
+                              onClick={() => regenerate(message)}
+                            >
+                              <RotateCcw size={12} />
+                              重写
+                            </button>
+                          )}
                         <CopyMessageButton text={message.text} label="复制回复" />
                         <MessageStatsPill message={message} estimateTokens={estimateTokens} />
                         {message.kind !== 'legacy' && conversation.storage === 'server' && (
@@ -1134,18 +1167,6 @@ export function ChatPage({
                                   <ChevronRight size={13} />
                                 </button>
                               </span>
-                            )}
-                            {!failedAssistant && (isProject || isRoot) && (
-                              <button
-                                type="button"
-                                className="message-regenerate"
-                                aria-label="重新生成这条回复"
-                                disabled={sending || !writable}
-                                onClick={() => regenerate(message)}
-                              >
-                                <RotateCcw size={12} />
-                                重新生成
-                              </button>
                             )}
                           </>
                         )}

@@ -606,7 +606,7 @@ export async function createApp(options = {}) {
                       : '模型调用失败。',
                 };
                 const result = await chatStore.appendAssistantMessage(id, {
-                  text: `模型调用失败：${modelError.message}`,
+                  text: `模型调用失败（${modelError.code}）：${modelError.message}`,
                   status: 'failed',
                 });
                 sendJson(response, saved.replayed ? 200 : 201, {

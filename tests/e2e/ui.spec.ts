@@ -109,34 +109,18 @@ test('首页三个四字入口、简洁状态与自适应无横向溢出', async
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto('/');
-  await expect(
-    page.getByRole('heading', { name: '开始对话', level: 1, exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText(/先创建.*项目|先选择一个项目|开始对话/)).toBeVisible();
   await expect(
     page.locator('.welcome-visual, .welcome-description, .build-note, .eyebrow'),
   ).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: '把想法，交给可能。', exact: true })).toHaveCount(
+  await expect(page.getByRole('button', { name: '原型说明', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeVisible();
+  await expect(page.getByText(/尚无可用模型|模型列表不可用|读取模型中|fake\//)).toBeVisible();
+  await expect(page.locator('.preview-indicator')).toHaveText('已连接');
+  await expect(page.getByRole('button', { name: '在 root 目录新建会话', exact: true })).toHaveCount(
     0,
   );
-  await expect(page.getByText('从想法，到你的日常', { exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '原型说明', exact: true })).toHaveCount(1);
-  await expect(page.getByRole('button', { name: '原型说明', exact: true })).toBeVisible();
-  await expect(page.locator('.welcome-footnote')).toContainText('新建会话使用');
-  await expect(page.locator('.welcome-footnote')).toContainText('新建项目会创建独立目录');
-  await expect(page.getByRole('textbox', { name: '消息内容', exact: true })).toBeVisible();
-  await expect(page.getByText('会话保存在服务端', { exact: true })).toBeVisible();
-  await expect(page.getByText(/尚无可用模型|模型列表不可用|读取模型中/)).toBeVisible();
-  await expect(page.locator('.preview-indicator')).toHaveText('已连接');
-  await expect(page.locator('.migration-notice, .legacy-chat-note')).toHaveCount(0);
-  await expect(page.getByText('模型待接入', { exact: true })).toHaveCount(0);
-  await expect(page.locator('.suggestion-card strong')).toHaveText([
-    '新建项目',
-    '新建会话',
-    '继续推进',
-  ]);
-  await expect(
-    page.getByRole('button', { name: '在 root 目录新建会话', exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText('服务端已保存', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '发送消息', exact: true })).toBeDisabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(errors).toEqual([]);
@@ -157,7 +141,7 @@ test('项目目录校验、新建、消息回执与刷新恢复', async ({ page 
     .fill('这是一条测试消息 <script>test</script>');
   await page.getByRole('button', { name: '发送消息', exact: true }).click();
   await expect(page.getByText('存储回执', { exact: true })).toBeVisible();
-  await expect(page.getByText('服务端已保存', { exact: true }).first()).toBeVisible();
+  await expect(page.getByLabel('已保存').first()).toBeVisible();
   await expect(page.getByText(/尚未调用 AI、读取附件或启动任务/)).toBeVisible();
   await expect(
     page.getByText('这是一条测试消息 <script>test</script>', { exact: true }),
@@ -189,7 +173,7 @@ test('清空浏览器缓存并刷新后，服务端会话与消息仍可恢复�
   const message = page
     .locator('.messages article')
     .filter({ has: page.getByText(text, { exact: true }) });
-  await expect(message.getByText('服务端已保存', { exact: true })).toBeVisible();
+  await expect(message.getByLabel('已保存')).toBeVisible();
   const saved = await page.evaluate(() => {
     const state = JSON.parse(localStorage.getItem('m-aigent.ui-preview.v1')!);
     return { projectId: state.activeProjectId, conversationId: state.activeConversationId };
@@ -212,7 +196,7 @@ test('清空浏览器缓存并刷新后，服务端会话与消息仍可恢复�
   await openProjects(page);
   await page.getByRole('button', { name, exact: true }).click();
   await expect(page.getByText(text, { exact: true })).toBeVisible();
-  await expect(message.getByText('服务端已保存', { exact: true })).toBeVisible();
+  await expect(message.getByLabel('已保存')).toBeVisible();
   await expect(page.getByText('存储回执', { exact: true })).toHaveCount(1);
   const afterResponse = await page.request.get(
     `/api/conversations/${encodeURIComponent(saved.conversationId)}`,
@@ -342,7 +326,12 @@ test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏且窄屏不
   const heights = await page.evaluate(() => {
     const main = document.querySelector('main.routing-main')!.getBoundingClientRect();
     const frame = document.querySelector('iframe.routing-magpie-frame')!.getBoundingClientRect();
-    return { main: main.height, frame: frame.height, frameBottom: frame.bottom, mainBottom: main.bottom };
+    return {
+      main: main.height,
+      frame: frame.height,
+      frameBottom: frame.bottom,
+      mainBottom: main.bottom,
+    };
   });
   expect(Math.abs(heights.frame - heights.main)).toBeLessThanOrEqual(1);
   expect(Math.abs(heights.frameBottom - heights.mainBottom)).toBeLessThanOrEqual(1);
@@ -370,7 +359,5 @@ test('主题、紧凑布局、数据导出与重置确认', async ({ page }) => 
 test('损坏的浏览器缓存可恢复，不使页面白屏', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('m-aigent.ui-preview.v1', '{broken-json'));
   await page.goto('/');
-  await expect(
-    page.getByRole('heading', { name: '开始对话', level: 1, exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText(/先创建.*项目|先选择一个项目/)).toBeVisible();
 });

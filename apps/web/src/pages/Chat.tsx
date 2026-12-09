@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowUp,
-  ArrowUpRight,
   Check,
   ChevronDown,
   FileText,
   Folder,
   FolderPlus,
-  MessageCircle,
+  MessageCirclePlus,
   Paperclip,
   Plus,
+  RotateCcw,
   Server,
   ShieldCheck,
   Smartphone,
@@ -18,37 +19,21 @@ import {
   X,
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
-import type { Conversation, Project, UpdateWorkspace } from '../domain/types';
+import type { ChatMessage, Conversation, Project, UpdateWorkspace } from '../domain/types';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 
-const suggestions = [
-  {
-    id: 'project',
-    icon: FolderPlus,
-    color: 'amber',
-    title: '新建项目',
-    description: '取一个名字，创建目录并开始对话',
-  },
-  {
-    id: 'chat',
-    icon: MessageCircle,
-    color: 'teal',
-    title: '新建会话',
-    description: '在 root 默认目录，直接开始聊聊',
-  },
-  {
-    id: 'continue',
-    icon: Sparkles,
-    color: 'purple',
-    title: '继续推进',
-    description: '选择项目目录，接着上次的对话',
-  },
-] as const;
+function messageTime(message: ChatMessage) {
+  if (!message.createdAt) return '';
+  const date = new Date(message.createdAt);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
 
 export function ChatPage({
   project,
+  projects,
   conversation,
   update,
   notify,
@@ -59,13 +44,14 @@ export function ChatPage({
   sendMessage,
   retryMessage,
   openMigration,
-  rootDirectory,
   openNewProject,
-  newRootConversation,
+  newConversation,
+  selectProject,
   openContinue,
   openStatus,
 }: {
   project: Project;
+  projects: Project[];
   conversation: Conversation;
   update: UpdateWorkspace;
   notify: (text: string) => void;
@@ -82,9 +68,9 @@ export function ChatPage({
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
   openMigration: () => void;
-  rootDirectory: string;
   openNewProject: () => void;
-  newRootConversation: () => void;
+  newConversation: () => void;
+  selectProject: (project: Project) => void;
   openContinue: () => void;
   openStatus: () => void;
 }) {
@@ -136,164 +122,273 @@ export function ChatPage({
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [conversation.messages.length]);
+
+  const realProjects = projects.filter((item) => item.kind === 'project');
+  const isRoot = project.kind === 'root';
+  const isProject = project.kind === 'project';
   const sendLock = useRef(false);
-  const writable = conversation.storage === 'server' && chatReady;
-  async function send(event?: FormEvent) {
-    event?.preventDefault();
-    if (sendLock.current || sending || !writable || (!draft.trim() && attachments.length === 0))
-      return;
+  // Chat only happens inside a real project. The root/default conversation
+  // is kept for history compatibility and stays read-only here.
+  const writable = isProject && conversation.storage === 'server' && chatReady;
+
+  async function deliver(text: string, files: string[]) {
+    if (sendLock.current || sending || !writable || (!text.trim() && files.length === 0))
+      return false;
     sendLock.current = true;
     try {
-      const accepted = await sendMessage(
+      return await sendMessage(
         project,
         conversation,
-        draft.trim(),
-        attachments,
+        text.trim(),
+        files,
         selectedModel || undefined,
       );
-      if (accepted) {
-        setDraft('');
-        setAttachments([]);
-        textarea.current?.focus();
-      }
     } finally {
       sendLock.current = false;
     }
   }
+  async function send(event?: FormEvent) {
+    event?.preventDefault();
+    if (await deliver(draft, attachments)) {
+      setDraft('');
+      setAttachments([]);
+      textarea.current?.focus();
+    }
+  }
+  function retryFailed(index: number) {
+    const previous = [...conversation.messages.slice(0, index)]
+      .reverse()
+      .find((message) => message.role === 'user');
+    if (previous) void deliver(previous.text, previous.attachments ?? []);
+  }
+
+  const guide = (
+    <div className="project-guide" role="note" aria-label="先选择项目">
+      <span className="project-guide-icon">
+        <FolderPlus size={20} />
+      </span>
+      <div className="project-guide-text">
+        <strong>{realProjects.length ? '先选择一个项目再聊天' : '先创建一个项目再聊天'}</strong>
+        <span>
+          {realProjects.length
+            ? '对话归属于项目，不会再建到默认目录里。'
+            : '每个项目有自己的目录和对话，创建后就能直接开聊。'}
+          {conversation.messages.length > 0 && '下面的默认对话历史保留可看，不会被删。'}
+        </span>
+      </div>
+      <div className="project-guide-actions">
+        <button
+          type="button"
+          className="button button-primary"
+          aria-label="新建项目"
+          onClick={openNewProject}
+        >
+          <FolderPlus size={15} />
+          创建项目
+        </button>
+        {realProjects.length > 0 && (
+          <button type="button" className="button button-secondary" onClick={openContinue}>
+            选择已有项目
+          </button>
+        )}
+      </div>
+      {realProjects.length > 0 && (
+        <div className="project-guide-list">
+          {realProjects.map((item) => (
+            <button
+              type="button"
+              key={item.id}
+              className="project-guide-item"
+              onClick={() => selectProject(item)}
+            >
+              <Folder size={15} className={`folder-${item.color}`} />
+              <span>{item.name}</span>
+              <small>{item.conversations.length} 个对话</small>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="chat-layout">
       <section className="conversation-panel" aria-label="项目对话">
         <div className="conversation-header">
-          <div>
+          <div className="conversation-header-main">
             <span className={`project-icon folder-${project.color}`}>
               <Folder size={18} />
             </span>
-            <div>
-              <h2>{conversation.title}</h2>
+            <div className="conversation-header-titles">
+              <h2>{isRoot ? '默认对话（历史）' : project.name}</h2>
               <span className="conversation-directory" title={project.directory}>
-                {project.directory}
+                {isRoot ? '未选择项目' : `${conversation.title} · ${project.directory}`}
               </span>
             </div>
           </div>
           <div className="conversation-header-actions">
-            <Badge>
-              {project.kind === 'root'
-                ? 'root 默认对话'
-                : project.kind === 'project'
-                  ? '项目空间'
-                  : '浏览器示例'}
-            </Badge>
-            <IconButton
-              icon={Star}
-              className={project.favorite ? 'is-favorite' : ''}
-              label={project.favorite ? '取消收藏项目' : '收藏项目'}
-              onClick={() =>
-                update((current) => ({
-                  ...current,
-                  projects: current.projects.map((item) =>
-                    item.id === project.id ? { ...item, favorite: !item.favorite } : item,
-                  ),
-                }))
-              }
-            />
+            <label className="project-switcher" title="切换项目">
+              <Folder size={13} />
+              <select
+                aria-label="切换项目"
+                value={project.id}
+                onChange={(event) => {
+                  const next = projects.find((item) => item.id === event.target.value);
+                  if (next) selectProject(next);
+                }}
+              >
+                {projects
+                  .filter((item) => item.kind === 'root')
+                  .map((item) => (
+                    <option key={item.id} value={item.id}>
+                      默认对话（历史）
+                    </option>
+                  ))}
+                {realProjects.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+                {!isRoot && !realProjects.some((item) => item.id === project.id) && (
+                  <option value={project.id}>{project.name}</option>
+                )}
+              </select>
+              <ChevronDown size={12} />
+            </label>
+            {isProject && (
+              <IconButton
+                icon={MessageCirclePlus}
+                label="在当前项目新建会话"
+                onClick={newConversation}
+              />
+            )}
+            <IconButton icon={FolderPlus} label="创建新项目" onClick={openNewProject} />
+            {isProject && (
+              <IconButton
+                icon={Star}
+                className={project.favorite ? 'is-favorite' : ''}
+                label={project.favorite ? '取消收藏项目' : '收藏项目'}
+                onClick={() =>
+                  update((current) => ({
+                    ...current,
+                    projects: current.projects.map((item) =>
+                      item.id === project.id ? { ...item, favorite: !item.favorite } : item,
+                    ),
+                  }))
+                }
+              />
+            )}
           </div>
         </div>
-        <div className={`conversation-body ${conversation.messages.length ? 'has-messages' : ''}`}>
-          {conversation.messages.length === 0 ? (
-            <div className="welcome">
-              <h1>开始对话</h1>
-              <div className="suggestion-grid">
-                {suggestions.map(({ id, icon: Icon, color, title, description }) => (
-                  <button
-                    type="button"
-                    key={title}
-                    className="suggestion-card"
-                    aria-label={id === 'chat' ? '在 root 目录新建会话' : title}
-                    onClick={
-                      id === 'project'
-                        ? openNewProject
-                        : id === 'continue'
-                          ? openContinue
-                          : newRootConversation
-                    }
-                  >
-                    <span className={`suggestion-icon ${color}`}>
-                      <Icon size={19} strokeWidth={1.6} />
-                    </span>
-                    <strong>{title}</strong>
-                    {hints && <span className="suggestion-description">{description}</span>}
-                    <ArrowUpRight size={14} className="suggestion-arrow" />
-                  </button>
-                ))}
-              </div>
-              <div className="welcome-footnote">
-                <Folder size={13} />
-                <span>
-                  新建会话使用 <code>{rootDirectory}</code>；新建项目会创建独立目录
+        <div className="conversation-body has-messages">
+          <div className="messages" aria-live="polite">
+            {isRoot && guide}
+            {isProject && conversation.messages.length === 0 && (
+              <div className="chat-empty">
+                <span className="chat-empty-icon">
+                  <Sparkles size={20} />
                 </span>
+                <strong>在「{project.name}」开始对话</strong>
+                {hints && <span>消息会保存在这个项目里，下面输入就能聊。</span>}
               </div>
-            </div>
-          ) : (
-            <div className="messages" aria-live="polite">
-              {conversation.messages.map((message) => (
-                <article key={message.id} className={`message message-${message.role}`}>
-                  <span
-                    className={`message-avatar ${message.role === 'assistant' ? 'assistant-avatar' : ''}`}
-                  >
-                    {message.role === 'assistant' ? <Sparkles size={17} /> : 'Y'}
-                  </span>
+            )}
+            {conversation.messages.map((message, index) => {
+              const failedAssistant = message.role === 'assistant' && message.status === 'failed';
+              const receipt = message.role === 'assistant' && message.kind === 'receipt';
+              return (
+                <article
+                  key={message.id}
+                  className={`message message-${message.role}${failedAssistant ? ' message-failed' : ''}${receipt ? ' message-receipt' : ''}`}
+                >
+                  {message.role === 'assistant' && !receipt && (
+                    <span className="message-avatar assistant-avatar" aria-hidden="true">
+                      <Sparkles size={15} />
+                    </span>
+                  )}
                   <div className="message-content">
-                    <div className="message-author">
-                      {message.role === 'assistant' ? 'M·Aigent' : '你'}
-                      {message.role === 'assistant' && (
-                        <Badge>
-                          {message.kind === 'receipt'
-                            ? '存储回执'
-                            : message.kind === 'legacy'
-                              ? '旧版记录'
-                              : message.status === 'failed'
-                                ? '调用失败'
-                                : 'AI 回复'}
-                        </Badge>
-                      )}
-                    </div>
-                    {message.text && <p>{message.text}</p>}
-                    {message.role === 'user' && conversation.storage === 'server' && (
-                      <div className={`message-delivery delivery-${message.status ?? 'completed'}`}>
-                        <span>
-                          {message.status === 'sending'
-                            ? '发送中…'
-                            : message.status === 'failed'
-                              ? message.outcomeUnknown
-                                ? '结果待核对'
-                                : '发送失败'
-                              : '服务端已保存'}
-                        </span>
-                        {message.status === 'failed' && (
-                          <button
-                            type="button"
-                            aria-label="核对并重试消息"
-                            onClick={() => retryMessage(message.id)}
-                          >
-                            核对并重试
-                          </button>
+                    {message.role === 'assistant' && !receipt && !failedAssistant && (
+                      <div className="message-author">
+                        M·Aigent
+                        {message.kind === 'legacy' && <Badge>旧版记录</Badge>}
+                        {messageTime(message) && (
+                          <time className="message-time">{messageTime(message)}</time>
                         )}
-                        {message.error && <small>{message.error}</small>}
                       </div>
                     )}
-                    {message.attachments?.map((name, index) => (
-                      <div className="message-attachment" key={`${name}-${index}`}>
-                        <Paperclip size={14} />
+                    {failedAssistant ? (
+                      <div className="message-error" role="alert">
+                        <AlertTriangle size={16} aria-hidden="true" />
+                        <div className="message-error-text">
+                          <strong>模型调用失败</strong>
+                          <span>
+                            {message.text.replace(/^模型调用失败[：:]/, '') || '上游没有返回。'}
+                          </span>
+                        </div>
+                        {isProject && (
+                          <button
+                            type="button"
+                            className="message-retry"
+                            aria-label="重试这条消息"
+                            disabled={sending}
+                            onClick={() => retryFailed(index)}
+                          >
+                            <RotateCcw size={13} />
+                            重试
+                          </button>
+                        )}
+                      </div>
+                    ) : receipt ? (
+                      <p className="message-receipt-text">
+                        <span>存储回执</span>
+                        {message.text}
+                      </p>
+                    ) : (
+                      message.text && <p>{message.text}</p>
+                    )}
+                    {message.attachments?.map((name, attachmentIndex) => (
+                      <div className="message-attachment" key={`${name}-${attachmentIndex}`}>
+                        <Paperclip size={13} />
                         {name}
                         <small>仅名称</small>
                       </div>
                     ))}
+                    {message.role === 'user' && (
+                      <div className="message-meta">
+                        {messageTime(message) && (
+                          <time className="message-time">{messageTime(message)}</time>
+                        )}
+                        {message.status === 'sending' && <span>发送中…</span>}
+                        {message.status === 'completed' && conversation.storage === 'server' && (
+                          <span className="message-saved" aria-label="已保存">
+                            <Check size={11} />
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {message.role === 'user' && message.status === 'failed' && (
+                      <div className="message-error" role="alert">
+                        <AlertTriangle size={16} aria-hidden="true" />
+                        <div className="message-error-text">
+                          <strong>{message.outcomeUnknown ? '发送结果待核对' : '发送失败'}</strong>
+                          {message.error && <span>{message.error}</span>}
+                        </div>
+                        <button
+                          type="button"
+                          className="message-retry"
+                          aria-label="核对并重试消息"
+                          onClick={() => retryMessage(message.id)}
+                        >
+                          <RotateCcw size={13} />
+                          核对并重试
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </article>
-              ))}
-              <div ref={messageEnd} />
-            </div>
-          )}
+              );
+            })}
+            <div ref={messageEnd} />
+          </div>
         </div>
         <div className="composer-area">
           <form className="composer" onSubmit={send}>
@@ -318,9 +413,7 @@ export function ChatPage({
               ref={textarea}
               aria-label="消息内容"
               placeholder={
-                project.kind === 'root'
-                  ? '今天想做些什么？直接聊聊，或先新建一个项目。'
-                  : `继续聊聊「${project.name}」，这次想推进什么？`
+                isRoot ? '先创建或选择一个项目，再开始对话' : `在「${project.name}」里聊聊…`
               }
               maxLength={4000}
               disabled={!writable}
@@ -358,7 +451,6 @@ export function ChatPage({
                     event.target.value = '';
                   }}
                 />
-                <span className="composer-tool-separator" />
                 {models === null ? (
                   <span className="model-placeholder" title="正在从 Magpie 读取模型列表">
                     <span className="model-dot" />
@@ -393,23 +485,33 @@ export function ChatPage({
                   </label>
                 )}
               </div>
-              <div className="composer-send">
-                <span>Enter 发送</span>
-                <button
-                  type="submit"
-                  className="send-button"
-                  disabled={!writable || sending || (!draft.trim() && attachments.length === 0)}
-                  aria-label="发送消息"
-                >
-                  <ArrowUp size={20} strokeWidth={1.8} />
-                </button>
-              </div>
+              <button
+                type="submit"
+                className="send-button"
+                disabled={!writable || sending || (!draft.trim() && attachments.length === 0)}
+                aria-label="发送消息"
+              >
+                <ArrowUp size={19} strokeWidth={2} />
+              </button>
             </div>
           </form>
           <div className="composer-footnote">
             <ShieldCheck size={12} />
-            {conversation.storage === 'server' ? (
-              <span>会话保存在服务端</span>
+            {isRoot ? (
+              <>
+                <span>默认对话只保留历史，新对话请先选项目</span>
+                <button
+                  type="button"
+                  className="composer-history-link"
+                  aria-label="在设置中管理旧会话"
+                  title="旧记录保持只读，可在设置中迁移后继续发送"
+                  onClick={openMigration}
+                >
+                  只读记录
+                </button>
+              </>
+            ) : conversation.storage === 'server' ? (
+              <span>会话保存在服务端 · Enter 发送，Shift + Enter 换行</span>
             ) : (
               <button
                 type="button"
@@ -421,7 +523,6 @@ export function ChatPage({
                 只读记录
               </button>
             )}
-            <span className="composer-keyboard-note">Shift + Enter 换行</span>
           </div>
         </div>
       </section>
@@ -437,36 +538,33 @@ export function ChatPage({
               <Check size={11} />
             </span>
           </div>
-          <h4>{project.name}</h4>
+          <h4>{isRoot ? '尚未选择项目' : project.name}</h4>
           <p className="context-description">
-            {project.kind === 'root'
-              ? '未指定项目时，从 root 目录开始。'
-              : '一个项目，一个独立文件夹。'}
+            {isRoot ? '创建或选择项目后，对话会归到项目目录里。' : '一个项目，一个独立文件夹。'}
             <br />
             {conversation.storage === 'server'
               ? '会话和消息由 Node 主脑保存。'
               : '旧版记录保存在当前浏览器。'}
           </p>
-          <div className="context-directory">
-            <Folder size={13} />
-            <code>{project.directory}</code>
-          </div>
+          {!isRoot && (
+            <div className="context-directory">
+              <Folder size={13} />
+              <code>{project.directory}</code>
+            </div>
+          )}
           <span className="directory-note">
-            {project.directoryStatus === 'ready'
-              ? project.kind === 'root'
-                ? '默认工作目录 · 已核对'
-                : '真实项目目录 · 已就绪'
-              : project.directoryStatus === 'missing'
-                ? '目录已缺失 · 继续前需检查'
-                : project.kind
-                  ? '目录待核对 · 等待 Node.js 服务'
-                  : '旧版规划目录 · 未创建'}
+            {isRoot
+              ? '默认对话历史保留，不再新建'
+              : project.directoryStatus === 'ready'
+                ? '真实项目目录 · 已就绪'
+                : project.directoryStatus === 'missing'
+                  ? '目录已缺失 · 继续前需检查'
+                  : '目录待核对 · 等待 Node.js 服务'}
           </span>
         </div>
         <div className="context-section">
           <div className="context-heading">
             <h3>空间概览</h3>
-            <MessageCircle size={14} />
           </div>
           <div className="context-stat">
             <span>项目对话</span>
@@ -481,16 +579,12 @@ export function ChatPage({
                 .padStart(2, '0')}
             </strong>
           </div>
-          <div className="context-stat">
-            <span>真实执行任务</span>
-            <strong>00</strong>
-          </div>
         </div>
         <div className="context-section">
           <div className="context-heading">
             <h3>工作环境</h3>
             <button type="button" onClick={openStatus} aria-label="查看设备状态">
-              <ArrowUpRight size={15} />
+              查看
             </button>
           </div>
           <div className="environment-row">

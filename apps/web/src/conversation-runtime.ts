@@ -93,13 +93,19 @@ export async function createConversation(id: string, projectId: string, title = 
     }),
   );
 }
-export async function appendMessage(conversationId: string, input: MessageInput) {
-  return conversationResult(
-    await post<{ conversation: ServerConversation }>(
-      `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
-      input,
-    ),
+export interface ModelError {
+  code: string;
+  message: string;
+}
+export async function appendMessage(
+  conversationId: string,
+  input: MessageInput,
+): Promise<{ conversation: ServerConversation; modelError?: ModelError }> {
+  const result = await post<{ conversation: ServerConversation; modelError?: ModelError }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+    input,
   );
+  return { conversation: conversationResult(result), modelError: result.modelError };
 }
 export async function importConversations(payload: LegacyImport) {
   const result = await post<{ conversations: ServerConversation[] }>(
@@ -183,7 +189,11 @@ export function mergeConversations(
       const messages: ChatMessage[] = [...conversation.messages];
       // There is no deletion endpoint in v1. Keep records confirmed by a newer request.
       for (const message of current?.messages ?? [])
-        if (message.status === 'completed' && !messages.some((item) => item.id === message.id))
+        if (
+          (message.status === 'completed' ||
+            (message.role === 'assistant' && message.status === 'failed')) &&
+          !messages.some((item) => item.id === message.id)
+        )
           messages.push(message);
       return {
         ...conversation,
@@ -208,7 +218,11 @@ export function mergeConversations(
     if (!conversations.length) return project;
     for (const conversation of conversations) {
       conversation.messages = conversation.messages.filter(
-        (message) => message.status !== 'sending' && message.status !== 'failed',
+        // Failed assistant replies carry the visible model error; only the
+        // local user outbox entries are re-added below.
+        (message) =>
+          message.role === 'assistant' ||
+          (message.status !== 'sending' && message.status !== 'failed'),
       );
       for (const pending of outbox.filter((item) => item.conversationId === conversation.id))
         if (!conversation.messages.some((message) => message.id === pending.id))

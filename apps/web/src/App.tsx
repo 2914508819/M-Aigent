@@ -147,7 +147,7 @@ export function App() {
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'j') {
         event.preventDefault();
-        newConversation();
+        newConversationRef.current();
       }
       if (event.key === 'Escape') setSidebarOpen(false);
     };
@@ -186,7 +186,8 @@ export function App() {
     const id =
       conversationId ??
       project.conversations.find((chat) => chat.id === project.lastConversationId)?.id ??
-      project.conversations[0].id;
+      project.conversations[0]?.id ??
+      state.activeConversationId;
     update((current) => ({
       ...current,
       activeProjectId: project.id,
@@ -198,9 +199,17 @@ export function App() {
     navigate('chat');
   }
   function newConversation() {
-    void chats.createRoot();
-    navigate('chat');
+    if (activeProject.kind === 'project') {
+      void chats.createInProject(activeProject.id);
+      navigate('chat');
+    } else {
+      // No project selected yet: guide to creating one instead of
+      // silently starting a conversation in the root directory.
+      openNewProject();
+    }
   }
+  const newConversationRef = useRef(newConversation);
+  newConversationRef.current = newConversation;
   async function refreshRuntime() {
     setRuntimeLoading(true);
     try {
@@ -451,15 +460,22 @@ export function App() {
                         {conversation.title}
                       </button>
                     ))}
-                    <button
-                      type="button"
-                      className="new-conversation"
-                      disabled={chats.createBusy}
-                      onClick={newConversation}
-                    >
-                      <Plus size={13} />
-                      新建会话
-                    </button>
+                    {project.kind === 'project' ? (
+                      <button
+                        type="button"
+                        className="new-conversation"
+                        disabled={chats.createBusy}
+                        onClick={newConversation}
+                      >
+                        <Plus size={13} />
+                        新建会话
+                      </button>
+                    ) : (
+                      <button type="button" className="new-conversation" onClick={openNewProject}>
+                        <FolderPlus size={13} />
+                        创建项目后聊天
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -558,6 +574,7 @@ export function App() {
           {page === 'chat' && (
             <ChatPage
               project={activeProject}
+              projects={state.projects}
               conversation={activeConversation}
               update={update}
               notify={setToast}
@@ -570,9 +587,9 @@ export function App() {
               sendMessage={chats.send}
               retryMessage={chats.retry}
               openMigration={() => navigate('settings')}
-              rootDirectory={rootDirectory}
               openNewProject={openNewProject}
-              newRootConversation={newConversation}
+              newConversation={newConversation}
+              selectProject={(project) => selectProject(project)}
               openContinue={openContinue}
               openStatus={() => {
                 setStatusTab('devices');

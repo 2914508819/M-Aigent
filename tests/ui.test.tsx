@@ -98,7 +98,7 @@ interface ServerMessage {
   role: 'user' | 'assistant';
   text: string;
   attachments?: string[];
-  status: 'completed';
+  status: 'completed' | 'failed';
   kind: 'message' | 'receipt' | 'legacy';
   createdAt: string;
   updatedAt: string;
@@ -128,7 +128,23 @@ function deferResponse() {
   return { promise, resolve };
 }
 function rootConversation() {
-  return serverConversations.get(ROOT_CONVERSATION)!;
+  // Chat now belongs to a project; assertions follow the active server
+  // conversation (root history remains available via ROOT_CONVERSATION).
+  try {
+    return (
+      serverConversations.get(state().activeConversationId) ??
+      serverConversations.get(ROOT_CONVERSATION)!
+    );
+  } catch {
+    return serverConversations.get(ROOT_CONVERSATION)!;
+  }
+}
+async function ensureChatProject(user: ReturnType<typeof userEvent.setup>) {
+  if (!screen.queryByText(/先创建.*项目|先选择一个项目/)) return;
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  await user.type(screen.getByLabelText('项目名称', { exact: true }), '测试项目');
+  await user.click(screen.getByRole('button', { name: '创建项目并开始对话', exact: true }));
+  await waitFor(() => assert.equal(screen.queryByRole('dialog'), null));
 }
 function localConversation(id = state().activeConversationId) {
   return state()
@@ -136,6 +152,7 @@ function localConversation(id = state().activeConversationId) {
     .find((chat: any) => chat.id === id);
 }
 async function sendMessage(user: ReturnType<typeof userEvent.setup>, text: string) {
+  await ensureChatProject(user);
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), text);
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
 }
@@ -144,7 +161,11 @@ async function waitForSaved(text: string) {
     const message = screen
       .getByText(text, { exact: true, selector: '.message-content p' })
       .closest('article')!;
-    assert.ok(within(message).getByText('服务端已保存', { exact: true }));
+    // Saved state is a small check, not big internal copy in the thread.
+    assert.equal(within(message).queryByText('服务端已保存', { exact: true }), null);
+    assert.ok(
+      within(message).queryByLabelText('已保存') || message.classList.contains('message-assistant'),
+    );
   });
 }
 let serverProjects: any[] = [];
@@ -161,6 +182,7 @@ let loseCreateResponse = false;
 let loseMessageResponse = false;
 let failMessageRequest = false;
 let failConversationCreate = false;
+let failModelReply = false;
 let deferredMessageResponse: ReturnType<typeof deferResponse> | null = null;
 let postCount = 0;
 let inspectCount = 0;
@@ -345,15 +367,25 @@ globalThis.fetch = async (input, options) => {
           createdAt: now,
           updatedAt: now,
         },
-        {
-          id: `receipt-${body.id}`,
-          role: 'assistant',
-          text: '消息已保存在服务端。尚未调用 AI、读取附件或启动任务。',
-          kind: 'receipt',
-          status: 'completed',
-          createdAt: now,
-          updatedAt: now,
-        },
+        failModelReply
+          ? {
+              id: `failed-${body.id}`,
+              role: 'assistant' as const,
+              text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
+              kind: 'message' as const,
+              status: 'failed' as const,
+              createdAt: now,
+              updatedAt: now,
+            }
+          : {
+              id: `receipt-${body.id}`,
+              role: 'assistant' as const,
+              text: '消息已保存在服务端。尚未调用 AI、读取附件或启动任务。',
+              kind: 'receipt' as const,
+              status: 'completed' as const,
+              createdAt: now,
+              updatedAt: now,
+            },
       );
       conversation.updatedAt = now;
     }
@@ -362,7 +394,21 @@ globalThis.fetch = async (input, options) => {
       throw new TypeError('message response lost');
     }
     if (deferredMessageResponse) await deferredMessageResponse.promise;
-    return json({ conversation, replayed }, replayed ? 200 : 201);
+    return json(
+      {
+        conversation,
+        replayed,
+        ...(failModelReply && !replayed
+          ? {
+              modelError: {
+                code: 'DIRECT_UPSTREAM_FAILED',
+                message: '直连模型请求失败（HTTP 400）：Upstream request failed',
+              },
+            }
+          : {}),
+      },
+      replayed ? 200 : 201,
+    );
   }
   const conversationPath = path.match(/^\/api\/conversations\/([^/]+)$/);
   if (conversationPath && method === 'GET') {
@@ -390,6 +436,7 @@ beforeEach(() => {
   loseMessageResponse = false;
   failMessageRequest = false;
   failConversationCreate = false;
+  failModelReply = false;
   deferredMessageResponse = null;
   postCount = 0;
   inspectCount = 0;
@@ -402,44 +449,26 @@ afterEach(async () => {
   cleanup();
 });
 
-test('初始界面展示三个四字入口和简洁状态，收起重复开发提示', async () => {
+test('初始界面先引导创建项目，不在默认目录偷偷开聊', async () => {
   await start();
   assert.equal(
     within(screen.getByRole('navigation', { name: '主导航' })).getAllByRole('button').length,
     5,
   );
-  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  assert.ok(screen.getByRole('button', { name: '新建项目', exact: true }));
+  assert.equal(screen.queryByRole('button', { name: '在 root 目录新建会话', exact: true }), null);
   assert.equal(
-    document.querySelector('.welcome-visual, .welcome-description, .build-note, .eyebrow'),
-    null,
+    (screen.getByRole('textbox', { name: '消息内容', exact: true }) as HTMLTextAreaElement)
+      .disabled,
+    true,
   );
-  assert.equal(screen.queryByRole('heading', { name: '把想法，交给可能。', exact: true }), null);
-  assert.equal(screen.queryByText('从想法，到你的日常', { exact: true }), null);
-  assert.ok(screen.getByRole('button', { name: '原型说明', exact: true }));
-  assert.match(
-    document.querySelector('.welcome-footnote')?.textContent ?? '',
-    /新建会话使用\s*\/root；新建项目会创建独立目录/,
-  );
-  assert.ok(screen.getByRole('textbox', { name: '消息内容', exact: true }));
-  assert.ok(screen.getByText('会话保存在服务端', { exact: true }));
+  assert.ok(screen.getByText('默认对话只保留历史，新对话请先选项目', { exact: true }));
   const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
   assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
   assert.equal(document.querySelector('.preview-indicator')?.textContent, '已连接');
-  assert.equal(screen.queryByText('对话保存在服务端 · 未连接 AI 供应商'), null);
-  assert.equal(screen.queryByText(/模型待接入/), null);
-  assert.equal(document.querySelector('.migration-notice, .legacy-chat-note'), null);
-  assert.deepEqual(
-    Array.from(document.querySelectorAll('.suggestion-card strong'), (node) => node.textContent),
-    ['新建项目', '新建会话', '继续推进'],
-  );
-  assert.ok(screen.getByRole('button', { name: '新建会话', exact: true }));
-  assert.ok(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
-  assert.equal(
-    state().projects.find((project: any) => project.id === state().activeProjectId).directory,
-    '/root',
-  );
-  assert.ok(screen.getByRole('button', { name: '继续推进', exact: true }));
+  assert.equal(conversationPosts.length, 0);
   assert.equal(
     (screen.getByRole('button', { name: '发送消息', exact: true }) as HTMLButtonElement).disabled,
     true,
@@ -594,9 +623,10 @@ test('清空浏览器缓存后从服务端恢复同一对话和消息，不重�
   cleanup();
   localStorage.clear();
   sessionStorage.clear();
-  await start();
+  const again = await start();
+  await again.click(await screen.findByRole('button', { name: /测试项目.*个对话/ }));
   await waitForSaved('跨浏览器继续这条服务端记录');
-  assert.equal(state().activeConversationId, ROOT_CONVERSATION);
+  assert.equal(state().activeConversationId, saved.id);
   assert.equal(localConversation().storage, 'server');
   assert.deepEqual(rootConversation(), saved);
   assert.equal(messagePosts.length, 1);
@@ -604,7 +634,7 @@ test('清空浏览器缓存后从服务端恢复同一对话和消息，不重�
   assert.equal(screen.getAllByText('存储回执', { exact: true }).length, 1);
 });
 
-test('发送中只显示待发送消息，响应完成后显示服务端已保存与存储回执', async () => {
+test('发送中只显示待发送消息，响应完成后显示小字保存状态与存储回执', async () => {
   const user = await start();
   const gate = deferResponse();
   deferredMessageResponse = gate;
@@ -632,7 +662,7 @@ test('发送响应丢失后刷新按 outbox 同 ID 核对，服务端不会重�
   let user = await start();
   loseMessageResponse = true;
   await sendMessage(user, '响应丢失但已保存');
-  await waitFor(() => assert.ok(screen.getByText('结果待核对', { exact: true })));
+  await waitFor(() => assert.ok(screen.getByText('发送结果待核对', { exact: true })));
   assert.equal(rootConversation().messages.length, 2);
   assert.equal(messagePosts.length, 1);
   const messageId = messagePosts[0].id;
@@ -641,7 +671,7 @@ test('发送响应丢失后刷新按 outbox 同 ID 核对，服务端不会重�
   cleanup();
   apiOffline = true;
   user = await start();
-  await waitFor(() => assert.ok(screen.getByText('结果待核对', { exact: true })));
+  await waitFor(() => assert.ok(screen.getByText('发送结果待核对', { exact: true })));
   assert.equal(outbox()[0].id, messageId);
   assert.ok(screen.getByText('响应丢失但已保存', { exact: true, selector: '.message-content p' }));
   apiOffline = false;
@@ -680,52 +710,64 @@ test('明确发送失败保留消息与错误提示，重试沿用同 ID 并保�
   assert.equal(screen.queryByText('发送失败', { exact: true }), null);
 });
 
-test('root 新建会话 API 失败保留原会话，未确认前不切换或假报创建成功', async () => {
+test('项目内新建会话 API 失败保留原会话，未确认前不切换或假报创建成功', async () => {
   const user = await start();
-  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
+  await ensureChatProject(user);
   const previous = state();
+  const postsBefore = conversationPosts.length;
   failConversationCreate = true;
   await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
   await waitFor(() =>
     assert.ok(screen.getByRole('status').textContent?.includes('会话服务暂时离线')),
   );
-  assert.equal(conversationPosts.length, 1);
+  assert.equal(conversationPosts.length, postsBefore + 1);
   assert.equal(state().activeProjectId, previous.activeProjectId);
   assert.equal(state().activeConversationId, previous.activeConversationId);
-  assert.equal(state().projects[0].conversations.length, previous.projects[0].conversations.length);
-  assert.equal(serverConversations.size, 1);
-  assert.equal(postCount, 0);
-  assert.equal(screen.queryByText('已在 root 默认目录新建会话。', { exact: true }), null);
-});
-
-test('任意项目下的新建会话与快捷键均回到 root，原项目消息不变', async () => {
-  const user = await start();
-  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
-  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
-  await waitFor(() => assert.equal(state().projects[0].conversations.length, 2));
-  assert.equal(state().activeProjectId, 'root-workspace');
+  const project = state().projects.find((item: any) => item.id === previous.activeProjectId);
   assert.equal(
-    state().projects.find((project: any) => project.id === 'daily-ideas').conversations.length,
-    1,
+    project.conversations.length,
+    previous.projects.find((item: any) => item.id === previous.activeProjectId).conversations
+      .length,
   );
-  await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
-  await act(async () => fireEvent.keyDown(window, { key: 'j', ctrlKey: true }));
-  await waitFor(() => assert.equal(state().projects[0].conversations.length, 3));
-  assert.equal(state().activeProjectId, 'root-workspace');
-  assert.equal(serverConversations.size, 3);
-  assert.ok(conversationPosts.every(({ projectId }) => projectId === ROOT_PROJECT));
+  assert.equal(screen.queryByText(/已在项目.*新建会话/), null);
 });
 
-test('首页新建会话入口直接在 root 开启空会话而不创建目录', async () => {
+test('新建会话与快捷键都留在当前项目，不回到 root', async () => {
   const user = await start();
-  await user.click(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
-  await waitFor(() => assert.equal(state().projects[0].conversations.length, 2));
-  assert.equal(state().activeProjectId, 'root-workspace');
-  assert.equal(serverConversations.size, 2);
-  assert.equal(conversationPosts.length, 1);
-  assert.equal(localConversation().storage, 'server');
-  assert.equal(postCount, 0);
-  assert.equal(screen.queryByRole('dialog'), null);
+  await ensureChatProject(user);
+  const projectId = state().activeProjectId;
+  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.find((project: any) => project.id === projectId).conversations.length,
+      2,
+    ),
+  );
+  assert.equal(state().activeProjectId, projectId);
+  assert.equal(state().projects[0].conversations.length, 1);
+  await act(async () => fireEvent.keyDown(window, { key: 'j', ctrlKey: true }));
+  await waitFor(() =>
+    assert.equal(
+      state().projects.find((project: any) => project.id === projectId).conversations.length,
+      3,
+    ),
+  );
+  assert.equal(state().activeProjectId, projectId);
+  assert.ok(conversationPosts.every(({ projectId: owner }) => owner === projectId));
+});
+
+test('无项目时对话页引导创建项目，不在 root 新建会话', async () => {
+  const user = await start();
+  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
+  assert.equal(conversationPosts.length, 0);
+  assert.equal(serverConversations.size, 1);
+  await user.click(screen.getByRole('button', { name: '新建项目', exact: true }));
+  assert.ok(screen.getByRole('dialog'));
+  assert.equal(conversationPosts.length, 0);
 });
 
 test('继续推进弹窗展示目录，选择项目恢复已有对话而不另建', async () => {
@@ -739,12 +781,14 @@ test('继续推进弹窗展示目录，选择项目恢复已有对话而不另�
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '接上这段记录');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitForSaved('接上这段记录');
-  await user.click(screen.getByRole('button', { name: '新建会话', exact: true }));
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: '切换项目', exact: true }),
+    ROOT_PROJECT,
+  );
   await waitFor(() => assert.equal(state().activeProjectId, ROOT_PROJECT));
-  await user.click(screen.getByRole('button', { name: '继续推进', exact: true }));
+  await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
   const dialog = screen.getByRole('dialog');
   assert.ok(within(dialog).getByText('当前项目目录'));
-  assert.ok(within(dialog).getByText('/root/继续测试'));
   assert.equal(within(dialog).getAllByRole('radio').length, 2);
   await user.click(within(dialog).getByRole('radio', { name: /继续测试/ }));
   await user.click(within(dialog).getByRole('button', { name: '继续对话', exact: true }));
@@ -768,7 +812,7 @@ test('目录缺失会在继续前核对并阻止切换，不悄悄重建目录',
     directoryStatus: 'ready',
   });
   const user = await start();
-  await user.click(screen.getByRole('button', { name: '继续推进', exact: true }));
+  await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
   await user.click(screen.getByRole('radio', { name: /待检查目录/ }));
   serverProjects[0].directoryStatus = 'missing';
   await user.click(screen.getByRole('button', { name: '继续对话', exact: true }));
@@ -884,7 +928,7 @@ test('目录成功但默认会话失败保留项目操作，刷新后沿原编�
   assert.ok(screen.getByRole('status').textContent?.includes('项目目录已就绪'));
 });
 
-test('服务离线既不生成成功项目，也不假报 root 新建会话成功', async () => {
+test('服务离线既不生成成功项目，也不在 root 新建会话', async () => {
   apiOffline = true;
   const user = await start();
   const count = state().projects.length;
@@ -897,13 +941,15 @@ test('服务离线既不生成成功项目，也不假报 root 新建会话成�
   assert.equal(state().projects.length, count);
   assert.equal(postCount, 0);
   await user.click(screen.getByRole('button', { name: '稍后再说', exact: true }));
-  await user.click(screen.getByRole('button', { name: '在 root 目录新建会话', exact: true }));
-  await waitFor(() => assert.ok(screen.getAllByText(/连接中断|离线|待核对/).length));
+  assert.equal(screen.queryByRole('button', { name: '在 root 目录新建会话', exact: true }), null);
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
   assert.equal(state().activeConversationId, conversationId);
   assert.equal(state().projects[0].conversations.length, rootCount);
   assert.equal(state().projects[0].directoryStatus, 'unverified');
   assert.equal(serverConversations.size, 1);
-  assert.equal(screen.queryByText('已在 root 默认目录新建会话。', { exact: true }), null);
 });
 
 test('旧缓存迁移保留原会话并补 root；服务端目录跨浏览器记录恢复', async () => {
@@ -1151,7 +1197,7 @@ test('本地示例保持可查看但禁止发送，不会假冒已接入的服�
   assert.equal(importPosts.length, 0);
   assert.equal(localStorage.getItem(LEGACY_KEY), null);
   await user.click(screen.getByRole('button', { name: '日常灵感', exact: true }));
-  assert.ok(screen.getByRole('heading', { name: '随手记下的想法', exact: true }));
+  assert.ok(screen.getAllByRole('heading', { name: '日常灵感', exact: true }).length >= 1);
   assert.notEqual(localConversation().storage, 'server');
   assert.equal(
     (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
@@ -1198,14 +1244,15 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
   assert.equal(input.readOnly, true);
   await user.click(screen.getByRole('button', { name: '重置演示', exact: true }));
   await user.click(screen.getByRole('button', { name: '确认重置演示', exact: true }));
-  assert.equal(serverProjects.length, 1);
+  assert.equal(serverProjects.length, 2);
   assert.ok(state().projects.find((project: any) => project.id === 'persisted'));
   assert.deepEqual(rootConversation().messages, savedMessages);
   await navigate(user, /^对话/);
   await waitForSaved('重置以后仍在服务端');
   cleanup();
   localStorage.clear();
-  await start();
+  const again = await start();
+  await again.click(await screen.findByRole('button', { name: /测试项目.*个对话/ }));
   await waitForSaved('重置以后仍在服务端');
   assert.equal(messagePosts.length, 1);
 });
@@ -1363,14 +1410,14 @@ test('字段损坏但 JSON 有效的缓存也能恢复默认', async () => {
   saved.projects[0].conversations[0].messages = [{ id: 'bad', role: 'user', text: 123 }];
   localStorage.setItem(KEY, JSON.stringify(saved));
   await start();
-  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
   await waitFor(() => assert.deepEqual(state().projects[0].conversations[0].messages, []));
 });
 
 test('损坏本地缓存恢复默认，页面不白屏', async () => {
   localStorage.setItem(KEY, '{broken');
   await start();
-  assert.ok(screen.getByRole('heading', { name: '开始对话', level: 1, exact: true }));
+  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
   await waitFor(() => assert.equal(state().schemaVersion, 1));
 });
 
@@ -1405,4 +1452,55 @@ test('设置关于区显示版本，检查更新给出非 git 提示', async () 
   await user.click(screen.getByRole('button', { name: /检查更新/ }));
   assert.ok((await screen.findAllByText(/不是 git 仓库/)).length >= 1);
   assert.ok(screen.getByRole('button', { name: /重建并更新 Magpie/ }));
+});
+
+test('模型调用失败显示醒目错误条含上游状态与代码，可重试', async () => {
+  const user = await start();
+  failModelReply = true;
+  await sendMessage(user, '会失败的问题');
+  const banner = await screen.findByRole('alert');
+  assert.match(banner.textContent ?? '', /模型调用失败/);
+  assert.match(banner.textContent ?? '', /HTTP 400/);
+  assert.match(banner.textContent ?? '', /DIRECT_UPSTREAM_FAILED/);
+  assert.equal(screen.queryByText('服务端已保存', { exact: true }), null);
+  failModelReply = false;
+  await user.click(within(banner).getByRole('button', { name: '重试这条消息', exact: true }));
+  await waitFor(() => assert.equal(messagePosts.length, 2));
+  assert.equal(messagePosts[1].text, '会失败的问题');
+  assert.ok(await screen.findByText('存储回执', { exact: true }));
+});
+
+test('root 历史保留可看，但引导选项目且不能直接发新消息', async () => {
+  const root = serverConversations.get(ROOT_CONVERSATION)!;
+  const now = new Date().toISOString();
+  root.messages.push(
+    {
+      id: 'root-old-user',
+      role: 'user',
+      text: '旧的默认对话消息',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'root-old-failed',
+      role: 'assistant',
+      text: '模型调用失败（MODEL_NOT_CONFIGURED）：尚未配置模型。',
+      status: 'failed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  );
+  await start();
+  assert.ok(screen.getByText('先创建一个项目再聊天', { exact: true }));
+  assert.ok(screen.getByText('旧的默认对话消息', { exact: true }));
+  assert.match(screen.getByRole('alert').textContent ?? '', /MODEL_NOT_CONFIGURED/);
+  assert.equal(
+    (screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement).disabled,
+    true,
+  );
+  assert.equal(conversationPosts.length, 0);
+  assert.equal(messagePosts.length, 0);
 });

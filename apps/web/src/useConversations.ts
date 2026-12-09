@@ -132,19 +132,12 @@ export function useConversations({
       try {
         const result = await loadConversations();
         const records = [...result.conversations];
-        for (const projectId of [
-          ROOT_PROJECT_ID,
-          ...snapshot.projects.map((project) => project.id),
-        ]) {
+        // Never silently create a root conversation: chat belongs to a
+        // project the user created or picked. Root history, when it
+        // already exists on the server, is loaded as-is below.
+        for (const projectId of snapshot.projects.map((project) => project.id)) {
           if (!records.some((conversation) => conversation.projectId === projectId))
-            records.push(
-              await createConversation(
-                projectId === ROOT_PROJECT_ID
-                  ? 'root-first-chat'
-                  : `conversation-${projectId}-first`,
-                projectId,
-              ),
-            );
+            records.push(await createConversation(`conversation-${projectId}-first`, projectId));
         }
         apply(records);
         if (alive.current) {
@@ -184,72 +177,80 @@ export function useConversations({
       (conversation) => conversation.projectId === projectId,
     );
     const conversation =
-      existing ??
-      (await createConversation(
-        projectId === ROOT_PROJECT_ID ? 'root-first-chat' : `conversation-${projectId}-first`,
-        projectId,
-      ));
+      existing ?? (await createConversation(`conversation-${projectId}-first`, projectId));
     return conversation;
   }, []);
 
-  const createRoot = useCallback(async () => {
-    if (creating.current) return;
-    if (!context.current.runtime || !context.current.ready) {
-      context.current.notify('会话服务尚未连接，新建会话未创建；请先重新连接。');
-      return;
-    }
-    creating.current = true;
-    setCreateBusy(true);
-    try {
-      let attempt: { id: string; projectId: string; rootDirectory: string };
-      const raw = sessionStorage.getItem(CREATE_KEY);
-      if (raw) {
-        attempt = JSON.parse(raw);
-        if (
-          attempt.rootDirectory !== context.current.runtime.rootDirectory ||
-          typeof attempt.id !== 'string' ||
-          attempt.projectId !== ROOT_PROJECT_ID
-        )
-          throw new Error('上次新建会话操作属于另一工作根目录，请核对后再继续。');
-      } else {
-        attempt = {
-          id: uid('conversation'),
-          projectId: ROOT_PROJECT_ID,
-          rootDirectory: context.current.runtime.rootDirectory,
-        };
-        sessionStorage.setItem(CREATE_KEY, JSON.stringify(attempt));
+  const createInProject = useCallback(
+    async (projectId: string) => {
+      if (creating.current) return;
+      if (!context.current.runtime || !context.current.ready) {
+        context.current.notify('会话服务尚未连接，新建会话未创建；请先重新连接。');
+        return;
       }
-      let conversation: ServerConversation;
+      if (projectId === ROOT_PROJECT_ID) {
+        context.current.notify('先创建或选择一个项目，再开始新对话。');
+        return;
+      }
+      creating.current = true;
+      setCreateBusy(true);
       try {
-        conversation = await getConversation(attempt.id);
-      } catch (failure) {
-        if (!(failure instanceof ApiError) || failure.status !== 404) throw failure;
-        conversation = await createConversation(attempt.id, attempt.projectId);
-      }
-      apply([conversation]);
-      update((current) => ({
-        ...current,
-        activeProjectId: ROOT_PROJECT_ID,
-        activeConversationId: conversation.id,
-        projects: current.projects.map((project) =>
-          project.id === ROOT_PROJECT_ID
-            ? { ...project, lastConversationId: conversation.id }
-            : project,
-        ),
-      }));
-      sessionStorage.removeItem(CREATE_KEY);
-      context.current.notify('已在 root 默认目录新建会话。');
-    } catch (failure) {
-      if (failure instanceof ApiError && [400, 409, 422].includes(failure.status))
+        let attempt: { id: string; projectId: string; rootDirectory: string };
+        const raw = sessionStorage.getItem(CREATE_KEY);
+        if (raw) {
+          attempt = JSON.parse(raw);
+          if (
+            attempt.rootDirectory !== context.current.runtime.rootDirectory ||
+            typeof attempt.id !== 'string' ||
+            attempt.projectId !== projectId
+          )
+            throw new Error('上次新建会话操作属于另一工作根目录，请核对后再继续。');
+        } else {
+          attempt = {
+            id: uid('conversation'),
+            projectId,
+            rootDirectory: context.current.runtime.rootDirectory,
+          };
+          sessionStorage.setItem(CREATE_KEY, JSON.stringify(attempt));
+        }
+        let conversation: ServerConversation;
+        try {
+          conversation = await getConversation(attempt.id);
+        } catch (failure) {
+          if (!(failure instanceof ApiError) || failure.status !== 404) throw failure;
+          conversation = await createConversation(attempt.id, attempt.projectId);
+        }
+        apply([conversation]);
+        update((current) => ({
+          ...current,
+          activeProjectId: projectId,
+          activeConversationId: conversation.id,
+          projects: current.projects.map((project) =>
+            project.id === projectId
+              ? { ...project, lastConversationId: conversation.id }
+              : project,
+          ),
+        }));
         sessionStorage.removeItem(CREATE_KEY);
-      context.current.notify(
-        `新建会话未确认：${(failure as Error).message} 再点新建会话会沿用原编号核对。`,
-      );
-    } finally {
-      creating.current = false;
-      if (alive.current) setCreateBusy(false);
-    }
-  }, [apply, update]);
+        const projectName = context.current.state.projects.find(
+          (project) => project.id === projectId,
+        )?.name;
+        context.current.notify(
+          projectName ? `已在项目「${projectName}」新建会话。` : '已新建会话。',
+        );
+      } catch (failure) {
+        if (failure instanceof ApiError && [400, 409, 422].includes(failure.status))
+          sessionStorage.removeItem(CREATE_KEY);
+        context.current.notify(
+          `新建会话未确认：${(failure as Error).message} 再点新建会话会沿用原编号核对。`,
+        );
+      } finally {
+        creating.current = false;
+        if (alive.current) setCreateBusy(false);
+      }
+    },
+    [apply, update],
+  );
 
   const deliver = useCallback(
     async (pending: PendingMessage) => {
@@ -269,13 +270,15 @@ export function useConversations({
           apply([observed]);
           return;
         }
-        const conversation = await appendMessage(pending.conversationId, {
+        const result = await appendMessage(pending.conversationId, {
           id: pending.id,
           text: pending.text,
           ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
           ...(pending.model ? { model: pending.model } : {}),
         });
-        apply([conversation]);
+        apply([result.conversation]);
+        if (result.modelError && alive.current)
+          context.current.notify(`模型调用失败：${result.modelError.message}`);
       } catch (failure) {
         const unknown =
           !(failure instanceof ApiError) || failure.status === 0 || failure.status >= 500;
@@ -317,7 +320,11 @@ export function useConversations({
       attachments: string[],
       model?: string,
     ) => {
-      if (!context.current.ready || conversation.storage !== 'server' || !project.kind) {
+      if (project.kind !== 'project') {
+        context.current.notify('先创建或选择一个项目，再开始对话。');
+        return false;
+      }
+      if (!context.current.ready || conversation.storage !== 'server') {
         context.current.notify('请连接会话服务后发送；旧版浏览器对话可先迁移。');
         return false;
       }
@@ -423,7 +430,7 @@ export function useConversations({
     migrationBusy,
     refresh,
     ensureProject,
-    createRoot,
+    createInProject,
     send,
     retry,
     migrate,

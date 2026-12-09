@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
+import { APP_VERSION } from '../core/version.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -406,7 +407,7 @@ export async function createApp(options = {}) {
             service: 'm-aigent',
             bootId,
             rootDirectory: adapter.rootDirectory,
-            version: '0.1.0',
+            version: APP_VERSION,
           });
         } else if (pathname === '/api/about') {
           allowMethod(request, response, ['GET']);

@@ -99,18 +99,23 @@ npm start
 
 ## 配置
 
-| 环境变量                      | 默认值         | 含义                                     |
-| ----------------------------- | -------------- | ---------------------------------------- |
-| `MAIGENT_HOST`                | `127.0.0.1`    | 监听地址                                 |
-| `MAIGENT_PORT`                | `4173`         | 页面与 API 端口                          |
-| `MAIGENT_ROOT`                | 用户 home      | 默认工作根、新项目父目录                 |
-| `MAIGENT_DATA_DIR`            | 仓库下 `.data` | 会话 SQLite、目录登记、内嵌 Magpie 数据  |
-| `MAIGENT_CAPABILITIES_CONFIG` | 未设置         | 可信宿主能力配置 JSON（skills / MCP）    |
-| `MAIGENT_MODEL`               | 未设置         | 默认模型（`provider/model`）             |
+| 环境变量                      | 默认值         | 含义                                    |
+| ----------------------------- | -------------- | --------------------------------------- |
+| `MAIGENT_HOST`                | `127.0.0.1`    | 监听地址                                |
+| `MAIGENT_PORT`                | `4173`         | 页面与 API 端口                         |
+| `MAIGENT_ROOT`                | 用户 home      | 默认工作根、新项目父目录                |
+| `MAIGENT_DATA_DIR`            | 仓库下 `.data` | 会话 SQLite、目录登记、内嵌 Magpie 数据 |
+| `MAIGENT_CAPABILITIES_CONFIG` | 未设置         | 可信宿主能力配置 JSON（skills / MCP）   |
+| `MAIGENT_MODEL`               | 未设置         | 默认模型（`provider/model`）            |
 
 同一数据目录只供单个运行实例使用。更换工作根时请配套独立数据目录。
 
 ## 升级
+
+版本号为四段式（当前 **0.1.3.2**）：小更新末段 +0.0.0.1，满 10 向前
+进 1；大改动 +0.1。每次推送前先叠版本号。版本号的单一来源是
+`package.json` 的 `version` 字段，关于页、健康检查与 MCP 客户端标识
+都跟随它，不要在别处写死。
 
 - **M-Aigent**：git 克隆安装在「设置 · 关于与更新」里点「一键更新并
   自动重启」即可全自动完成：检查 → 拉取 → 依赖有变化时 `npm ci` →

@@ -178,12 +178,18 @@ test('共享名称校验保留 NFKC、中文、空白替换及全部现有拦截
 
 test('health、空 workspace、未知 API 与方法校验', async (t) => {
   const f = await fixture(t);
-  assert.deepEqual((await f.request('/api/health')).body, {
-    status: 'ok',
-    service: 'm-aigent',
-    rootDirectory: f.rootDirectory,
-    version: '0.1.0',
-  });
+  const health = (await f.request('/api/health')).body;
+  assert.equal(typeof health.bootId, 'string');
+  assert.deepEqual(
+    { ...health, bootId: '<boot>' },
+    {
+      status: 'ok',
+      service: 'm-aigent',
+      bootId: '<boot>',
+      rootDirectory: f.rootDirectory,
+      version: '0.1.3.2',
+    },
+  );
   await mkdir(path.join(f.rootDirectory, '不登记的私人目录'));
   await writeFile(path.join(f.rootDirectory, '私人文件.txt'), 'not a project');
   assert.deepEqual((await f.request('/api/workspace')).body, {

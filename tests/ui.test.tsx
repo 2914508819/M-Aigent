@@ -232,7 +232,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.0' },
+      app: { name: 'M-Aigent', version: '0.1.3.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,

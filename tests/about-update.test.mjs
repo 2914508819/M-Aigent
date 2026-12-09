@@ -9,7 +9,7 @@ async function fixtureProject() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'maigent-about-'));
   await mkdir(path.join(root, 'scripts'), { recursive: true });
   await mkdir(path.join(root, 'runtime', 'magpie', 'linux-amd64'), { recursive: true });
-  await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '0.1.0' }));
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '9.8.7.6' }));
   await writeFile(
     path.join(root, 'scripts', 'magpie-source-lock.json'),
     JSON.stringify({
@@ -79,7 +79,7 @@ test('about info reads app, magpie manifest, node and directories', async () => 
     arch: 'x64',
   });
   const info = await service.info();
-  assert.equal(info.app.version, '0.1.0');
+  assert.equal(info.app.version, '9.8.7.6');
   assert.equal(info.magpie.version, '0.1.4989-maigent.1');
   assert.equal(info.magpie.built, true);
   assert.equal(info.magpie.sourceCommit, 'a'.repeat(40));

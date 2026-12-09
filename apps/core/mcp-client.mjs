@@ -1,6 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { AppError } from '../server/errors.mjs';
+import { APP_VERSION } from './version.mjs';
 
 const invalid = (message) => new AppError(400, 'MCP_INVALID_CONFIG', message);
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -268,7 +269,7 @@ export class McpConnections {
 
   #newClient(entry) {
     const client = new Client(
-      { name: 'm-aigent', version: '0.1.0' },
+      { name: 'm-aigent', version: APP_VERSION },
       {
         capabilities: {},
         versionNegotiation: { mode: 'auto', probe: { timeoutMs: this.#timeoutMs } },

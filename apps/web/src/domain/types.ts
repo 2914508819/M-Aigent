@@ -2,6 +2,8 @@ export type Page = 'chat' | 'status' | 'tools' | 'routing' | 'settings';
 export type Theme = 'light' | 'dark' | 'system';
 export type StatusTab = 'tasks' | 'permissions' | 'devices' | 'memory';
 export type ToolCategory = 'mcp' | 'http' | 'script' | 'builtin';
+/** DSH-style permission tiers from the composer shield menu. */
+export type PermissionMode = 'read-only' | 'workspace' | 'full' | 'auto-review' | 'off';
 export interface ToolStepSummary {
   name: string;
   status: 'succeeded' | 'failed' | 'denied' | 'timeout';

@@ -27,10 +27,10 @@ import type {
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
 import {
+  PERMISSION_OPTIONS,
   loadDshaStatus,
   loadToolSettings,
   updateToolSettings,
-  type ApprovalMode,
   type InferenceChannel,
   type ToolSettings,
 } from '../tools-runtime';
@@ -551,12 +551,6 @@ const CHANNEL_OPTIONS: Array<{ id: InferenceChannel; label: string; hint: string
   },
 ];
 
-const APPROVAL_OPTIONS: Array<{ id: ApprovalMode; label: string; hint: string }> = [
-  { id: 'auto', label: '自动', hint: '写文件与执行命令也直接执行，不再询问。' },
-  { id: 'ask', label: '询问', hint: '写文件与执行命令前先在对话里等你批准（推荐）。' },
-  { id: 'deny', label: '禁止', hint: '只允许只读工具，写文件与执行命令一律拒绝。' },
-];
-
 function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [settings, setSettings] = useState<ToolSettings | null>(null);
   const [error, setError] = useState('');
@@ -661,23 +655,25 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
             </div>
             <div className="setting-row approval-mode-row">
               <div className="setting-description">
-                <h3>审批模式</h3>
+                <h3>授权档位</h3>
                 <p>
-                  只读工具始终自动执行；写文件与执行命令按此模式处理。命令不是沙箱，会以当前用户权限在本机运行，请谨慎选择「自动」。
+                  与对话输入框的盾牌菜单同一套：仅可查看 / 工作区内修改 / 完全权限 / Auto review /
+                  关闭工具。这里改的是全局默认，每个对话可在输入框单独覆盖。命令不是沙箱，会以当前用户权限在本机运行，「完全权限」请谨慎。
                 </p>
               </div>
-              <div className="ui-scale-options" role="radiogroup" aria-label="审批模式">
-                {APPROVAL_OPTIONS.map(({ id, label }) => (
+              <div className="ui-scale-options" role="radiogroup" aria-label="授权档位">
+                {PERMISSION_OPTIONS.map(({ id, label, exp }) => (
                   <button
                     type="button"
                     key={id}
                     role="radio"
-                    aria-checked={settings.approvalMode === id}
+                    aria-checked={settings.permissionMode === id}
                     disabled={saving}
-                    className={`ui-scale-option ${settings.approvalMode === id ? 'selected' : ''}`}
-                    onClick={() => void save({ approvalMode: id }, `审批模式「${label}」`)}
+                    className={`ui-scale-option ${settings.permissionMode === id ? 'selected' : ''}`}
+                    onClick={() => void save({ permissionMode: id }, `授权档位「${label}」`)}
                   >
                     {label}
+                    {exp ? ' EXP' : ''}
                   </button>
                 ))}
               </div>
@@ -685,26 +681,9 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
             <div className="platform-note">
               <ShieldCheck size={16} />
               <span>
-                {APPROVAL_OPTIONS.find((option) => option.id === settings.approvalMode)?.hint}
+                {PERMISSION_OPTIONS.find((option) => option.id === settings.permissionMode)?.hint}
                 审批超时 120 秒默认拒绝。
               </span>
-            </div>
-            <div className="setting-row">
-              <div className="setting-description">
-                <h3>对话工具默认开启</h3>
-                <p>新对话输入区的工具开关默认值；每个对话里仍可单独开关，关掉即纯聊天。</p>
-              </div>
-              <Switch
-                checked={settings.toolsEnabledDefault}
-                disabled={saving}
-                label="对话工具默认开启"
-                onChange={() =>
-                  void save(
-                    { toolsEnabledDefault: !settings.toolsEnabledDefault },
-                    '对话工具默认开关',
-                  )
-                }
-              />
             </div>
             <div className="setting-row">
               <div className="setting-description">

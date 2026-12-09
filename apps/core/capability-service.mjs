@@ -324,6 +324,7 @@ export async function createCapabilityService(options) {
         diagnostics: failures,
         dsha: publicToolSettings(settings).dsha,
         approvalMode: settings.approvalMode,
+        permissionMode: settings.permissionMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,
         inferenceChannel: settings.inferenceChannel ?? 'direct',
         agentLoopConnected: true,

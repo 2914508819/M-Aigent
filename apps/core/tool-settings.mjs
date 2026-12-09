@@ -16,6 +16,32 @@ const LOGS_FILE = 'tool-logs.json';
 export const MAX_TOOL_LOGS = 200;
 export const APPROVAL_MODES = Object.freeze(['auto', 'ask', 'deny']);
 export const INFERENCE_CHANNELS = Object.freeze(['direct', 'gateway']);
+// DSH-style permission menu tiers. approvalMode/toolsEnabledDefault are
+// kept in sync as the legacy projection so older clients/settings files
+// keep working: read-only<->deny, workspace/auto-review<->ask,
+// full<->auto, off<->toolsEnabledDefault=false.
+export const PERMISSION_MODES = Object.freeze([
+  'read-only',
+  'workspace',
+  'full',
+  'auto-review',
+  'off',
+]);
+const PERMISSION_PROJECTION = {
+  'read-only': { approvalMode: 'deny', toolsEnabledDefault: true },
+  workspace: { approvalMode: 'ask', toolsEnabledDefault: true },
+  full: { approvalMode: 'auto', toolsEnabledDefault: true },
+  'auto-review': { approvalMode: 'ask', toolsEnabledDefault: true },
+  // off only flips the tools default; the last approval mode is kept
+  // so turning tools back on restores it.
+  off: { toolsEnabledDefault: false },
+};
+export function permissionFromLegacy(approvalMode, toolsEnabledDefault) {
+  if (toolsEnabledDefault === false) return 'off';
+  if (approvalMode === 'auto') return 'full';
+  if (approvalMode === 'deny') return 'read-only';
+  return 'auto-review';
+}
 
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failure = (status, code, message) => new AppError(status, code, message);
@@ -169,10 +195,19 @@ export class ToolSettingsStore {
         dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', tokenFile: '', configured: false };
       }
     }
+    const legacyApproval = APPROVAL_MODES.includes(parsed?.approvalMode)
+      ? parsed.approvalMode
+      : 'ask';
+    const legacyTools =
+      typeof parsed?.toolsEnabledDefault === 'boolean' ? parsed.toolsEnabledDefault : true;
+    const permissionMode = PERMISSION_MODES.includes(parsed?.permissionMode)
+      ? parsed.permissionMode
+      : permissionFromLegacy(legacyApproval, legacyTools);
     this.#settings = {
-      approvalMode: APPROVAL_MODES.includes(parsed?.approvalMode) ? parsed.approvalMode : 'ask',
-      toolsEnabledDefault:
-        typeof parsed?.toolsEnabledDefault === 'boolean' ? parsed.toolsEnabledDefault : true,
+      permissionMode,
+      approvalMode: legacyApproval,
+      toolsEnabledDefault: legacyTools,
+      ...PERMISSION_PROJECTION[permissionMode],
       inferenceChannel: INFERENCE_CHANNELS.includes(parsed?.inferenceChannel)
         ? parsed.inferenceChannel
         : 'direct',
@@ -195,7 +230,14 @@ export class ToolSettingsStore {
     if (!record(patch)) throw failure(400, 'INVALID_TOOL_SETTINGS', '工具设置应为 JSON 对象。');
     for (const key of Object.keys(patch)) {
       if (
-        !['approvalMode', 'toolsEnabledDefault', 'inferenceChannel', 'tools', 'dsha'].includes(key)
+        ![
+          'approvalMode',
+          'toolsEnabledDefault',
+          'permissionMode',
+          'inferenceChannel',
+          'tools',
+          'dsha',
+        ].includes(key)
       )
         throw failure(400, 'INVALID_TOOL_SETTINGS', `工具设置不接受 ${key} 字段。`);
     }
@@ -203,6 +245,12 @@ export class ToolSettingsStore {
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'approvalMode 仅接受 auto、ask 或 deny。');
     if (patch.toolsEnabledDefault !== undefined && typeof patch.toolsEnabledDefault !== 'boolean')
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'toolsEnabledDefault 应为布尔值。');
+    if (patch.permissionMode !== undefined && !PERMISSION_MODES.includes(patch.permissionMode))
+      throw failure(
+        400,
+        'INVALID_TOOL_SETTINGS',
+        'permissionMode 仅接受 read-only、workspace、full、auto-review 或 off。',
+      );
     if (
       patch.inferenceChannel !== undefined &&
       !INFERENCE_CHANNELS.includes(patch.inferenceChannel)
@@ -242,9 +290,21 @@ export class ToolSettingsStore {
     }
     return this.#serialize(async () => {
       const settings = structuredClone(await this.#loadSettings());
-      if (patch.approvalMode !== undefined) settings.approvalMode = patch.approvalMode;
-      if (patch.toolsEnabledDefault !== undefined)
-        settings.toolsEnabledDefault = patch.toolsEnabledDefault;
+      // permissionMode is authoritative; legacy fields project from it.
+      // A legacy-only patch (old settings UI) maps back the other way.
+      if (patch.permissionMode !== undefined) {
+        settings.permissionMode = patch.permissionMode;
+        Object.assign(settings, PERMISSION_PROJECTION[patch.permissionMode]);
+      } else if (patch.approvalMode !== undefined || patch.toolsEnabledDefault !== undefined) {
+        if (patch.approvalMode !== undefined) settings.approvalMode = patch.approvalMode;
+        if (patch.toolsEnabledDefault !== undefined)
+          settings.toolsEnabledDefault = patch.toolsEnabledDefault;
+        settings.permissionMode = permissionFromLegacy(
+          settings.approvalMode,
+          settings.toolsEnabledDefault,
+        );
+        Object.assign(settings, PERMISSION_PROJECTION[settings.permissionMode]);
+      }
       if (patch.inferenceChannel !== undefined) settings.inferenceChannel = patch.inferenceChannel;
       if (patch.dsha !== undefined) {
         // Saving bridge settings marks it configured. Empty token keeps the

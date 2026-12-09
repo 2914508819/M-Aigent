@@ -812,3 +812,118 @@ test('流式空白增量后报错仍回退（真实中转常见形态）', async
   assert.equal(done.conversation.messages.at(-1).text, '回退成功');
   assert.equal(f.requests.length, 2);
 });
+
+test('授权四档：仅可查看拒绝写、只读自动，告诉 AI 只读模式', async (t) => {
+  const f = await fixture(t, {
+    handler: (body, count) =>
+      count === 1
+        ? responsesToolCall('file_write', { path: 'no.txt', content: 'x' })
+        : responsesText('只读模式写不了'),
+  });
+  const events = await f.sendStream({
+    id: 'msg-perm-ro',
+    text: '写文件',
+    permissionMode: 'read-only',
+  });
+  assert.equal(
+    events.some((e) => e.event === 'approval_request'),
+    false,
+  );
+  assert.equal(events.find((e) => e.event === 'tool_result').data.status, 'denied');
+  assert.match(
+    f.requests[1].input.find((item) => item.type === 'function_call_output').output,
+    /仅可查看（只读）模式/,
+  );
+  await assert.rejects(readFile(path.join(f.rootDirectory, 'no.txt')));
+});
+
+test('授权四档：工作区内修改写文件自动、执行仍审批', async (t) => {
+  let round = 0;
+  const f = await fixture(t, {
+    handler: () => {
+      round += 1;
+      if (round === 1)
+        return responsesToolCall('file_write', { path: 'ok.txt', content: 'hi' }, 'call_w');
+      if (round === 2) return responsesToolCall('shell_exec', { command: 'echo hi' }, 'call_s');
+      return responsesText('都做完了');
+    },
+  });
+  const approvals = [];
+  const events = await f.sendStream(
+    { id: 'msg-perm-ws', text: '写并执行', permissionMode: 'workspace' },
+    async (entry) => {
+      if (entry.event === 'approval_request') {
+        approvals.push(entry.data.name);
+        await f.api('POST', `/api/tool-approvals/${entry.data.approvalId}`, {
+          decision: 'approve',
+        });
+      }
+    },
+  );
+  assert.deepEqual(approvals, ['shell_exec']);
+  assert.equal(await readFile(path.join(f.rootDirectory, 'ok.txt'), 'utf8'), 'hi');
+  assert.equal(doneOf(events).conversation.messages.at(-1).text, '都做完了');
+});
+
+test('授权四档：完全权限执行不审批，Auto review 写逐次审批可拒绝，关闭工具纯聊天', async (t) => {
+  let round = 0;
+  const f = await fixture(t, {
+    handler: () => {
+      round += 1;
+      if (round === 1) return responsesToolCall('shell_exec', { command: 'echo full' }, 'call_f');
+      if (round === 2) return responsesText('完全权限执行完');
+      if (round === 3)
+        return responsesToolCall('file_write', { path: 'ask.txt', content: 'x' }, 'call_a');
+      if (round === 4) return responsesText('被拒绝了');
+      return responsesText('纯聊天');
+    },
+  });
+  const full = await f.sendStream({
+    id: 'msg-perm-full',
+    text: '执行',
+    permissionMode: 'full',
+  });
+  assert.equal(
+    full.some((e) => e.event === 'approval_request'),
+    false,
+  );
+  assert.equal(full.find((e) => e.event === 'tool_result').data.status, 'succeeded');
+  const review = await f.sendStream(
+    { id: 'msg-perm-review', text: '写', permissionMode: 'auto-review' },
+    async (entry) => {
+      if (entry.event === 'approval_request')
+        await f.api('POST', `/api/tool-approvals/${entry.data.approvalId}`, {
+          decision: 'deny',
+        });
+    },
+  );
+  assert.equal(
+    review.some((e) => e.event === 'approval_request'),
+    true,
+  );
+  assert.equal(review.find((e) => e.event === 'tool_result').data.status, 'denied');
+  const off = await f.sendStream({ id: 'msg-perm-off', text: '聊', permissionMode: 'off' });
+  assert.equal(doneOf(off).toolSteps, 0);
+  assert.equal(f.requests.at(-1).tools, undefined);
+});
+
+test('授权档位设置：全局持久化与旧字段投影联动', async (t) => {
+  const f = await fixture(t, { handler: () => responsesText('好') });
+  const initial = await f.api('GET', '/api/tools/settings');
+  assert.equal(initial.body.permissionMode, 'auto-review');
+  const full = await f.api('PUT', '/api/tools/settings', { permissionMode: 'full' });
+  assert.equal(full.body.permissionMode, 'full');
+  assert.equal(full.body.approvalMode, 'auto');
+  assert.equal(full.body.toolsEnabledDefault, true);
+  const legacy = await f.api('PUT', '/api/tools/settings', { approvalMode: 'deny' });
+  assert.equal(legacy.body.permissionMode, 'read-only');
+  const off = await f.api('PUT', '/api/tools/settings', { permissionMode: 'off' });
+  assert.equal(off.body.toolsEnabledDefault, false);
+  assert.equal(off.body.approvalMode, 'deny');
+  assert.equal(
+    (await f.api('PUT', '/api/tools/settings', { permissionMode: 'maybe' })).status,
+    400,
+  );
+  const catalog = await f.api('GET', '/api/capabilities');
+  assert.equal(catalog.body.permissionMode, 'off');
+});

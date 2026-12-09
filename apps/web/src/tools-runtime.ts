@@ -1,4 +1,6 @@
 import { ApiError, request } from './runtime';
+import type { PermissionMode } from './domain/types';
+export type { PermissionMode };
 
 // Real backend tool catalog / settings / logs / approvals.
 // Contracts (implemented server-side):
@@ -61,6 +63,7 @@ export interface McpConnection {
   diagnostic?: { code?: string; message?: string };
 }
 export interface Capabilities {
+  permissionMode: PermissionMode;
   tools: CatalogTool[];
   skills: { skills: SkillSummary[]; diagnostics: unknown[] };
   mcpConnections: McpConnection[];
@@ -71,6 +74,7 @@ export interface Capabilities {
   dsha?: DshaSettings;
 }
 export interface ToolSettings {
+  permissionMode: PermissionMode;
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
   inferenceChannel: InferenceChannel;
@@ -104,6 +108,42 @@ export const APPROVAL_MODE_LABEL: Record<ApprovalMode, string> = {
   ask: '询问',
   deny: '禁止',
 };
+export const PERMISSION_OPTIONS: Array<{
+  id: PermissionMode;
+  label: string;
+  hint: string;
+  exp?: boolean;
+  danger?: boolean;
+}> = [
+  { id: 'read-only', label: '仅可查看', hint: '只读工具自动执行；写入、执行与设备动作一律拒绝。' },
+  {
+    id: 'workspace',
+    label: '工作区内修改',
+    hint: '项目目录内写文件自动执行；执行命令、目录外与设备动作需审批。',
+  },
+  {
+    id: 'full',
+    label: '完全权限',
+    hint: '高风险：写入与执行直接运行，不再弹审批。命令不是沙箱。',
+    danger: true,
+  },
+  {
+    id: 'auto-review',
+    label: 'Auto review',
+    hint: '写入与执行逐次弹审批卡，由你确认后才执行。',
+    exp: true,
+  },
+  { id: 'off', label: '关闭工具', hint: '纯聊天，不向模型提供任何工具。' },
+];
+export const PERMISSION_LABEL: Record<PermissionMode, string> = Object.fromEntries(
+  PERMISSION_OPTIONS.map((option) => [option.id, option.label]),
+) as Record<PermissionMode, string>;
+export const isPermissionMode = (value: unknown): value is PermissionMode =>
+  PERMISSION_OPTIONS.some((option) => option.id === value);
+const permissionMode = (
+  value: unknown,
+  fallback: PermissionMode = 'auto-review',
+): PermissionMode => (isPermissionMode(value) ? value : fallback);
 export const TOOL_STEP_STATUS_LABEL: Record<string, string> = {
   running: '运行中',
   awaiting_approval: '等待审批',
@@ -171,6 +211,7 @@ export async function loadCapabilities(): Promise<Capabilities> {
     mcpConnections: (Array.isArray(result.mcpConnections) ? result.mcpConnections : []).filter(
       record,
     ) as unknown as McpConnection[],
+    permissionMode: permissionMode(result.permissionMode),
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
@@ -197,6 +238,7 @@ function toolSettings(result: unknown): ToolSettings {
     for (const [key, value] of Object.entries(result.tools))
       if (record(value)) tools[key] = { enabled: value.enabled !== false };
   return {
+    permissionMode: permissionMode(result.permissionMode),
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     inferenceChannel: inferenceChannel(result.inferenceChannel),
@@ -211,6 +253,7 @@ export async function loadToolSettings(): Promise<ToolSettings> {
 
 export async function updateToolSettings(
   patch: Partial<{
+    permissionMode: PermissionMode;
     approvalMode: ApprovalMode;
     toolsEnabledDefault: boolean;
     inferenceChannel: InferenceChannel;
@@ -271,20 +314,25 @@ export async function decideToolApproval(
   });
 }
 
-// Conversation-level tools toggle: persisted locally; when the user has
-// never chosen, the backend default (toolsEnabledDefault) applies.
-export const TOOLS_ENABLED_KEY = 'm-aigent.tools-enabled';
-export function storedToolsEnabled(): boolean | null {
+// Permission tier: global default lives in backend tool settings; a
+// conversation can override it locally (per conversation id). Choosing
+// in the composer menu sets the conversation override and also saves
+// the global default, so new conversations start from the last choice.
+export const PERMISSION_KEY = 'm-aigent.permission-mode';
+export function storedPermissionMode(conversationId: string): PermissionMode | null {
   try {
-    const raw = localStorage.getItem(TOOLS_ENABLED_KEY);
-    return raw === '1' ? true : raw === '0' ? false : null;
+    const raw = localStorage.getItem(`${PERMISSION_KEY}:${conversationId}`);
+    if (isPermissionMode(raw)) return raw;
+    // Migrate the old boolean tools toggle once.
+    const legacy = localStorage.getItem('m-aigent.tools-enabled');
+    return legacy === '0' ? 'off' : null;
   } catch {
     return null;
   }
 }
-export function storeToolsEnabled(enabled: boolean) {
+export function storePermissionMode(conversationId: string, mode: PermissionMode) {
   try {
-    localStorage.setItem(TOOLS_ENABLED_KEY, enabled ? '1' : '0');
+    localStorage.setItem(`${PERMISSION_KEY}:${conversationId}`, mode);
   } catch {}
 }
 

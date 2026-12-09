@@ -439,6 +439,7 @@ export async function createApp(options = {}) {
     history,
     model,
     toolsEnabled,
+    permissionMode,
     initialConversation,
     replayed = false,
     statusCode = 201,
@@ -479,6 +480,7 @@ export async function createApp(options = {}) {
         history,
         model,
         toolsEnabled,
+        permissionMode,
         signal: controller.signal,
         sendEvent,
         onDelta: (text) => {
@@ -982,7 +984,7 @@ export async function createApp(options = {}) {
           requireMutationHeaders(request);
           const [, , , id, , messageId] = pathname.split('/');
           const payload = await readJson(request, bodyLimit);
-          fields(payload, ['model', 'toolsEnabled'], '重新生成请求');
+          fields(payload, ['model', 'toolsEnabled', 'permissionMode'], '重新生成请求');
           if (
             payload.model !== undefined &&
             (typeof payload.model !== 'string' ||
@@ -992,6 +994,17 @@ export async function createApp(options = {}) {
             throw new AppError(400, 'INVALID_MODEL', 'model 请使用不含空白的模型 ID 字符串。');
           if (payload.toolsEnabled !== undefined && typeof payload.toolsEnabled !== 'boolean')
             throw new AppError(400, 'INVALID_TOOLS_ENABLED', 'toolsEnabled 请使用布尔值。');
+          if (
+            payload.permissionMode !== undefined &&
+            !['read-only', 'workspace', 'full', 'auto-review', 'off'].includes(
+              payload.permissionMode,
+            )
+          )
+            throw new AppError(
+              400,
+              'INVALID_PERMISSION_MODE',
+              'permissionMode 不是有效的授权档位。',
+            );
           const { conversation } = await chatStore.getConversation(id);
           const assistantIndex = conversation.messages.findIndex(
             (message) => message.id === messageId,
@@ -1018,6 +1031,7 @@ export async function createApp(options = {}) {
                 ? payload.model
                 : process.env.MAIGENT_MODEL,
             toolsEnabled: payload.toolsEnabled,
+            permissionMode: payload.permissionMode,
             initialConversation: conversation,
             persist: (reply) => chatStore.addAssistantVersion(id, messageId, reply),
           });
@@ -1071,6 +1085,7 @@ export async function createApp(options = {}) {
                   ? payload.model
                   : process.env.MAIGENT_MODEL,
               toolsEnabled: payload.toolsEnabled,
+              permissionMode: payload.permissionMode,
               initialConversation: saved.conversation,
               replayed: saved.replayed,
               statusCode: saved.replayed ? 200 : 201,

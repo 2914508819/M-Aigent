@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Project, Conversation, UpdateWorkspace, WorkspaceState } from './domain/types';
+import type {
+  Project,
+  Conversation,
+  PermissionMode,
+  UpdateWorkspace,
+  WorkspaceState,
+} from './domain/types';
 import { ROOT_PROJECT_ID, uid } from './domain/project';
 import { ROOT_CONVERSATION_ID } from '../../shared/chat-contract.mjs';
 import { ApiError, type WorkspaceSnapshot } from './runtime';
@@ -126,7 +132,9 @@ function initialOutbox(): { items: PendingMessage[]; error: string } {
           ['sending', 'failed'].includes(item.status) &&
           (item.attachments === undefined ||
             (Array.isArray(item.attachments) && item.attachments.every(isMessageAttachment))) &&
-          (item.toolsEnabled === undefined || typeof item.toolsEnabled === 'boolean'),
+          (item.toolsEnabled === undefined || typeof item.toolsEnabled === 'boolean') &&
+          (item.permissionMode === undefined ||
+            ['read-only', 'workspace', 'full', 'auto-review', 'off'].includes(item.permissionMode)),
       )
     )
       throw new Error('待发送记录格式异常，原记录已保留；请先导出数据再处理。');
@@ -727,7 +735,9 @@ export function useConversations({
             text: pending.text,
             ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
             ...(pending.model ? { model: pending.model } : {}),
-            ...(pending.toolsEnabled !== undefined ? { toolsEnabled: pending.toolsEnabled } : {}),
+            ...(pending.permissionMode !== undefined
+              ? { permissionMode: pending.permissionMode }
+              : {}),
           },
           streamHandlers(pending.conversationId, controller.signal),
         );
@@ -868,7 +878,7 @@ export function useConversations({
       text: string,
       attachments: import('./domain/types').MessageAttachment[],
       model?: string,
-      toolsEnabled?: boolean,
+      permissionMode?: PermissionMode,
     ) => {
       if (project.kind !== 'project' && project.kind !== 'root') {
         context.current.notify('旧版记录只读，可在设置中迁移后继续发送。');
@@ -889,7 +899,7 @@ export function useConversations({
         text,
         attachments,
         ...(model ? { model } : {}),
-        ...(toolsEnabled !== undefined ? { toolsEnabled } : {}),
+        ...(permissionMode !== undefined ? { permissionMode } : {}),
         createdAt: new Date().toISOString(),
         status: 'sending',
       };
@@ -927,7 +937,12 @@ export function useConversations({
   // version under the original user message. No outbox entry, no new
   // user message; the old version stays switchable via <1/2>.
   const regenerate = useCallback(
-    async (conversationId: string, messageId: string, model?: string, toolsEnabled?: boolean) => {
+    async (
+      conversationId: string,
+      messageId: string,
+      model?: string,
+      permissionMode?: PermissionMode,
+    ) => {
       const key = `regen:${messageId}`;
       if (inflight.current.has(key)) return;
       inflight.current.add(key);
@@ -943,7 +958,7 @@ export function useConversations({
           messageId,
           {
             ...(model ? { model } : {}),
-            ...(toolsEnabled !== undefined ? { toolsEnabled } : {}),
+            ...(permissionMode !== undefined ? { permissionMode } : {}),
           },
           streamHandlers(conversationId, controller.signal),
         );

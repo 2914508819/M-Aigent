@@ -98,6 +98,8 @@ export interface UserMessageInput {
   model?: string;
   /** Agent tool loop toggle for this call; not stored with the message. */
   toolsEnabled?: boolean;
+  /** DSH-style permission tier for this call; not stored with the message. */
+  permissionMode?: 'read-only' | 'workspace' | 'full' | 'auto-review' | 'off';
 }
 export interface ImportMessageInput extends UserMessageInput {
   role: MessageRole;
@@ -133,7 +135,7 @@ export function validateRenameInput(value: unknown): { title: string };
 export function validatePinInput(value: unknown): { pinned: boolean };
 export function validateUserMessageInput(
   value: unknown,
-): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled'>>;
+): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled' | 'permissionMode'>>;
 export function validateImportInput(value: unknown): {
   migrationId: string;
   conversations: Array<

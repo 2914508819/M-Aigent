@@ -135,7 +135,11 @@ export function validatePinInput(value) {
 }
 
 export function validateUserMessageInput(value) {
-  object(value, ['id', 'text', 'attachments', 'model', 'toolsEnabled'], '发送消息请求');
+  object(
+    value,
+    ['id', 'text', 'attachments', 'model', 'toolsEnabled', 'permissionMode'],
+    '发送消息请求',
+  );
   // model selects the Magpie provider/model for this call only, and
   // toolsEnabled toggles the agent tool loop for this call only; neither
   // is stored with the message, so both stay out of the returned input
@@ -149,6 +153,11 @@ export function validateUserMessageInput(value) {
     fail('INVALID_MODEL', 'model 请使用不含空白的模型 ID 字符串。');
   if (value.toolsEnabled !== undefined && typeof value.toolsEnabled !== 'boolean')
     fail('INVALID_TOOLS_ENABLED', 'toolsEnabled 请使用布尔值。');
+  if (
+    value.permissionMode !== undefined &&
+    !['read-only', 'workspace', 'full', 'auto-review', 'off'].includes(value.permissionMode)
+  )
+    fail('INVALID_PERMISSION_MODE', 'permissionMode 不是有效的授权档位。');
   return messageContent(value, CHAT_LIMITS.text);
 }
 

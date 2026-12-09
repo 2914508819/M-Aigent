@@ -210,15 +210,26 @@ export async function runAgentLoop({
   history,
   model,
   toolsEnabled,
+  permissionMode,
   signal,
   sendEvent,
   onDelta,
   onReasoning,
 }) {
   const settings = await capabilities.getToolSettings();
-  const enabled = toolsEnabled ?? settings.toolsEnabledDefault;
+  // Permission tier: per-send override (conversation menu) wins, then the
+  // global setting. Legacy toolsEnabled=false means off; true with a
+  // global 'off' falls back to auto-review (the old ask behavior).
+  const PERMISSION_MODES = ['read-only', 'workspace', 'full', 'auto-review', 'off'];
+  let permission = PERMISSION_MODES.includes(permissionMode)
+    ? permissionMode
+    : PERMISSION_MODES.includes(settings.permissionMode)
+      ? settings.permissionMode
+      : 'auto-review';
+  if (toolsEnabled === false) permission = 'off';
+  else if (toolsEnabled === true && permission === 'off') permission = 'auto-review';
+  const enabled = permission !== 'off';
   const inferenceChannel = settings.inferenceChannel === 'gateway' ? 'gateway' : 'direct';
-  const approvalMode = settings.approvalMode;
   const { maxSteps, approvalTimeoutMs } = capabilities.agentConfig;
 
   let catalog = [];
@@ -485,20 +496,34 @@ export async function runAgentLoop({
     }
 
     const needsApproval = risk !== 'read' || tool.requiresApproval === true;
-    if (needsApproval && approvalMode === 'deny') {
+    // Permission tiers:
+    //  read-only   non-read / approval-flagged / DSHA actions are denied
+    //  workspace   file_write (confined to the project directory) runs
+    //              automatically; execute, out-of-workspace writes and
+    //              DSHA actions still ask
+    //  full        everything runs without asking (high risk)
+    //  auto-review write/execute ask per call (the former ask mode)
+    const workspaceAuto =
+      permission === 'workspace' && displayName === 'file_write' && tool.kind !== 'dsha';
+    if (needsApproval && permission === 'read-only') {
       announceTool('running');
       return finish(
         'denied',
         toolOutputText({
           error: {
             code: 'TOOL_DENIED',
-            message: '当前审批模式为禁止（deny），该工具未执行。请改用只读工具或直接回答。',
+            message:
+              '当前为仅可查看（只读）模式，该工具未执行。只读工具可自动使用；写入、执行与设备动作被禁止，请改用只读工具或直接回答。',
           },
         }),
-        '审批模式为禁止，未执行',
+        '仅可查看模式，未执行',
       );
     }
-    if (needsApproval && approvalMode === 'ask') {
+    if (
+      needsApproval &&
+      !workspaceAuto &&
+      (permission === 'auto-review' || permission === 'workspace')
+    ) {
       announceTool('awaiting_approval');
       const pending = approvals.create({ timeoutMs: approvalTimeoutMs, signal });
       const approvalPrompt = tool.approvalPrompt

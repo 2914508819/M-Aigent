@@ -1,4 +1,4 @@
-import type { ChatMessage, Conversation, WorkspaceState } from './domain/types';
+import type { ChatMessage, Conversation, PermissionMode, WorkspaceState } from './domain/types';
 import { ROOT_PROJECT_ID } from './domain/project';
 import { ApiError, request, type WorkspaceSnapshot } from './runtime';
 import type {
@@ -22,8 +22,8 @@ export interface LegacyArchive {
   completedRoot?: string;
 }
 export interface PendingMessage extends MessageInput {
-  // toolsEnabled rides along from MessageInput so a retry keeps the
-  // same pure-chat / tool-loop choice as the original send.
+  // permissionMode rides along from MessageInput so a retry keeps the
+  // same permission tier as the original send.
   projectId: string;
   conversationId: string;
   status: 'sending' | 'failed';
@@ -422,7 +422,7 @@ export async function appendMessageStream(
 export async function regenerateMessageStream(
   conversationId: string,
   messageId: string,
-  input: { model?: string; toolsEnabled?: boolean },
+  input: { model?: string; permissionMode?: PermissionMode },
   handlers: StreamHandlers = {},
 ) {
   return streamReply(
@@ -434,7 +434,7 @@ export async function regenerateMessageStream(
 
 async function streamReply(
   path: string,
-  input: MessageInput | { model?: string; toolsEnabled?: boolean },
+  input: MessageInput | { model?: string; permissionMode?: PermissionMode },
   handlers: StreamHandlers = {},
 ): Promise<{
   conversation: ServerConversation;

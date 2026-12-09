@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Badge, Modal, Switch, Tabs } from '../components';
 import {
-  APPROVAL_MODE_LABEL,
+  PERMISSION_LABEL,
   RISK_LABEL,
   RISK_TONE,
   TOOL_STEP_STATUS_LABEL,
@@ -370,7 +370,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
             <p className="panel-note">
               {loading && !capabilities
                 ? '正在从后端读取真实工具目录…'
-                : `真实后端目录 · 审批模式：${APPROVAL_MODE_LABEL[capabilities?.approvalMode ?? 'ask']} · 对话工具默认${capabilities?.toolsEnabledDefault ? '开' : '关'}${capabilities?.agentLoopConnected ? ' · Agent 工具循环已连接' : ''}`}
+                : `真实后端目录 · 授权档位：${PERMISSION_LABEL[capabilities?.permissionMode ?? 'auto-review']}${capabilities?.agentLoopConnected ? ' · Agent 工具循环已连接' : ''}`}
             </p>
             <div className="list-toolbar">
               <div className="section-counter">
@@ -497,7 +497,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
             )}
             <div className="subtle-notice">
               <ShieldCheck size={14} />
-              启停与审批模式保存在后端；写文件与执行命令的审批规则在「设置 · 工具与审批」里调整。
+              启停与授权档位保存在后端；授权规则在「设置 · 工具与审批」或对话输入框盾牌菜单里调整。
             </div>
           </>
         )}
@@ -528,7 +528,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
           <p className="field-hint">
             副作用：{detail.sideEffects} · 风险等级：{RISK_LABEL[detail.risk]}
             {detail.risk !== 'read'
-              ? '。审批模式为「询问」时，调用前需要你在对话里批准。'
+              ? '。授权档位决定它自动执行、弹审批卡还是被拒绝。'
               : '。只读工具自动执行，不需要批准。'}
           </p>
           <button

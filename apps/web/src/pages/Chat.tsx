@@ -17,7 +17,11 @@ import {
   Plus,
   RotateCcw,
   Server,
+  Shield,
   ShieldCheck,
+  ShieldHalf,
+  ShieldOff,
+  ChevronUp,
   Smartphone,
   ShieldAlert,
   Sparkles,
@@ -31,6 +35,7 @@ import type {
   Conversation,
   EnterBehavior,
   MessageAttachment,
+  PermissionMode,
   Project,
   ReplySegment,
   ToolStepSummary,
@@ -39,13 +44,16 @@ import { attachmentUrl, uploadAttachment } from '../conversation-runtime';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
 import {
+  PERMISSION_LABEL,
+  PERMISSION_OPTIONS,
   RISK_LABEL,
   RISK_TONE,
   TOOL_STEP_STATUS_LABEL,
   formatToolDuration,
   loadToolSettings,
-  storedToolsEnabled,
-  storeToolsEnabled,
+  storedPermissionMode,
+  storePermissionMode,
+  updateToolSettings,
 } from '../tools-runtime';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
@@ -422,10 +430,10 @@ export function ChatPage({
     text: string,
     attachments: MessageAttachment[],
     model?: string,
-    toolsEnabled?: boolean,
+    permissionMode?: PermissionMode,
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
-  regenerateMessage?: (messageId: string, model?: string, toolsEnabled?: boolean) => void;
+  regenerateMessage?: (messageId: string, model?: string, permissionMode?: PermissionMode) => void;
   selectMessageVersion?: (messageId: string, index: number) => void;
   openMigration: () => void;
   openStatus: () => void;
@@ -468,29 +476,48 @@ export function ChatPage({
       alive = false;
     };
   }, []);
-  // Conversation tools toggle: local choice wins, otherwise the backend
-  // default (toolsEnabledDefault). Off means pure chat for this send.
-  const [toolsChoice, setToolsChoice] = useState<boolean | null>(() => storedToolsEnabled());
-  const [toolsDefault, setToolsDefault] = useState<boolean | null>(null);
+  // DSH-style permission menu: conversation override (local) wins,
+  // otherwise the global backend default. Choosing also saves the
+  // global default so new conversations start from the last choice.
+  const [permissionChoice, setPermissionChoice] = useState<PermissionMode | null>(() =>
+    storedPermissionMode(conversation.id),
+  );
+  const [permissionDefault, setPermissionDefault] = useState<PermissionMode | null>(null);
+  const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  useEffect(() => {
+    setPermissionChoice(storedPermissionMode(conversation.id));
+    setPermissionMenuOpen(false);
+  }, [conversation.id]);
   useEffect(() => {
     let alive = true;
     loadToolSettings()
       .then((settings) => {
-        if (alive) setToolsDefault(settings.toolsEnabledDefault);
+        if (alive) setPermissionDefault(settings.permissionMode);
       })
       .catch(() => {
-        if (alive) setToolsDefault(true);
+        if (alive) setPermissionDefault('auto-review');
       });
     return () => {
       alive = false;
     };
   }, []);
-  const toolsEnabled = toolsChoice ?? toolsDefault ?? true;
-  const toggleTools = () => {
-    const next = !toolsEnabled;
-    setToolsChoice(next);
-    storeToolsEnabled(next);
-    notify(next ? '对话工具已开启，助手可调用已启用工具。' : '对话工具已关闭，本次为纯聊天。');
+  useEffect(() => {
+    if (!permissionMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPermissionMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [permissionMenuOpen]);
+  const permissionMode = permissionChoice ?? permissionDefault ?? 'auto-review';
+  const choosePermission = (mode: PermissionMode) => {
+    setPermissionChoice(mode);
+    setPermissionDefault(mode);
+    setPermissionMenuOpen(false);
+    storePermissionMode(conversation.id, mode);
+    void updateToolSettings({ permissionMode: mode }).catch(() => {});
+    const option = PERMISSION_OPTIONS.find((item) => item.id === mode);
+    notify(`授权已切换为「${option?.label ?? mode}」：${option?.hint ?? ''}`);
   };
   // Enter behavior: auto = desktop Enter sends / Shift+Enter newline,
   // touch (coarse pointer) Enter only inserts a newline and sending is
@@ -557,7 +584,7 @@ export function ChatPage({
         text.trim(),
         files,
         selectedModel || undefined,
-        toolsEnabled,
+        permissionMode,
       );
     } finally {
       sendLock.current = false;
@@ -580,7 +607,7 @@ export function ChatPage({
   // version of this assistant reply, switchable with <1/2>.
   function regenerate(message: ChatMessage) {
     if (sending || !writable) return;
-    regenerateMessage?.(message.id, selectedModel || undefined, toolsEnabled);
+    regenerateMessage?.(message.id, selectedModel || undefined, permissionMode);
   }
 
   async function addFiles(files: FileList | File[]) {
@@ -1078,24 +1105,75 @@ export function ChatPage({
                     event.target.value = '';
                   }}
                 />
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={toolsEnabled}
-                  aria-label="对话工具开关"
-                  title={
-                    toolsEnabled
-                      ? '工具已开启：助手可调用已启用工具（写/执行按审批模式）'
-                      : '工具已关闭：纯聊天，不调用工具'
-                  }
-                  className={`tools-toggle${toolsEnabled ? ' active' : ''}`}
-                  disabled={!writable}
-                  onClick={toggleTools}
-                >
-                  <Wrench size={13} aria-hidden="true" />
-                  工具
-                  <span className="tools-toggle-state">{toolsEnabled ? '开' : '关'}</span>
-                </button>
+                <span className="permission-menu-wrap">
+                  {permissionMenuOpen && (
+                    <>
+                      <button
+                        type="button"
+                        className="permission-menu-backdrop"
+                        aria-label="关闭授权菜单"
+                        onClick={() => setPermissionMenuOpen(false)}
+                      />
+                      <span className="permission-menu" role="menu" aria-label="授权菜单">
+                        {PERMISSION_OPTIONS.map((option) => (
+                          <button
+                            type="button"
+                            key={option.id}
+                            role="menuitemradio"
+                            aria-checked={permissionMode === option.id}
+                            className={`permission-menu-item${permissionMode === option.id ? ' selected' : ''}${option.danger ? ' danger' : ''}${option.id === 'off' ? ' permission-menu-off' : ''}`}
+                            title={option.hint}
+                            onClick={() => choosePermission(option.id)}
+                          >
+                            {option.id === 'read-only' ? (
+                              <ShieldCheck size={17} aria-hidden="true" />
+                            ) : option.id === 'workspace' ? (
+                              <ShieldHalf size={17} aria-hidden="true" />
+                            ) : option.id === 'full' ? (
+                              <ShieldAlert size={17} aria-hidden="true" />
+                            ) : option.id === 'off' ? (
+                              <ShieldOff size={17} aria-hidden="true" />
+                            ) : (
+                              <Shield size={17} aria-hidden="true" />
+                            )}
+                            <span className="permission-menu-label">
+                              {option.label}
+                              {option.exp && <small className="permission-exp">EXP</small>}
+                              {option.danger && <small className="permission-danger">高风险</small>}
+                            </span>
+                            {permissionMode === option.id && (
+                              <Check size={17} aria-hidden="true" className="permission-check" />
+                            )}
+                          </button>
+                        ))}
+                      </span>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    aria-haspopup="menu"
+                    aria-expanded={permissionMenuOpen}
+                    aria-label={`授权菜单，当前${PERMISSION_LABEL[permissionMode]}`}
+                    title={`当前授权：${PERMISSION_LABEL[permissionMode]}。${PERMISSION_OPTIONS.find((option) => option.id === permissionMode)?.hint ?? ''}`}
+                    className={`permission-button permission-${permissionMode}`}
+                    disabled={!writable}
+                    onClick={() => setPermissionMenuOpen((open) => !open)}
+                  >
+                    {permissionMode === 'full' ? (
+                      <ShieldAlert size={15} aria-hidden="true" />
+                    ) : permissionMode === 'off' ? (
+                      <ShieldOff size={15} aria-hidden="true" />
+                    ) : permissionMode === 'read-only' ? (
+                      <ShieldCheck size={15} aria-hidden="true" />
+                    ) : (
+                      <Shield size={15} aria-hidden="true" />
+                    )}
+                    <span className="permission-button-label">
+                      {PERMISSION_LABEL[permissionMode]}
+                    </span>
+                    <ChevronUp size={13} aria-hidden="true" />
+                  </button>
+                </span>
                 {models === null ? (
                   <span className="model-placeholder" title="正在从 Magpie 读取模型列表">
                     <span className="model-dot" />

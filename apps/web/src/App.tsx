@@ -1111,8 +1111,8 @@ export function App() {
                 void chats.decideApproval(activeConversation.id, approvalId, decision)
               }
               retryMessage={chats.retry}
-              regenerateMessage={(messageId, model, toolsEnabled) =>
-                void chats.regenerate(activeConversation.id, messageId, model, toolsEnabled)
+              regenerateMessage={(messageId, model, permissionMode) =>
+                void chats.regenerate(activeConversation.id, messageId, model, permissionMode)
               }
               selectMessageVersion={(messageId, index) =>
                 void chats.selectVersion(activeConversation.id, messageId, index)

@@ -283,6 +283,7 @@ globalThis.fetch = async (input, options) => {
       mcpConnections: includeMcpFixture
         ? [{ id: 'docs', label: 'docs', transport: 'stdio', status: 'connected', toolCount: 1 }]
         : [],
+      permissionMode: toolSettingsState.permissionMode,
       approvalMode: toolSettingsState.approvalMode,
       toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
       inferenceChannel: toolSettingsState.inferenceChannel,
@@ -296,6 +297,7 @@ globalThis.fetch = async (input, options) => {
     const body = JSON.parse(String(options?.body));
     toolSettingsPuts.push(structuredClone(body));
     if (failToolSettingsPut) return json({ error: '工具设置保存失败（测试）' }, 500);
+    if (body.permissionMode) toolSettingsState.permissionMode = body.permissionMode;
     if (body.approvalMode) toolSettingsState.approvalMode = body.approvalMode;
     if (typeof body.toolsEnabledDefault === 'boolean')
       toolSettingsState.toolsEnabledDefault = body.toolsEnabledDefault;
@@ -366,7 +368,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.6.4' },
+      app: { name: 'M-Aigent', version: '0.1.7.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -419,7 +421,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.6.4', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -834,6 +836,7 @@ beforeEach(() => {
   inspectCount = 0;
   fetchRequests = [];
   toolSettingsState = {
+    permissionMode: 'auto-review',
     approvalMode: 'ask',
     toolsEnabledDefault: true,
     inferenceChannel: 'direct',
@@ -1900,7 +1903,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   assert.ok(screen.getByText('写入', { exact: true }).closest('.badge'));
   assert.ok(screen.getByText('执行', { exact: true }).closest('.badge'));
   assert.equal(screen.queryByText('浏览器', { exact: true }), null);
-  assert.match(document.body.textContent ?? '', /审批模式：询问/);
+  assert.match(document.body.textContent ?? '', /授权档位：Auto review/);
   // Toggle off persists via PUT settings and echoes back.
   const writeSwitch = screen.getByRole('switch', { name: '停用工具 file_write', exact: true });
   assert.equal(writeSwitch.getAttribute('aria-checked'), 'true');
@@ -2011,30 +2014,39 @@ test('工具页 MCP 已连接时显示连接与工具，目录加载失败可重
   assert.ok(await screen.findByText('file_read', { exact: true }));
 });
 
-test('对话工具开关：默认取后端、本地持久化、关=纯聊天随发送带上', async () => {
-  toolSettingsState.toolsEnabledDefault = false;
+test('授权菜单：盾牌按钮向上弹出四档+关闭工具，选中打勾、随发送带上、会话持久化', async () => {
+  toolSettingsState.permissionMode = 'off';
   const user = await start();
-  const toggle = await screen.findByRole('switch', { name: '对话工具开关', exact: true });
-  await waitFor(() => assert.equal(toggle.getAttribute('aria-checked'), 'false'));
+  const button = await screen.findByRole('button', { name: '授权菜单，当前关闭工具', exact: true });
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '纯聊天一条');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitFor(() => assert.equal(messagePosts.length, 1));
-  assert.equal(messagePosts[0].toolsEnabled, false);
+  assert.equal(messagePosts[0].permissionMode, 'off');
   await waitForSaved('纯聊天一条');
-  await user.click(toggle);
-  assert.equal(toggle.getAttribute('aria-checked'), 'true');
-  assert.equal(localStorage.getItem('m-aigent.tools-enabled'), '1');
-  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '开工具一条');
+  await user.click(button);
+  const menu = screen.getByRole('menu', { name: '授权菜单', exact: true });
+  for (const label of ['仅可查看', '工作区内修改', '完全权限', 'Auto review', '关闭工具'])
+    assert.ok(within(menu).getByRole('menuitemradio', { name: new RegExp(label) }), label);
+  assert.match(menu.textContent ?? '', /EXP/);
+  assert.match(menu.textContent ?? '', /高风险/);
+  assert.equal(
+    within(menu)
+      .getByRole('menuitemradio', { name: /关闭工具/ })
+      .getAttribute('aria-checked'),
+    'true',
+  );
+  await user.click(within(menu).getByRole('menuitemradio', { name: /工作区内修改/ }));
+  assert.ok(await screen.findByRole('button', { name: '授权菜单，当前工作区内修改', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.permissionMode, 'workspace'));
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '工作区一条');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitFor(() => assert.equal(messagePosts.length, 2));
-  assert.equal(messagePosts[1].toolsEnabled, true);
-  await waitForSaved('开工具一条');
-  // Local choice survives reload even though backend default is off.
+  assert.equal(messagePosts[1].permissionMode, 'workspace');
+  await waitForSaved('工作区一条');
+  // Conversation override survives reload.
   cleanup();
-  const again = await start();
-  const toggleAgain = await screen.findByRole('switch', { name: '对话工具开关', exact: true });
-  await waitFor(() => assert.equal(toggleAgain.getAttribute('aria-checked'), 'true'));
-  void again;
+  await start();
+  assert.ok(await screen.findByRole('button', { name: '授权菜单，当前工作区内修改', exact: true }));
 });
 
 test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统计', async () => {
@@ -2343,11 +2355,11 @@ test('流式顺序：权限申请与文本交错渲染，不叠在一起', async
   assert.equal(screen.getAllByText('第一段话。', { exact: false }).length, 1);
 });
 
-test('设置页审批模式与工具默认值保存到后端并回显，失败回滚', async () => {
+test('设置页授权档位保存到后端并回显，失败回滚', async () => {
   const user = await start();
   await navigate(user, '设置');
   assert.ok(await screen.findByText('工具与审批', { exact: true }));
-  assert.match(document.body.textContent ?? '', /只读工具始终自动执行/);
+  assert.match(document.body.textContent ?? '', /授权档位/);
   assert.match(document.body.textContent ?? '', /命令不是沙箱，会以当前用户权限在本机运行/);
   assert.match(document.body.textContent ?? '', /推理通道/);
   assert.match(document.body.textContent ?? '', /路由页看不到路由过程/);
@@ -2357,29 +2369,27 @@ test('设置页审批模式与工具默认值保存到后端并回显，失败�
   await waitFor(() => assert.equal(toolSettingsState.inferenceChannel, 'gateway'));
   assert.deepEqual(toolSettingsPuts.at(-1), { inferenceChannel: 'gateway' });
   assert.match(document.body.textContent ?? '', /路由页能看路由过程/);
-  const ask = screen.getByRole('radio', { name: '询问', exact: true });
-  await waitFor(() => assert.equal(ask.getAttribute('aria-checked'), 'true'));
-  await user.click(screen.getByRole('radio', { name: '禁止', exact: true }));
-  await waitFor(() => assert.equal(toolSettingsState.approvalMode, 'deny'));
-  assert.deepEqual(toolSettingsPuts.at(-1), { approvalMode: 'deny' });
+  const review = screen.getByRole('radio', { name: 'Auto review EXP', exact: true });
+  await waitFor(() => assert.equal(review.getAttribute('aria-checked'), 'true'));
+  await user.click(screen.getByRole('radio', { name: '仅可查看', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.permissionMode, 'read-only'));
+  assert.deepEqual(toolSettingsPuts.at(-1), { permissionMode: 'read-only' });
   assert.equal(
-    screen.getByRole('radio', { name: '禁止', exact: true }).getAttribute('aria-checked'),
+    screen.getByRole('radio', { name: '仅可查看', exact: true }).getAttribute('aria-checked'),
     'true',
   );
-  const defaultSwitch = screen.getByRole('switch', { name: '对话工具默认开启', exact: true });
-  assert.equal(defaultSwitch.getAttribute('aria-checked'), 'true');
-  await user.click(defaultSwitch);
-  await waitFor(() => assert.equal(toolSettingsState.toolsEnabledDefault, false));
-  assert.deepEqual(toolSettingsPuts.at(-1), { toolsEnabledDefault: false });
-  // Failed save rolls back to the previous mode.
+  await user.click(screen.getByRole('radio', { name: '关闭工具', exact: true }));
+  await waitFor(() => assert.equal(toolSettingsState.permissionMode, 'off'));
+  assert.deepEqual(toolSettingsPuts.at(-1), { permissionMode: 'off' });
+  // Failed save rolls back to the previous tier.
   failToolSettingsPut = true;
-  await user.click(screen.getByRole('radio', { name: '自动', exact: true }));
+  await user.click(screen.getByRole('radio', { name: '完全权限', exact: true }));
   await waitFor(() => assert.match(document.body.textContent ?? '', /保存失败，已恢复原设置/));
   assert.equal(
-    screen.getByRole('radio', { name: '禁止', exact: true }).getAttribute('aria-checked'),
+    screen.getByRole('radio', { name: '关闭工具', exact: true }).getAttribute('aria-checked'),
     'true',
   );
-  assert.equal(toolSettingsState.approvalMode, 'deny');
+  assert.equal(toolSettingsState.permissionMode, 'off');
 });
 
 test('路由页直接全幅内嵌 Magpie 原生界面，无页签栏', async () => {
@@ -2524,7 +2534,7 @@ test('设置行布局：说明全宽、控件在下，移动端不一字一行',
   assert.match(styles, /\.setting-description \{[^}]*min-width:\s*min\(240px, 100%\);/s);
   assert.match(styles, /\.setting-row \{\s*flex-wrap:\s*wrap;/);
   // Mobile: every setting row stacks, option groups go full width.
-  const mobile = styles.slice(styles.lastIndexOf('@media (max-width: 640px)'));
+  const mobile = styles.slice(styles.indexOf('@media (max-width: 640px)'));
   assert.match(mobile, /\.setting-row \{[^}]*flex-direction:\s*column;/s);
   assert.match(mobile, /\.setting-description \{[^}]*width:\s*100%;/s);
   assert.match(mobile, /\.ui-scale-options \{[^}]*width:\s*100%;/s);

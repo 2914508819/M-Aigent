@@ -233,7 +233,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.3.5' },
+      app: { name: 'M-Aigent', version: '0.1.3.6' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -256,7 +256,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.3.5', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.3.6', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -298,7 +298,12 @@ globalThis.fetch = async (input, options) => {
         });
       return json({ project: copy, conversations }, 201);
     }
-    if (!project) return json({ error: '项目未登记' }, 404);
+    if (!project) {
+      // Backend locates ghost projects by directory hint and deletes them.
+      if (action === 'delete' && body.directory)
+        return json({ deleted: projectId, directory: body.directory, directoryDeleted: true });
+      return json({ error: '项目未登记' }, 404);
+    }
     if (action === 'rename') {
       project.name = body.name;
       project.directory = `/root/${body.name.replace(/\s+/g, '-')}`;
@@ -627,6 +632,13 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   assert.equal(sidebar.querySelector('.user-profile'), null);
   assert.ok(within(sidebar).getByRole('button', { name: '默认对话', exact: true }));
   assert.ok(within(sidebar).getByRole('button', { name: '新建项目', exact: true }));
+  // Create entry lives at the top (section label row), not at the bottom,
+  // and the old bare 项目 + button is gone.
+  const sectionLabel = sidebar.querySelector('.section-label')!;
+  assert.ok(within(sectionLabel as HTMLElement).getByRole('button', { name: '新建项目' }));
+  assert.match(sectionLabel.textContent ?? '', /创建新项目/);
+  assert.equal(within(sidebar).queryByRole('button', { name: '添加项目', exact: true }), null);
+  assert.equal(within(sidebar).getAllByRole('button', { name: '新建项目', exact: true }).length, 1);
   // Project expand + menu buttons are always visible (not hover-only).
   assert.ok(
     within(sidebar).getByRole('button', { name: '收起项目「默认对话」的会话', exact: true }),
@@ -638,6 +650,12 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   assert.match(menuButtonCss, /opacity:\s*1/);
   assert.match(menuButtonCss, /width:\s*34px/);
   assert.doesNotMatch(menuButtonCss, /opacity:\s*0/);
+  // Drawer list scrolls independently and clears the floating bottom nav.
+  const listCss = styles.slice(styles.lastIndexOf('.project-list {'));
+  assert.match(listCss, /overflow-y:\s*auto/);
+  assert.match(listCss, /overscroll-behavior:\s*contain/);
+  assert.match(listCss, /padding-bottom:\s*var\(--floating-nav-space\)/);
+  assert.match(styles, /\.item-menu \{[^}]*position:\s*fixed/);
   // Sending directly chats in the root/default project.
   await user.type(textbox, '测试');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
@@ -1983,4 +2001,22 @@ test('本地演示项目菜单四功能走本地操作', async () => {
     ),
   );
   assert.equal(screen.queryByText(/未找到已登记项目/), null);
+});
+
+test('侧边栏菜单在底部空间不够时向上翻转', async () => {
+  const user = await start();
+  const sidebar = screen.getByRole('complementary', { name: '工作空间导航' });
+  const original = window.innerHeight;
+  Object.defineProperty(window, 'innerHeight', { value: 200, configurable: true });
+  try {
+    await user.click(
+      within(sidebar).getByRole('button', { name: '项目菜单：默认对话', exact: true }),
+    );
+    const menu = screen.getByRole('menu', { name: '项目菜单：默认对话' });
+    assert.equal(menu.getAttribute('data-placement'), 'up');
+    assert.ok(menu.classList.contains('item-menu-up'));
+    assert.notEqual((menu as HTMLElement).style.bottom, '');
+  } finally {
+    Object.defineProperty(window, 'innerHeight', { value: original, configurable: true });
+  }
 });

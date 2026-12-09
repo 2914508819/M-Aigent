@@ -819,8 +819,107 @@ test('项目置顶/重命名（含目录）/分支/删除，默认项目受保�
     conversations.some((chat) => chat.projectId === branched.body.project.id),
     false,
   );
-  // Directory is kept on disk after deleting the registration.
-  assert.ok((await readdir(f.rootDirectory)).includes('项目乙-分支'));
+  // The project directory itself is deleted too.
+  assert.equal(deleted.body.directoryDeleted, true);
+  assert.equal((await readdir(f.rootDirectory)).includes('项目乙-分支'), false);
   await f.restart();
   assert.equal((await f.request('/api/workspace')).body.projects.length, 1);
+});
+
+test('按项目目录定位删除：登记丢失的同名项目删目录，另一个保留', async (t) => {
+  const f = await fixture(t);
+  const first = (await f.post('/api/projects', { name: '测试', operationId: 'dup-one' })).body
+    .project;
+  const second = (await f.post('/api/projects', { name: '测试', operationId: 'dup-two' })).body
+    .project;
+  assert.ok(second.directory.endsWith('测试-2'));
+  await writeFile(path.join(second.directory, 'note.txt'), 'x');
+  await f.create('dup-two-chat', second.id, '123');
+  // Lose the catalog registration for the second project only.
+  await f.app.shutdown();
+  const catalogPath = path.join(f.dataDirectory, 'catalog.json');
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  catalog.projects = catalog.projects.filter((item) => item.id !== second.id);
+  catalog.operations = catalog.operations.filter((item) => item.project.id !== second.id);
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  await f.boot();
+  const deleted = await f.post(`/api/projects/${second.id}/delete`, {
+    name: '测试',
+    directory: second.directory,
+  });
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+  assert.equal(deleted.body.directoryDeleted, true);
+  assert.deepEqual(await readdir(f.rootDirectory), ['测试']);
+  const conversations = (await f.request('/api/conversations')).body.conversations;
+  assert.equal(
+    conversations.some((chat) => chat.projectId === second.id),
+    false,
+  );
+  const workspace = (await f.request('/api/workspace')).body;
+  assert.deepEqual(
+    workspace.projects.map((item) => item.id),
+    [first.id],
+  );
+});
+
+test('删除找不到的项目也成功，路径穿越与根目录受保护', async (t) => {
+  const f = await fixture(t);
+  const outside = path.join(f.temporary, 'outside');
+  await mkdir(outside);
+  await writeFile(path.join(outside, 'keep.txt'), 'keep');
+  const missing = await f.post('/api/projects/project-ghost/delete', {
+    name: '不存在',
+    directory: path.join(f.rootDirectory, '不存在'),
+  });
+  assert.equal(missing.status, 200, JSON.stringify(missing.body));
+  assert.equal(missing.body.directoryDeleted, false);
+  const traversal = await f.post('/api/projects/project-ghost/delete', {
+    name: 'outside',
+    directory: outside,
+  });
+  assert.equal(traversal.status, 200);
+  assert.equal(traversal.body.directoryDeleted, false);
+  assert.deepEqual(await readdir(outside), ['keep.txt']);
+  const rootHint = await f.post('/api/projects/project-ghost/delete', {
+    name: 'root',
+    directory: f.rootDirectory,
+  });
+  assert.equal(rootHint.status, 200);
+  assert.equal(rootHint.body.directoryDeleted, false);
+  assert.ok((await lstat(f.rootDirectory)).isDirectory());
+});
+
+test('登记丢失项目按目录置顶/重命名/分支不报未找到', async (t) => {
+  const f = await fixture(t);
+  const project = (await f.post('/api/projects', { name: '幽灵', operationId: 'ghost-one' })).body
+    .project;
+  await f.create('ghost-chat', project.id, '幽灵会话');
+  await f.app.shutdown();
+  const catalogPath = path.join(f.dataDirectory, 'catalog.json');
+  const catalog = JSON.parse(await readFile(catalogPath, 'utf8'));
+  catalog.projects = [];
+  catalog.operations = [];
+  await writeFile(catalogPath, JSON.stringify(catalog));
+  await f.boot();
+  const hint = { name: '幽灵', directory: project.directory };
+  const pinned = await f.post(`/api/projects/${project.id}/pin`, { pinned: true, ...hint });
+  assert.equal(pinned.status, 200, JSON.stringify(pinned.body));
+  assert.equal(pinned.body.project.pinned, true);
+  const renamed = await f.post(`/api/projects/${project.id}/rename`, {
+    name: '幽灵改名',
+    currentName: '幽灵',
+    directory: project.directory,
+  });
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+  assert.ok(renamed.body.project.directory.endsWith('幽灵改名'));
+  assert.deepEqual(await readdir(f.rootDirectory), ['幽灵改名']);
+  const branched = await f.post(`/api/projects/${project.id}/branch`, {
+    name: '幽灵改名',
+    directory: renamed.body.project.directory,
+  });
+  assert.equal(branched.status, 201, JSON.stringify(branched.body));
+  assert.equal(branched.body.conversations.length, 1);
+  await f.restart();
+  const workspace = (await f.request('/api/workspace')).body;
+  assert.equal(workspace.projects.length, 2);
 });

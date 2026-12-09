@@ -5098,3 +5098,38 @@ select {
 .item-menu > button.item-menu-danger {
   color: var(--red, #c0392b);
 }
+
+/* Drawer: independent scrolling list, create entry on top, menus flip up */
+.sidebar {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+.sidebar-projects {
+  flex: 1;
+  min-height: 0;
+}
+.project-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: var(--floating-nav-space);
+}
+.section-label .new-project-button {
+  margin: 0;
+  padding: 5px 9px;
+  font-size: calc(11px * var(--ui-scale));
+  letter-spacing: 0;
+}
+.item-menu-scrim {
+  z-index: 79;
+}
+.item-menu {
+  position: fixed;
+  right: auto;
+  top: auto;
+  z-index: 80;
+}

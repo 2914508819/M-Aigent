@@ -169,27 +169,54 @@ function projectAction<T>(id: string, action: string, body: unknown) {
     body: JSON.stringify(body),
   });
 }
-export async function renameDirectoryProject(id: string, name: string): Promise<ServerProject> {
-  const result = await projectAction<{ project: ServerProject }>(id, 'rename', { name });
+export interface ProjectHint {
+  name: string;
+  directory: string;
+}
+export async function renameDirectoryProject(
+  id: string,
+  name: string,
+  hint?: ProjectHint,
+): Promise<ServerProject> {
+  const result = await projectAction<{ project: ServerProject }>(id, 'rename', {
+    name,
+    directory: hint?.directory,
+    currentName: hint?.name,
+  });
   if (!isServerProject(result.project)) throw new ApiError('项目改名结果格式有误。');
   return result.project;
 }
-export async function pinDirectoryProject(id: string, pinned: boolean): Promise<ServerProject> {
-  const result = await projectAction<{ project: ServerProject }>(id, 'pin', { pinned });
+export async function pinDirectoryProject(
+  id: string,
+  pinned: boolean,
+  hint?: ProjectHint,
+): Promise<ServerProject> {
+  const result = await projectAction<{ project: ServerProject }>(id, 'pin', {
+    pinned,
+    name: hint?.name,
+    directory: hint?.directory,
+  });
   if (!isServerProject(result.project)) throw new ApiError('项目置顶结果格式有误。');
   return result.project;
 }
 export async function branchDirectoryProject(
   id: string,
+  hint?: ProjectHint,
 ): Promise<{ project: ServerProject; conversations: ServerConversation[] }> {
   const result = await projectAction<{
     project: ServerProject;
     conversations: ServerConversation[];
-  }>(id, 'branch', {});
+  }>(id, 'branch', { name: hint?.name, directory: hint?.directory });
   if (!isServerProject(result.project) || !Array.isArray(result.conversations))
     throw new ApiError('项目分支结果格式有误。');
   return result;
 }
-export async function deleteDirectoryProject(id: string): Promise<{ deleted: string }> {
-  return projectAction<{ deleted: string }>(id, 'delete', {});
+export async function deleteDirectoryProject(
+  id: string,
+  hint?: ProjectHint,
+): Promise<{ deleted: string; directoryDeleted?: boolean }> {
+  return projectAction<{ deleted: string; directoryDeleted?: boolean }>(id, 'delete', {
+    name: hint?.name,
+    directory: hint?.directory,
+  });
 }

@@ -108,6 +108,35 @@ function ItemMenu({
   onDelete: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [placement, setPlacement] = useState<'down' | 'up'>('down');
+  const [menuStyle, setMenuStyle] = useState<React.CSSProperties>({});
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const toggle = () => {
+    if (!open && buttonRef.current) {
+      const rect = buttonRef.current.getBoundingClientRect();
+      // Reserve room for the floating bottom nav; flip up when the menu
+      // would not fit below the button.
+      const menuHeight = 176;
+      const bottomReserve = 96;
+      const flipUp = window.innerHeight - rect.bottom - bottomReserve < menuHeight;
+      setPlacement(flipUp ? 'up' : 'down');
+      setMenuStyle({
+        right: Math.max(8, window.innerWidth - rect.right),
+        ...(flipUp ? { bottom: window.innerHeight - rect.top + 4 } : { top: rect.bottom + 4 }),
+      });
+    }
+    setOpen((value) => !value);
+  };
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [open]);
   const run = (action: () => void) => () => {
     setOpen(false);
     action();
@@ -116,11 +145,12 @@ function ItemMenu({
     <span className="item-menu-wrap">
       <button
         type="button"
+        ref={buttonRef}
         className="item-menu-button"
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+        onClick={toggle}
       >
         <MoreHorizontal size={18} />
       </button>
@@ -132,7 +162,13 @@ function ItemMenu({
             aria-label="关闭菜单"
             onClick={() => setOpen(false)}
           />
-          <span className="item-menu" role="menu" aria-label={label}>
+          <span
+            className={`item-menu item-menu-${placement}`}
+            data-placement={placement}
+            style={menuStyle}
+            role="menu"
+            aria-label={label}
+          >
             <button
               type="button"
               role="menuitem"
@@ -476,6 +512,14 @@ export function App() {
         error.code === 'CONVERSATION_NOT_FOUND')
     );
   }
+  const projectHint = (project: Project) => ({
+    name: project.name,
+    directory: project.directory,
+  });
+  const isServerBacked = (project: Project) =>
+    project.kind === 'project' ||
+    (project.kind !== 'root' &&
+      (project.directory.startsWith('/') || /^[A-Za-z]:[\\/]/.test(project.directory)));
   function sortConversations(project: Project) {
     return [...project.conversations].sort(
       (a, b) =>
@@ -486,9 +530,9 @@ export function App() {
   function pinProject(project: Project) {
     void runMenuAction(async () => {
       const pinned = !project.pinned;
-      if (project.kind === 'project') {
+      if (isServerBacked(project)) {
         try {
-          const record = await pinDirectoryProject(project.id, pinned);
+          const record = await pinDirectoryProject(project.id, pinned, projectHint(project));
           setRuntime((snapshot) =>
             snapshot
               ? {
@@ -515,10 +559,10 @@ export function App() {
   }
   function branchProject(project: Project) {
     void runMenuAction(async () => {
-      if (project.kind === 'root' || project.kind === 'project') {
+      if (project.kind === 'root' || isServerBacked(project)) {
         let result;
         try {
-          result = await branchDirectoryProject(project.id);
+          result = await branchDirectoryProject(project.id, projectHint(project));
         } catch (error) {
           if (!isNotFound(error) || project.kind === 'root') throw error;
           result = null;
@@ -663,9 +707,9 @@ export function App() {
       if (renameTarget.kind === 'project') {
         const project = renameTarget.project;
         let renamedOnServer = false;
-        if (project.kind === 'project') {
+        if (isServerBacked(project)) {
           try {
-            const record = await renameDirectoryProject(project.id, value);
+            const record = await renameDirectoryProject(project.id, value, projectHint(project));
             renamedOnServer = true;
             setRuntime((snapshot) =>
               snapshot
@@ -732,9 +776,9 @@ export function App() {
     await runMenuAction(async () => {
       if (deleteTarget.kind === 'project') {
         const project = deleteTarget.project;
-        if (project.kind === 'project') {
+        if (isServerBacked(project)) {
           try {
-            await deleteDirectoryProject(project.id);
+            await deleteDirectoryProject(project.id, projectHint(project));
           } catch (error) {
             if (!isNotFound(error)) throw error;
             // Ghost project already gone on the server: local removal below
@@ -763,7 +807,7 @@ export function App() {
               root.conversations[0].id,
           };
         });
-        setToast(`已删除项目「${project.name}」及其会话，目录保留在磁盘。`);
+        setToast(`已删除项目「${project.name}」及其会话和项目目录。`);
       } else {
         const { project, conversation } = deleteTarget;
         let deletedOnServer = false;
@@ -836,7 +880,15 @@ export function App() {
         <div className="sidebar-projects">
           <div className="section-label">
             <span>项目</span>
-            <IconButton icon={Plus} label="添加项目" onClick={openNewProject} />
+            <button
+              type="button"
+              className="new-project-button"
+              aria-label="新建项目"
+              onClick={openNewProject}
+            >
+              <FolderPlus size={14} />
+              创建新项目
+            </button>
           </div>
           <div className="project-list">
             {sidebarProjects.map((project) => {
@@ -929,16 +981,6 @@ export function App() {
               );
             })}
           </div>
-          <button
-            type="button"
-            className="new-project-button"
-            aria-label="新建项目"
-            onClick={openNewProject}
-          >
-            <FolderPlus size={16} />
-            创建新项目
-            <Plus size={14} />
-          </button>
         </div>
       </aside>
       <div className="workspace">
@@ -1266,7 +1308,7 @@ export function App() {
           title={deleteTarget.kind === 'project' ? '删除这个项目？' : '删除这段会话？'}
           subtitle={
             deleteTarget.kind === 'project'
-              ? `「${deleteTarget.project.name}」及其全部会话将被删除，项目目录保留在磁盘。`
+              ? `「${deleteTarget.project.name}」及其全部会话和项目目录将被删除。`
               : `「${deleteTarget.conversation.title}」的消息将被删除，不可恢复。`
           }
           onClose={() => {

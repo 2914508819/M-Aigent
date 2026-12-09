@@ -604,16 +604,16 @@ export async function createApp(options = {}) {
           } else if (action === 'pin') {
             sendJson(response, 200, await adapter.setProjectPinned(projectId, payload));
           } else if (action === 'delete') {
-            fields(payload, [], '删除项目请求');
-            const result = await adapter.deleteProject(projectId);
+            fields(payload, ['name', 'directory'], '删除项目请求');
+            const result = await adapter.deleteProject(projectId, payload);
             await chatStore.deleteProjectConversations(projectId);
             sendJson(response, 200, result);
           } else {
-            fields(payload, [], '分支项目请求');
+            fields(payload, ['name', 'directory'], '分支项目请求');
             const sourceName =
               projectId === ROOT_PROJECT_ID
                 ? '默认对话'
-                : (await adapter.getProject(projectId)).project.name;
+                : (await adapter.getProject(projectId, payload)).project.name;
             const branchName = `${sourceName} 分支`.slice(0, 48).trim();
             const created = await adapter.createProject({
               name: branchName,

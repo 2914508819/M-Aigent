@@ -840,7 +840,9 @@ export class ChatStore {
     return this._serialize(async () => {
       validateChatId(sourceProjectId, 'projectId');
       validateChatId(targetProjectId, 'projectId');
-      await this._requireProjects([sourceProjectId, targetProjectId]);
+      // The source may be a ghost project whose registration is gone; its
+      // conversations (if any) still branch. Only the target must exist.
+      await this._requireProjects([targetProjectId]);
       return this._transaction(() => {
         const timestamp = new Date().toISOString();
         const sources = this._snapshot().filter(

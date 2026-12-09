@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { projectFolder } from '../shared/project-name.mjs';
@@ -536,6 +536,189 @@ export class LocalDirectoryAdapter {
     };
   }
 
+  // Hint sent by the drawer ({ name, directory }) so a project whose catalog
+  // registration is gone can still be located by its real directory under
+  // the workspace root. Anything outside the root is ignored, never acted on.
+  _hintFolder(hint) {
+    const directory = hint?.directory;
+    if (typeof directory !== 'string' || !directory || directory.length > 1024) return null;
+    const resolved = path.resolve(directory);
+    if (path.dirname(resolved) !== this.rootDirectory) return null;
+    const folder = path.basename(resolved);
+    return folder && folder !== '.' && folder !== '..' ? folder : null;
+  }
+
+  _isDataFolder(folder) {
+    const relative = path.relative(this.rootDirectory, this.dataDirectory);
+    return (
+      !!relative &&
+      !relative.startsWith('..') &&
+      !path.isAbsolute(relative) &&
+      fold(relative.split(path.sep)[0]) === fold(folder)
+    );
+  }
+
+  async _readMarker(folder) {
+    let handle;
+    try {
+      handle = await open(
+        path.join(this._rootPath(folder), PROJECT_MARKER),
+        constants.O_RDONLY | NOFOLLOW,
+      );
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 4096) return null;
+      const marker = JSON.parse(await handle.readFile('utf8'));
+      return isObject(marker) ? marker : null;
+    } catch {
+      return null;
+    } finally {
+      await handle?.close();
+    }
+  }
+
+  async _scanRoot() {
+    await this._assertRoot();
+    const entries = [];
+    for (const folder of await readdir(`${this._rootPath()}/.`)) {
+      if (this._isDataFolder(folder)) continue;
+      let stat;
+      try {
+        stat = await lstat(this._rootPath(folder), { bigint: true });
+      } catch {
+        continue;
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      entries.push({
+        folder,
+        directory: path.join(this.rootDirectory, folder),
+        identity: identity(stat),
+        marker: await this._readMarker(folder),
+      });
+    }
+    return entries;
+  }
+
+  // Locate a project by catalog registration first, then by scanning the
+  // workspace root: marker projectId, then the hinted directory, then a
+  // unique name-folder match. A directory whose marker belongs to another
+  // project is never claimed. Returns null when nothing exists anymore.
+  async _locateProject(id, hint = {}) {
+    const registered = this.state.projects.find((entry) => entry.id === id);
+    if (registered)
+      return {
+        project: registered,
+        registered: true,
+        folder: path.basename(registered.directory),
+        marker: null,
+      };
+    const entries = await this._scanRoot();
+    const claimable = (entry) => !entry.marker?.projectId || entry.marker.projectId === id;
+    let found = entries.find((entry) => entry.marker?.projectId === id);
+    if (!found) {
+      const hinted = this._hintFolder(hint);
+      if (hinted)
+        found = entries.find((entry) => fold(entry.folder) === fold(hinted) && claimable(entry));
+    }
+    if (!found && typeof hint?.name === 'string' && hint.name.trim()) {
+      try {
+        const base = projectFolder(hint.name);
+        const candidates = entries.filter(
+          (entry) =>
+            claimable(entry) &&
+            (entry.folder === base ||
+              new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-[2-9]\\d*$`).test(
+                entry.folder,
+              )),
+        );
+        if (candidates.length === 1) found = candidates[0];
+      } catch {}
+    }
+    if (!found) return null;
+    const name =
+      typeof hint?.name === 'string' && hint.name.trim()
+        ? hint.name.normalize('NFKC').trim()
+        : found.folder;
+    return {
+      project: {
+        id,
+        name,
+        directory: found.directory,
+        createdAt: new Date().toISOString(),
+        identity: found.identity,
+      },
+      registered: false,
+      folder: found.folder,
+      marker: found.marker,
+    };
+  }
+
+  // Re-register a located-but-unregistered directory when it fits the
+  // catalog rules, so later actions take the normal registered path.
+  async _adoptProject(located) {
+    if (located.registered) return located;
+    const { project, folder, marker } = located;
+    if (!/^project-[A-Za-z0-9-]{1,100}$/.test(project.id)) return located;
+    let validated;
+    try {
+      validated = validatedName(project.name);
+    } catch {
+      return located;
+    }
+    const suffix = folder.slice(validated.folder.length);
+    if (
+      folder !== validated.folder &&
+      !(folder.startsWith(validated.folder) && /^-[2-9]\d*$|^-1\d+$/.test(suffix))
+    )
+      return located;
+    if (this.state.projects.some((entry) => fold(path.basename(entry.directory)) === fold(folder)))
+      return located;
+    let operationId =
+      typeof marker?.operationId === 'string' ? marker.operationId : `recover-${randomUUID()}`;
+    try {
+      validateOperationId(operationId);
+    } catch {
+      operationId = `recover-${randomUUID()}`;
+    }
+    if (this.state.operations.some((entry) => entry.operationId === operationId))
+      operationId = `recover-${randomUUID()}`;
+    const claimToken =
+      typeof marker?.claimToken === 'string' && /^[a-f0-9-]{36}$/.test(marker.claimToken)
+        ? marker.claimToken
+        : randomUUID();
+    const operation = {
+      operationId,
+      name: validated.name,
+      status: 'ready',
+      claimToken,
+      project: { ...project, name: validated.name },
+    };
+    if (claimToken !== marker?.claimToken) {
+      // No usable marker: write one so directoryStatus checks pass.
+      let opened;
+      try {
+        opened = await this._openProject(operation.project);
+        await this._writeClaim(operation, opened.handle);
+      } catch {
+        return located;
+      } finally {
+        await opened?.handle.close();
+      }
+    }
+    await this._persist(this._withOperation(operation, operation.project));
+    return { ...located, project: operation.project, registered: true, marker };
+  }
+
+  _syntheticProject(id, hint, name) {
+    const folder = this._hintFolder(hint);
+    return {
+      id,
+      name: name ?? (typeof hint?.name === 'string' && hint.name.trim() ? hint.name.trim() : id),
+      directory: folder ? path.join(this.rootDirectory, folder) : this.rootDirectory,
+      createdAt: new Date().toISOString(),
+      directoryStatus: 'missing',
+    };
+  }
+
   _findProject(id) {
     const project = this.state.projects.find((entry) => entry.id === id);
     if (!project) throw new AppError(404, 'PROJECT_NOT_FOUND', '未找到已登记项目。');
@@ -553,10 +736,20 @@ export class LocalDirectoryAdapter {
     return next;
   }
 
-  getProject(id) {
+  getProject(id, hint = {}) {
     return this._serialize(async () => {
       await this._assertRoot();
-      const project = await this._publicProject(this._findProject(id));
+      const located = await this._locateProject(id, hint);
+      if (!located) return { project: this._syntheticProject(id, hint), missing: true };
+      const project = located.registered
+        ? await this._publicProject(located.project)
+        : {
+            id: located.project.id,
+            name: located.project.name,
+            directory: located.project.directory,
+            createdAt: located.project.createdAt,
+            directoryStatus: 'ready',
+          };
       await this._assertRoot();
       return { project };
     });
@@ -564,11 +757,23 @@ export class LocalDirectoryAdapter {
 
   renameProject(id, payload) {
     return this._serialize(async () => {
-      if (!isObject(payload) || Object.keys(payload).some((key) => key !== 'name'))
-        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受 name 字段。');
+      if (
+        !isObject(payload) ||
+        Object.keys(payload).some((key) => !['name', 'directory', 'currentName'].includes(key))
+      )
+        throw new AppError(
+          400,
+          'INVALID_REQUEST',
+          '请求体仅接受 name、directory、currentName 字段。',
+        );
       const { name, folder } = validatedName(payload.name);
-      const current = this._findProject(id);
-      if (name === current.name)
+      const hint = { name: payload.currentName, directory: payload.directory };
+      let located = await this._locateProject(id, hint);
+      if (!located)
+        return { project: this._syntheticProject(id, hint, name), replayed: false, missing: true };
+      located = await this._adoptProject(located);
+      const current = located.project;
+      if (name === current.name && located.registered)
         return { project: await this._publicProject(current), replayed: true };
       await this._assertRoot();
       const operation = this.state.operations.find((entry) => entry.project.id === id);
@@ -578,8 +783,8 @@ export class LocalDirectoryAdapter {
           ? currentFolder
           : await this._chooseFolder(folder, operation?.operationId);
       const directory = path.join(this.rootDirectory, chosen);
-      // Rename the real directory too when it is present and still the
-      // registered inode; a missing directory only updates the record.
+      // Rename the real directory too when it is present; a missing
+      // directory only updates the record.
       let renamed = false;
       if (chosen !== currentFolder) {
         let opened;
@@ -590,7 +795,11 @@ export class LocalDirectoryAdapter {
         }
         if (opened) {
           try {
-            if (!sameIdentity(opened.identity, current.identity))
+            if (
+              located.registered &&
+              current.identity &&
+              !sameIdentity(opened.identity, current.identity)
+            )
               throw new AppError(
                 409,
                 'PROJECT_DIRECTORY_CHANGED',
@@ -605,15 +814,27 @@ export class LocalDirectoryAdapter {
         }
       }
       const project = { ...current, name, directory };
-      try {
-        await this._persist(this._withUpdatedProject(project));
-      } catch (error) {
-        if (renamed)
-          await rename(this._rootPath(chosen), this._rootPath(currentFolder)).catch(() => {});
-        throw error;
+      if (located.registered) {
+        try {
+          await this._persist(this._withUpdatedProject(project));
+        } catch (error) {
+          if (renamed)
+            await rename(this._rootPath(chosen), this._rootPath(currentFolder)).catch(() => {});
+          throw error;
+        }
+        await this._assertRoot();
+        return { project: await this._publicProject(project), replayed: false };
       }
-      await this._assertRoot();
-      return { project: await this._publicProject(project), replayed: false };
+      return {
+        project: {
+          id: project.id,
+          name: project.name,
+          directory: project.directory,
+          createdAt: project.createdAt,
+          directoryStatus: renamed || chosen === currentFolder ? 'ready' : 'missing',
+        },
+        replayed: false,
+      };
     });
   }
 
@@ -621,29 +842,92 @@ export class LocalDirectoryAdapter {
     return this._serialize(async () => {
       if (
         !isObject(payload) ||
-        Object.keys(payload).some((key) => key !== 'pinned') ||
+        Object.keys(payload).some((key) => !['pinned', 'name', 'directory'].includes(key)) ||
         typeof payload.pinned !== 'boolean'
       )
-        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受布尔 pinned 字段。');
-      const current = this._findProject(id);
-      const project = { ...current };
+        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受布尔 pinned 与目录提示字段。');
+      let located = await this._locateProject(id, payload);
+      if (!located)
+        return {
+          project: {
+            ...this._syntheticProject(id, payload),
+            ...(payload.pinned ? { pinned: true } : {}),
+          },
+          missing: true,
+        };
+      located = await this._adoptProject(located);
+      const project = { ...located.project };
       if (payload.pinned) project.pinned = true;
       else delete project.pinned;
-      await this._persist(this._withUpdatedProject(project));
-      return { project: await this._publicProject(project) };
+      if (located.registered) {
+        await this._persist(this._withUpdatedProject(project));
+        return { project: await this._publicProject(project) };
+      }
+      return {
+        project: {
+          id: project.id,
+          name: project.name,
+          directory: project.directory,
+          createdAt: project.createdAt,
+          directoryStatus: 'ready',
+          ...(project.pinned ? { pinned: true } : {}),
+        },
+      };
     });
   }
 
-  deleteProject(id) {
+  deleteProject(id, payload = {}) {
     return this._serialize(async () => {
-      const current = this._findProject(id);
+      if (
+        !isObject(payload) ||
+        Object.keys(payload).some((key) => !['name', 'directory'].includes(key))
+      )
+        throw new AppError(400, 'INVALID_REQUEST', '请求体仅接受 name、directory 字段。');
+      await this._assertRoot();
+      const located = await this._locateProject(id, payload);
+      let directoryDeleted = false;
+      let directory = located?.project.directory ?? null;
+      if (located) {
+        const { folder } = located;
+        // Only a single folder directly under the workspace root may be
+        // removed; the root itself and the data directory are protected.
+        if (folder && folder !== '.' && folder !== '..' && !this._isDataFolder(folder)) {
+          const marker = located.registered ? await this._readMarker(folder) : located.marker;
+          const belongsElsewhere = marker?.projectId && marker.projectId !== id;
+          if (!belongsElsewhere) {
+            try {
+              const stat = await lstat(this._rootPath(folder), { bigint: true });
+              if (stat.isSymbolicLink()) {
+                await unlink(this._rootPath(folder));
+                directoryDeleted = true;
+              } else if (stat.isDirectory()) {
+                await rm(this._rootPath(folder), { recursive: true, force: true });
+                directoryDeleted = true;
+              }
+              if (directoryDeleted) await this.rootHandle.sync();
+            } catch (error) {
+              if (!missing(error)) throw error;
+            }
+          }
+        }
+      }
       const next = structuredClone(this.state);
       next.projects = next.projects.filter((entry) => entry.id !== id);
-      next.operations = next.operations.filter((entry) => entry.project.id !== id);
-      await this._persist(next);
-      // The directory itself is kept on disk; only the registration (and,
-      // via the caller, its conversations) is removed.
-      return { deleted: id, directory: current.directory };
+      const remainingIds = new Set(next.projects.map((entry) => entry.id));
+      next.operations = next.operations.filter(
+        (entry) =>
+          entry.project.id !== id &&
+          !(
+            located &&
+            fold(path.basename(entry.project.directory)) === fold(located.folder) &&
+            !remainingIds.has(entry.project.id)
+          ),
+      );
+      if (JSON.stringify(next) !== JSON.stringify(this.state)) await this._persist(next);
+      await this._assertRoot();
+      // Missing registration/directory is still a successful delete: the
+      // drawer entry and its conversations are cleaned up by the caller.
+      return { deleted: id, directory, directoryDeleted, registered: !!located?.registered };
     });
   }
 

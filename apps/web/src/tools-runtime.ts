@@ -8,7 +8,7 @@ import { ApiError, request } from './runtime';
 //   GET  /api/tools/logs?limit= -> { logs } newest first, summaries redacted
 //   POST /api/tool-approvals/:approvalId { decision: 'approve' | 'deny' }
 
-export type ToolKind = 'builtin' | 'mcp' | 'skill';
+export type ToolKind = 'builtin' | 'dsha' | 'mcp' | 'skill';
 export type ToolRisk = 'read' | 'write' | 'execute';
 export type ApprovalMode = 'auto' | 'ask' | 'deny';
 export type ToolStepStatus = 'succeeded' | 'failed' | 'denied' | 'timeout';
@@ -22,6 +22,24 @@ export interface CatalogTool {
   sideEffects: string;
   risk: ToolRisk;
   enabled: boolean;
+  enabledPreference?: boolean;
+  available?: boolean;
+  unavailableReason?: string;
+  requiresApproval?: boolean;
+  approvalPrompt?: string;
+}
+export interface DshaSettings {
+  baseUrl: string;
+  configured: boolean;
+  tokenConfigured: boolean;
+}
+export interface DshaStatus extends DshaSettings {
+  reachable: boolean;
+  protocol: number | null;
+  compatible: boolean;
+  message: string;
+  versionOutput?: string;
+  fromEnv?: boolean;
 }
 export interface SkillSummary {
   name: string;
@@ -44,11 +62,13 @@ export interface Capabilities {
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
   agentLoopConnected: boolean;
+  dsha?: DshaSettings;
 }
 export interface ToolSettings {
   approvalMode: ApprovalMode;
   toolsEnabledDefault: boolean;
   tools: Record<string, { enabled: boolean }>;
+  dsha: DshaSettings;
 }
 export interface ToolLogEntry {
   id: string;
@@ -96,7 +116,10 @@ function catalogTool(value: unknown): CatalogTool | null {
   if (!record(value) || typeof value.key !== 'string' || typeof value.name !== 'string')
     return null;
   return {
-    kind: value.kind === 'mcp' || value.kind === 'skill' ? value.kind : 'builtin',
+    kind:
+      value.kind === 'mcp' || value.kind === 'skill' || value.kind === 'dsha'
+        ? value.kind
+        : 'builtin',
     key: value.key,
     name: value.name,
     description: typeof value.description === 'string' ? value.description : '',
@@ -104,6 +127,12 @@ function catalogTool(value: unknown): CatalogTool | null {
     sideEffects: typeof value.sideEffects === 'string' ? value.sideEffects : 'unknown',
     risk: value.risk === 'read' || value.risk === 'execute' ? value.risk : 'write',
     enabled: value.enabled !== false,
+    enabledPreference: value.enabledPreference !== false,
+    available: value.available !== false,
+    unavailableReason:
+      typeof value.unavailableReason === 'string' ? value.unavailableReason : undefined,
+    requiresApproval: value.requiresApproval === true,
+    approvalPrompt: typeof value.approvalPrompt === 'string' ? value.approvalPrompt : undefined,
   };
 }
 
@@ -133,6 +162,16 @@ export async function loadCapabilities(): Promise<Capabilities> {
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     agentLoopConnected: result.agentLoopConnected === true,
+    dsha: dshaSettings(result.dsha),
+  };
+}
+
+function dshaSettings(value: unknown): DshaSettings {
+  const raw = record(value) ? value : {};
+  return {
+    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : 'http://127.0.0.1:3090',
+    configured: raw.configured === true,
+    tokenConfigured: raw.tokenConfigured === true,
   };
 }
 
@@ -146,6 +185,7 @@ function toolSettings(result: unknown): ToolSettings {
     approvalMode: approvalMode(result.approvalMode),
     toolsEnabledDefault: result.toolsEnabledDefault !== false,
     tools,
+    dsha: dshaSettings(result.dsha),
   };
 }
 
@@ -158,6 +198,7 @@ export async function updateToolSettings(
     approvalMode: ApprovalMode;
     toolsEnabledDefault: boolean;
     tools: Record<string, { enabled: boolean }>;
+    dsha: { baseUrl?: string; token?: string | null };
   }>,
 ): Promise<ToolSettings> {
   return toolSettings(
@@ -167,6 +208,21 @@ export async function updateToolSettings(
       body: JSON.stringify(patch),
     }),
   );
+}
+
+export async function loadDshaStatus(force = false): Promise<DshaStatus> {
+  const result = await request<Record<string, unknown>>(
+    `/api/tools/dsha/status${force ? '?force=1' : ''}`,
+  );
+  return {
+    ...dshaSettings(result),
+    reachable: result.reachable === true,
+    protocol: typeof result.protocol === 'number' ? result.protocol : null,
+    compatible: result.compatible === true,
+    message: typeof result.message === 'string' ? result.message : '',
+    versionOutput: typeof result.versionOutput === 'string' ? result.versionOutput : undefined,
+    fromEnv: result.fromEnv === true,
+  };
 }
 
 export async function loadToolLogs(limit = 100): Promise<ToolLogEntry[]> {

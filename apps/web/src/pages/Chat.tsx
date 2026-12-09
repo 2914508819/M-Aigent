@@ -5,6 +5,8 @@ import {
   Ban,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   FileText,
   Folder,
@@ -177,6 +179,7 @@ export function ApprovalCard({
         </strong>
         <Badge tone={RISK_TONE[approval.risk]}>{RISK_LABEL[approval.risk]}</Badge>
       </div>
+      {approval.approvalPrompt && <p className="approval-summary">{approval.approvalPrompt}</p>}
       {approval.summary && <p className="approval-summary monospace">{approval.summary}</p>}
       <pre className="approval-arguments monospace" aria-label="工具参数">
         {JSON.stringify(approval.arguments ?? {}, null, 2)}
@@ -242,6 +245,8 @@ export function ChatPage({
   decideApproval,
   sendMessage,
   retryMessage,
+  regenerateMessage,
+  selectMessageVersion,
   openMigration,
   openStatus,
 }: {
@@ -265,6 +270,8 @@ export function ChatPage({
     toolsEnabled?: boolean,
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
+  regenerateMessage?: (messageId: string, model?: string, toolsEnabled?: boolean) => void;
+  selectMessageVersion?: (messageId: string, index: number) => void;
   openMigration: () => void;
   openStatus: () => void;
 }) {
@@ -388,11 +395,11 @@ export function ChatPage({
       textarea.current?.focus();
     }
   }
-  function retryFailed(index: number) {
-    const previous = [...conversation.messages.slice(0, index)]
-      .reverse()
-      .find((message) => message.role === 'user');
-    if (previous) void deliver(previous.text, previous.attachments ?? []);
+  // Retry/regenerate never sends a new user turn: it streams a new
+  // version of this assistant reply, switchable with <1/2>.
+  function regenerate(message: ChatMessage) {
+    if (sending || !writable) return;
+    regenerateMessage?.(message.id, selectedModel || undefined, toolsEnabled);
   }
 
   // dsh-style session/usage stat pills under the composer. Turns are
@@ -455,7 +462,7 @@ export function ChatPage({
                 {hints && <span>消息会保存在这个项目里，下面输入就能聊。</span>}
               </div>
             )}
-            {conversation.messages.map((message, index) => {
+            {conversation.messages.map((message) => {
               const failedAssistant = message.role === 'assistant' && message.status === 'failed';
               const receipt = message.role === 'assistant' && message.kind === 'receipt';
               return (
@@ -496,7 +503,7 @@ export function ChatPage({
                             className="message-retry"
                             aria-label="重试这条消息"
                             disabled={sending}
-                            onClick={() => retryFailed(index)}
+                            onClick={() => regenerate(message)}
                           >
                             <RotateCcw size={13} />
                             重试
@@ -524,6 +531,66 @@ export function ChatPage({
                         <small>仅名称</small>
                       </div>
                     ))}
+                    {message.role === 'assistant' && !receipt && message.note && (
+                      <p className="tools-fallback-note" role="status">
+                        {message.note}
+                      </p>
+                    )}
+                    {message.role === 'assistant' &&
+                      !receipt &&
+                      message.kind !== 'legacy' &&
+                      conversation.storage === 'server' && (
+                        <div className="message-actions">
+                          {(message.versionCount ?? 1) > 1 && (
+                            <span className="version-switcher" aria-label="回复版本">
+                              <button
+                                type="button"
+                                aria-label="上一个版本"
+                                disabled={sending || (message.versionIndex ?? 0) <= 0}
+                                onClick={() =>
+                                  selectMessageVersion?.(
+                                    message.id,
+                                    (message.versionIndex ?? 0) - 1,
+                                  )
+                                }
+                              >
+                                <ChevronLeft size={13} />
+                              </button>
+                              <span className="version-position">
+                                {(message.versionIndex ?? 0) + 1}/{message.versionCount}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="下一个版本"
+                                disabled={
+                                  sending ||
+                                  (message.versionIndex ?? 0) >= (message.versionCount ?? 1) - 1
+                                }
+                                onClick={() =>
+                                  selectMessageVersion?.(
+                                    message.id,
+                                    (message.versionIndex ?? 0) + 1,
+                                  )
+                                }
+                              >
+                                <ChevronRight size={13} />
+                              </button>
+                            </span>
+                          )}
+                          {!failedAssistant && (isProject || isRoot) && (
+                            <button
+                              type="button"
+                              className="message-regenerate"
+                              aria-label="重新生成这条回复"
+                              disabled={sending || !writable}
+                              onClick={() => regenerate(message)}
+                            >
+                              <RotateCcw size={12} />
+                              重新生成
+                            </button>
+                          )}
+                        </div>
+                      )}
                     {message.role === 'user' && (
                       <div className="message-meta">
                         {messageTime(message) && (

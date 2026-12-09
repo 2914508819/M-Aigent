@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises'
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AppError } from '../server/errors.mjs';
+import { DSHA_DEFAULT_BASE_URL, normalizeDshaBaseUrl } from './dsha-bridge.mjs';
 
 // Tool settings + call logs, persisted as private files (0600) in the data
 // directory, beside direct-providers.json. Settings hold the global
@@ -103,6 +104,19 @@ async function loadPrivate(directory, file, code, message) {
   }
 }
 
+/** Settings DTO for APIs/UI: bridge token is write-only, never echoed. */
+export function publicToolSettings(settings) {
+  const { dsha, ...rest } = settings ?? {};
+  return {
+    ...rest,
+    dsha: {
+      baseUrl: dsha?.baseUrl ?? DSHA_DEFAULT_BASE_URL,
+      configured: dsha?.configured === true,
+      tokenConfigured: Boolean(dsha?.token),
+    },
+  };
+}
+
 export class ToolSettingsStore {
   #directory;
   #settings = null;
@@ -139,11 +153,24 @@ export class ToolSettingsStore {
           tools[key] = { enabled: value.enabled };
       }
     }
+    let dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', configured: false };
+    if (record(parsed?.dsha)) {
+      try {
+        dsha = {
+          baseUrl: normalizeDshaBaseUrl(parsed.dsha.baseUrl),
+          token: typeof parsed.dsha.token === 'string' ? parsed.dsha.token.slice(0, 512) : '',
+          configured: parsed.dsha.configured === true,
+        };
+      } catch {
+        dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', configured: false };
+      }
+    }
     this.#settings = {
       approvalMode: APPROVAL_MODES.includes(parsed?.approvalMode) ? parsed.approvalMode : 'ask',
       toolsEnabledDefault:
         typeof parsed?.toolsEnabledDefault === 'boolean' ? parsed.toolsEnabledDefault : true,
       tools,
+      dsha,
     };
     return this.#settings;
   }
@@ -160,7 +187,7 @@ export class ToolSettingsStore {
   async update(patch) {
     if (!record(patch)) throw failure(400, 'INVALID_TOOL_SETTINGS', '工具设置应为 JSON 对象。');
     for (const key of Object.keys(patch)) {
-      if (!['approvalMode', 'toolsEnabledDefault', 'tools'].includes(key))
+      if (!['approvalMode', 'toolsEnabledDefault', 'tools', 'dsha'].includes(key))
         throw failure(400, 'INVALID_TOOL_SETTINGS', `工具设置不接受 ${key} 字段。`);
     }
     if (patch.approvalMode !== undefined && !APPROVAL_MODES.includes(patch.approvalMode))
@@ -179,11 +206,35 @@ export class ToolSettingsStore {
           throw failure(400, 'INVALID_TOOL_SETTINGS', `工具 ${key} 仅接受 enabled 字段。`);
       }
     }
+    if (patch.dsha !== undefined) {
+      if (!record(patch.dsha)) throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha 应为对象。');
+      for (const key of Object.keys(patch.dsha)) {
+        if (!['baseUrl', 'token'].includes(key))
+          throw failure(400, 'INVALID_TOOL_SETTINGS', `dsha 不接受 ${key} 字段。`);
+      }
+      if (patch.dsha.baseUrl !== undefined) normalizeDshaBaseUrl(patch.dsha.baseUrl);
+      if (
+        patch.dsha.token !== undefined &&
+        patch.dsha.token !== null &&
+        (typeof patch.dsha.token !== 'string' || patch.dsha.token.length > 512)
+      )
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha token 应为字符串。');
+    }
     return this.#serialize(async () => {
       const settings = structuredClone(await this.#loadSettings());
       if (patch.approvalMode !== undefined) settings.approvalMode = patch.approvalMode;
       if (patch.toolsEnabledDefault !== undefined)
         settings.toolsEnabledDefault = patch.toolsEnabledDefault;
+      if (patch.dsha !== undefined) {
+        // Saving bridge settings marks it configured. Empty token keeps the
+        // stored one; token:null clears it. Token never leaves this file.
+        if (patch.dsha.baseUrl !== undefined)
+          settings.dsha.baseUrl = normalizeDshaBaseUrl(patch.dsha.baseUrl);
+        if (typeof patch.dsha.token === 'string' && patch.dsha.token)
+          settings.dsha.token = patch.dsha.token;
+        if (patch.dsha.token === null) settings.dsha.token = '';
+        settings.dsha.configured = true;
+      }
       for (const [key, value] of Object.entries(patch.tools ?? {})) {
         settings.tools[key] = { enabled: typeof value === 'boolean' ? value : value.enabled };
       }

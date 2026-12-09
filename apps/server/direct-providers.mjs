@@ -325,10 +325,13 @@ function upstreamError(status, parsed, key) {
           : null,
   );
   if (message && key) message = message.split(key).join('<redacted>');
-  return failure(
+  // Keep the real upstream status in details: the agent loop uses it
+  // to tell a tools-rejection (400/403/502) from a plain failure.
+  return new AppError(
     502,
     code,
     `直连模型请求失败（HTTP ${status}${rawCode ? `，${rawCode}` : ''}）${message ? `：${message}` : ''}`,
+    { upstreamStatus: status },
   );
 }
 

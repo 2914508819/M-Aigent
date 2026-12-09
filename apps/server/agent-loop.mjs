@@ -183,21 +183,61 @@ export async function runAgentLoop({
       roundText += text;
       emitDelta(text);
     };
-    const input = {
-      ...(model ? { model } : {}),
-      messages,
-      ...(toolDefinitions.length ? { tools: toolDefinitions } : {}),
+    const invoke = async (withTools) => {
+      const input = {
+        ...(model ? { model } : {}),
+        messages,
+        ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
+      };
+      if (typeof modelGateway.chatStream === 'function') {
+        return modelGateway.chatStream(input, {
+          signal,
+          onDelta: roundDelta,
+          onReasoning,
+        });
+      }
+      const reply = await modelGateway.chat(input);
+      if (signal?.aborted) throw stoppedError();
+      return reply;
     };
     let reply;
-    if (typeof modelGateway.chatStream === 'function') {
-      reply = await modelGateway.chatStream(input, {
-        signal,
-        onDelta: roundDelta,
-        onReasoning,
+    try {
+      reply = await invoke(true);
+    } catch (error) {
+      // Some providers reject the tools parameter outright (HTTP
+      // 400/403/502, e.g. "Upstream access forbidden"). On the first
+      // round, before any text or tool step, retry once without tools
+      // and surface the fallback instead of a hard failure. A genuine
+      // failure fails the plain retry too and surfaces from there;
+      // never loop.
+      const upstreamStatus = error?.details?.upstreamStatus ?? error?.status;
+      const toolsSuspect =
+        toolDefinitions.length > 0 &&
+        !toolsFallback &&
+        !content &&
+        !roundText &&
+        toolSteps === 0 &&
+        !signal?.aborted &&
+        [400, 403, 502].includes(upstreamStatus) &&
+        !['MODEL_NOT_CONFIGURED', 'MAGPIE_NOT_RUNNING', 'MODEL_STREAM_STOPPED'].includes(
+          error?.code,
+        );
+      if (!toolsSuspect) throw error;
+      toolsFallback = true;
+      sendEvent('tools_fallback', {
+        reason: '该模型不支持工具，已回退纯聊天',
       });
-    } else {
-      reply = await modelGateway.chat(input);
-      if (signal?.aborted) throw stoppedError();
+      await capabilities.recordToolLog({
+        conversationId,
+        tool: '(upstream)',
+        kind: 'builtin',
+        status: 'failed',
+        durationMs: null,
+        argumentsSummary: '',
+        summary: `上游拒绝工具参数（HTTP ${upstreamStatus}），已回退纯聊天`,
+      });
+      reply = await invoke(false);
+      reply = { ...reply, toolsFallback: true };
     }
     if (!roundText && reply.content) roundDelta(reply.content);
     if (reply.model) replyModel = reply.model;
@@ -208,7 +248,7 @@ export async function runAgentLoop({
     if (reply.toolsFallback && !toolsFallback) {
       toolsFallback = true;
       sendEvent('tools_fallback', {
-        reason: '网关/上游不支持工具调用，已回退为纯聊天回复。',
+        reason: '该模型不支持工具，已回退纯聊天',
       });
       await capabilities.recordToolLog({
         conversationId,
@@ -300,7 +340,8 @@ export async function runAgentLoop({
       );
     }
 
-    if (risk !== 'read' && approvalMode === 'deny') {
+    const needsApproval = risk !== 'read' || tool.requiresApproval === true;
+    if (needsApproval && approvalMode === 'deny') {
       sendEvent('tool_call', {
         callId,
         name: displayName,
@@ -319,7 +360,7 @@ export async function runAgentLoop({
         '审批模式为禁止，未执行',
       );
     }
-    if (risk !== 'read' && approvalMode === 'ask') {
+    if (needsApproval && approvalMode === 'ask') {
       sendEvent('tool_call', {
         callId,
         name: displayName,
@@ -328,6 +369,14 @@ export async function runAgentLoop({
         status: 'awaiting_approval',
       });
       const pending = approvals.create({ timeoutMs: approvalTimeoutMs, signal });
+      const approvalPrompt = tool.approvalPrompt
+        ? tool.approvalPrompt
+            .replace(/\{(\w+)\}/g, (_, key) =>
+              args[key] === undefined ? '' : String(args[key]).slice(0, 80),
+            )
+            .replace(/\s+/g, ' ')
+            .trim()
+        : undefined;
       sendEvent('approval_request', {
         approvalId: pending.approvalId,
         callId,
@@ -335,6 +384,7 @@ export async function runAgentLoop({
         arguments: approvalArguments(args),
         summary,
         risk,
+        ...(approvalPrompt ? { approvalPrompt } : {}),
         expiresAt: pending.expiresAt,
       });
       const decision = await pending.promise;

@@ -31,7 +31,10 @@ async function fixture(t, { protocol = 'responses', handler, capabilityOptions }
       const parsed = JSON.parse(body);
       requests.push(parsed);
       const reply = handler(parsed, requests.length);
-      if (typeof reply === 'string') {
+      if (reply && typeof reply === 'object' && reply.__status) {
+        res.writeHead(reply.__status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(reply.__body ?? {}));
+      } else if (typeof reply === 'string') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.end(reply);
       } else {
@@ -85,12 +88,12 @@ async function fixture(t, { protocol = 'responses', handler, capabilityOptions }
       });
       return { status: response.status, body: await response.json().catch(() => null) };
     },
-    async sendStream(payload, onEvent) {
+    async sendStream(payload, onEvent, pathname) {
       const response = await fetch(
-        `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+        `${url}${pathname ?? `/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`}`,
         { method: 'POST', headers, body: JSON.stringify(payload) },
       );
-      assert.equal(response.status, 201);
+      assert.ok([200, 201].includes(response.status), `status ${response.status}`);
       const events = [];
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -532,4 +535,123 @@ test('网关回退：带工具被拒时明确回退纯聊天；支持时解析 f
   assert.equal(withTools.toolCalls[0].name, 'file_read');
   assert.equal(withTools.toolsFallback, undefined);
   await supporting.close();
+});
+
+test('重试/重新生成是新版本：不新增用户消息，<1/2> 可切换，历史只带当前版本', async (t) => {
+  const replies = ['第一版回复', '第二版回复', '后续回复'];
+  const f = await fixture(t, {
+    handler: (body, count) => responsesText(replies[count - 1]),
+  });
+  const first = doneOf(await f.sendStream({ id: 'msg-v1', text: '你好', toolsEnabled: false }));
+  const assistant = first.conversation.messages.at(-1);
+  assert.equal(assistant.text, '第一版回复');
+  assert.equal(assistant.versionCount, undefined, 'single version shows no switcher');
+
+  const regen = doneOf(
+    await f.sendStream(
+      { toolsEnabled: false },
+      undefined,
+      `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${assistant.id}/regenerate/stream`,
+    ),
+  );
+  const messages = regen.conversation.messages;
+  assert.equal(messages.filter((m) => m.role === 'user').length, 1, 'no new user turn');
+  assert.equal(messages.length, 2, 'no stacked duplicate messages');
+  const current = messages.at(-1);
+  assert.equal(current.id, assistant.id, 'same assistant message row');
+  assert.equal(current.text, '第二版回复');
+  assert.equal(current.versionCount, 2);
+  assert.equal(current.versionIndex, 1);
+
+  // Switch back to <1/2>; the row mirrors the selected version.
+  const switched = await f.api(
+    'POST',
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${assistant.id}/version`,
+    { index: 0 },
+  );
+  assert.equal(switched.status, 200);
+  const selected = switched.body.conversation.messages.at(-1);
+  assert.equal(selected.text, '第一版回复');
+  assert.equal(selected.versionIndex, 0);
+  assert.equal(selected.versionCount, 2);
+
+  // Next send: model history carries the selected version only.
+  await f.sendStream({ id: 'msg-v2', text: '继续', toolsEnabled: false });
+  const historyText = JSON.stringify(f.requests.at(-1).input);
+  assert.match(historyText, /第一版回复/);
+  assert.doesNotMatch(historyText, /第二版回复/);
+});
+
+test('失败重试走版本：失败条保留可切换，成功后用户消息仍只有一条', async (t) => {
+  let fail = true;
+  const f = await fixture(t, {
+    handler: () =>
+      fail
+        ? { __status: 502, __body: { error: { message: 'Upstream access forbidden' } } }
+        : responsesText('重试成功'),
+  });
+  const events = await f.sendStream({ id: 'msg-f1', text: '在吗', toolsEnabled: false });
+  const error = events.find((entry) => entry.event === 'error')?.data;
+  assert.ok(error, JSON.stringify(events));
+  const failed = error.conversation.messages.at(-1);
+  assert.equal(failed.status, 'failed');
+
+  fail = false;
+  const regen = doneOf(
+    await f.sendStream(
+      { toolsEnabled: false },
+      undefined,
+      `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${failed.id}/regenerate/stream`,
+    ),
+  );
+  assert.equal(regen.conversation.messages.filter((m) => m.role === 'user').length, 1);
+  const current = regen.conversation.messages.at(-1);
+  assert.equal(current.text, '重试成功');
+  assert.equal(current.versionCount, 2);
+  assert.equal(current.versionIndex, 1);
+  // The failed version is still reachable via the switcher.
+  const back = await f.api(
+    'POST',
+    `/api/conversations/${ROOT_CONVERSATION_ID}/messages/${failed.id}/version`,
+    { index: 0 },
+  );
+  assert.equal(back.body.conversation.messages.at(-1).status, 'failed');
+});
+
+test('工具被上游拒绝（502 forbidden）自动回退纯聊天一次并小字提示', async (t) => {
+  const f = await fixture(t, {
+    handler: (body) =>
+      body.tools
+        ? {
+            __status: 502,
+            __body: {
+              error: { message: 'Upstream access forbidden, please contact administrator' },
+            },
+          }
+        : responsesText('纯聊天回复'),
+  });
+  const events = await f.sendStream({ id: 'msg-t1', text: '看看技能工具', toolsEnabled: true });
+  const fallback = events.find((entry) => entry.event === 'tools_fallback');
+  assert.equal(fallback?.data.reason, '该模型不支持工具，已回退纯聊天');
+  const done = doneOf(events);
+  assert.ok(done, JSON.stringify(events));
+  assert.equal(done.toolsFallback, true);
+  const assistant = done.conversation.messages.at(-1);
+  assert.equal(assistant.text, '纯聊天回复');
+  assert.equal(assistant.status, 'completed');
+  assert.equal(assistant.note, '该模型不支持工具，已回退纯聊天');
+  assert.equal(f.requests.length, 2, 'exactly one fallback retry');
+  assert.ok(f.requests[0].tools?.length, 'first request carried tools');
+  assert.equal(f.requests[1].tools, undefined, 'fallback request has no tools');
+});
+
+test('工具回退也失败才报错，且只回退一次不无限重试', async (t) => {
+  const f = await fixture(t, {
+    handler: () => ({ __status: 502, __body: { error: { message: 'Upstream access forbidden' } } }),
+  });
+  const events = await f.sendStream({ id: 'msg-t2', text: '看看', toolsEnabled: true });
+  assert.equal(f.requests.length, 2, 'tools attempt + one plain fallback, no loop');
+  const error = events.find((entry) => entry.event === 'error')?.data;
+  assert.ok(error, JSON.stringify(events));
+  assert.equal(error.conversation.messages.at(-1).status, 'failed');
 });

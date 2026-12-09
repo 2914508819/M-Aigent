@@ -444,59 +444,189 @@ export class ChatStore {
       );
   }
 
+  _cleanToolSteps(steps) {
+    if (!Array.isArray(steps)) return undefined;
+    const clean = steps
+      .filter(
+        (step) =>
+          step &&
+          typeof step.name === 'string' &&
+          ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status) &&
+          Number.isFinite(step.durationMs) &&
+          typeof step.summary === 'string',
+      )
+      .slice(0, 32)
+      .map((step) => ({
+        name: step.name.slice(0, 128),
+        status: step.status,
+        durationMs: Math.round(step.durationMs),
+        summary: step.summary.slice(0, 300),
+      }));
+    return clean.length ? clean : undefined;
+  }
+
   _toolSteps(messageId) {
     const row = this.db
       .prepare('SELECT value FROM chat_metadata WHERE key = ?')
       .get(`tool_steps:${messageId}`);
     if (!row) return undefined;
     try {
-      const steps = JSON.parse(row.value);
-      if (!Array.isArray(steps)) return undefined;
-      const clean = steps
-        .filter(
-          (step) =>
-            step &&
-            typeof step.name === 'string' &&
-            ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status) &&
-            Number.isFinite(step.durationMs) &&
-            typeof step.summary === 'string',
-        )
-        .slice(0, 32)
-        .map((step) => ({
-          name: step.name.slice(0, 128),
-          status: step.status,
-          durationMs: Math.round(step.durationMs),
-          summary: step.summary.slice(0, 300),
-        }));
-      return clean.length ? clean : undefined;
+      return this._cleanToolSteps(JSON.parse(row.value));
     } catch {
       return undefined;
     }
   }
 
+  _persistToolSteps(messageId, toolSteps) {
+    const clean = this._cleanToolSteps(toolSteps);
+    if (clean) {
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`tool_steps:${messageId}`, JSON.stringify(clean));
+    } else {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${messageId}`);
+    }
+    return clean;
+  }
+
+  _messageNote(messageId) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`message_note:${messageId}`);
+    return row && typeof row.value === 'string' && row.value ? row.value.slice(0, 300) : undefined;
+  }
+
+  _persistMessageNote(messageId, note) {
+    if (typeof note === 'string' && note) {
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`message_note:${messageId}`, note.slice(0, 300));
+    } else {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${messageId}`);
+    }
+  }
+
+  // Reply version groups (regenerate/retry without a new user turn, and
+  // the anchor a future conversation-rollback can build on). One group
+  // per user message, stored in chat_metadata like tool steps so old
+  // databases keep working without a schema bump:
+  //   reply_versions:<userMessageId> =
+  //     { assistantMessageId, currentIndex,
+  //       versions: [{ id, text, status, toolSteps?, note?, createdAt }] }
+  // The assistant row itself always mirrors the current version, so
+  // ordering, search and model history only ever see the selected one.
+  _replyGroup(anchorUserMessageId) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`reply_versions:${anchorUserMessageId}`);
+    if (!row) return null;
+    try {
+      const group = JSON.parse(row.value);
+      if (
+        !group ||
+        typeof group.assistantMessageId !== 'string' ||
+        !Array.isArray(group.versions) ||
+        !group.versions.length ||
+        group.versions.some(
+          (version) =>
+            !version ||
+            typeof version.id !== 'string' ||
+            typeof version.text !== 'string' ||
+            !['completed', 'failed'].includes(version.status),
+        )
+      )
+        return null;
+      const currentIndex = Number.isInteger(group.currentIndex)
+        ? Math.min(Math.max(group.currentIndex, 0), group.versions.length - 1)
+        : group.versions.length - 1;
+      return {
+        assistantMessageId: group.assistantMessageId,
+        currentIndex,
+        versions: group.versions.map((version) => ({
+          id: version.id,
+          text: version.text,
+          status: version.status,
+          ...(this._cleanToolSteps(version.toolSteps)
+            ? { toolSteps: this._cleanToolSteps(version.toolSteps) }
+            : {}),
+          ...(typeof version.note === 'string' && version.note
+            ? { note: version.note.slice(0, 300) }
+            : {}),
+          createdAt:
+            typeof version.createdAt === 'string' ? version.createdAt : new Date(0).toISOString(),
+        })),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _persistReplyGroup(anchorUserMessageId, group) {
+    // Keep the newest 20 versions; dropping the oldest shifts the
+    // current pointer with it.
+    while (group.versions.length > 20) {
+      group.versions.shift();
+      group.currentIndex = Math.max(0, group.currentIndex - 1);
+    }
+    this.db
+      .prepare(
+        'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run(`reply_versions:${anchorUserMessageId}`, JSON.stringify(group));
+  }
+
+  _mirrorReplyVersion(group, timestamp) {
+    const current = group.versions[group.currentIndex];
+    this.db
+      .prepare('UPDATE messages SET text = ?, status = ?, updated_at = ? WHERE id = ?')
+      .run(current.text, current.status, timestamp, group.assistantMessageId);
+    this._persistToolSteps(group.assistantMessageId, current.toolSteps);
+    this._persistMessageNote(group.assistantMessageId, current.note);
+  }
+
   _conversation(id) {
     const row = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
     if (!row) throw new AppError(404, 'CONVERSATION_NOT_FOUND', '未找到该会话。');
-    const messages = this.db
+    const rows = this.db
       .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY ordinal')
-      .all(id)
-      .map((entry) => {
-        const attachments = JSON.parse(entry.attachments_json);
-        if (!Array.isArray(attachments))
-          throw databaseInvalid(new Error('stored attachments must be an array'));
-        const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
-        return {
-          id: entry.id,
-          role: entry.role,
-          text: entry.text,
-          ...(attachments.length ? { attachments } : {}),
-          ...(toolSteps ? { toolSteps } : {}),
-          status: entry.status,
-          kind: entry.kind,
-          createdAt: entry.created_at,
-          updatedAt: entry.updated_at,
-        };
-      });
+      .all(id);
+    // Version position per assistant row, from the group anchored at
+    // its user message.
+    const versionByAssistant = new Map();
+    for (const row of rows) {
+      if (row.role !== 'user') continue;
+      const group = this._replyGroup(row.id);
+      if (group)
+        versionByAssistant.set(group.assistantMessageId, {
+          versionIndex: group.currentIndex,
+          versionCount: group.versions.length,
+        });
+    }
+    const messages = rows.map((entry) => {
+      const attachments = JSON.parse(entry.attachments_json);
+      if (!Array.isArray(attachments))
+        throw databaseInvalid(new Error('stored attachments must be an array'));
+      const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
+      const note = entry.role === 'assistant' ? this._messageNote(entry.id) : undefined;
+      const version = versionByAssistant.get(entry.id);
+      return {
+        id: entry.id,
+        role: entry.role,
+        text: entry.text,
+        ...(attachments.length ? { attachments } : {}),
+        ...(toolSteps ? { toolSteps } : {}),
+        ...(note ? { note } : {}),
+        ...(version && version.versionCount > 1 ? version : {}),
+        status: entry.status,
+        kind: entry.kind,
+        createdAt: entry.created_at,
+        updatedAt: entry.updated_at,
+      };
+    });
     return {
       id: row.id,
       projectId: row.project_id,
@@ -706,7 +836,10 @@ export class ChatStore {
     });
   }
 
-  appendAssistantMessage(conversationId, { text, status = 'completed', toolSteps } = {}) {
+  appendAssistantMessage(
+    conversationId,
+    { text, status = 'completed', toolSteps, note, anchorUserMessageId } = {},
+  ) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
       if (typeof text !== 'string' || !text || text.length > 100_000)
@@ -736,25 +869,160 @@ export class ChatStore {
         );
         // Tool step summaries live in chat_metadata keyed by message id:
         // no messages-table schema change, old databases keep working.
-        if (Array.isArray(toolSteps) && toolSteps.length) {
-          const clean = toolSteps.slice(0, 32).map((step) => ({
-            name: String(step?.name ?? 'tool').slice(0, 128),
-            status: ['succeeded', 'failed', 'denied', 'timeout'].includes(step?.status)
-              ? step.status
-              : 'failed',
-            durationMs: Number.isFinite(step?.durationMs) ? Math.round(step.durationMs) : 0,
-            summary: String(step?.summary ?? '').slice(0, 300),
-          }));
-          this.db
-            .prepare(
-              'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-            )
-            .run(`tool_steps:${id}`, JSON.stringify(clean));
+        const cleanSteps = this._persistToolSteps(
+          id,
+          Array.isArray(toolSteps)
+            ? toolSteps.map((step) => ({
+                name: String(step?.name ?? 'tool'),
+                status: step?.status,
+                durationMs: step?.durationMs,
+                summary: String(step?.summary ?? ''),
+              }))
+            : undefined,
+        );
+        this._persistMessageNote(id, note);
+        // Anchor the reply in a version group under its user message so
+        // retry/regenerate adds a version instead of a new turn. Only
+        // when the anchor is a user message of this conversation and no
+        // group exists yet (the first reply for that turn).
+        if (typeof anchorUserMessageId === 'string' && anchorUserMessageId) {
+          const anchor = this.db
+            .prepare('SELECT id FROM messages WHERE id = ? AND conversation_id = ? AND role = ?')
+            .get(anchorUserMessageId, conversationId, 'user');
+          if (anchor && !this._replyGroup(anchorUserMessageId)) {
+            this._persistReplyGroup(anchorUserMessageId, {
+              assistantMessageId: id,
+              currentIndex: 0,
+              versions: [
+                {
+                  id: `version-${randomUUID()}`,
+                  text,
+                  status,
+                  ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
+                  ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
+                  createdAt: timestamp,
+                },
+              ],
+            });
+          }
         }
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
         return { conversation: this._conversation(conversationId), replayed: false };
+      });
+    });
+  }
+
+  // Locate the version group for an assistant message: the group
+  // anchored at the nearest preceding user message, seeded from the
+  // current row when the reply predates version groups.
+  _replyGroupForAssistant(conversationId, assistantMessageId) {
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE id = ? AND conversation_id = ?')
+      .get(assistantMessageId, conversationId);
+    if (!row || row.role !== 'assistant' || row.kind === 'receipt')
+      throw new AppError(404, 'MESSAGE_NOT_FOUND', '未找到该助手消息。');
+    const anchor = this.db
+      .prepare(
+        "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' AND ordinal < ? ORDER BY ordinal DESC LIMIT 1",
+      )
+      .get(conversationId, row.ordinal);
+    if (!anchor) throw new AppError(400, 'MESSAGE_NOT_REGENERABLE', '该消息没有对应的用户消息。');
+    let group = this._replyGroup(anchor.id);
+    if (!group || group.assistantMessageId !== assistantMessageId) {
+      const toolSteps = this._toolSteps(assistantMessageId);
+      const note = this._messageNote(assistantMessageId);
+      group = {
+        assistantMessageId,
+        currentIndex: 0,
+        versions: [
+          {
+            id: `version-${randomUUID()}`,
+            text: row.text,
+            status: row.status === 'failed' ? 'failed' : 'completed',
+            ...(toolSteps ? { toolSteps } : {}),
+            ...(note ? { note } : {}),
+            createdAt: row.created_at,
+          },
+        ],
+      };
+    }
+    return { anchorUserMessageId: anchor.id, group };
+  }
+
+  /** Append a regenerated/retry reply as a new version of the same
+   * assistant message. No new user message, no new ordinal. */
+  addAssistantVersion(conversationId, assistantMessageId, { text, status, toolSteps, note } = {}) {
+    return this._serialize(async () => {
+      validateChatId(conversationId, 'conversation.id');
+      validateChatId(assistantMessageId, 'message.id');
+      if (typeof text !== 'string' || !text || text.length > 100_000)
+        throw new AppError(400, 'INVALID_MESSAGE', '助手消息内容无效。');
+      if (!['completed', 'failed'].includes(status))
+        throw new AppError(400, 'INVALID_MESSAGE', '助手消息状态无效。');
+      const conversation = this._conversation(conversationId);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        const timestamp = new Date().toISOString();
+        const { anchorUserMessageId, group } = this._replyGroupForAssistant(
+          conversationId,
+          assistantMessageId,
+        );
+        const cleanSteps = this._cleanToolSteps(
+          Array.isArray(toolSteps)
+            ? toolSteps.map((step) => ({
+                name: String(step?.name ?? 'tool'),
+                status: step?.status,
+                durationMs: step?.durationMs,
+                summary: String(step?.summary ?? ''),
+              }))
+            : undefined,
+        );
+        group.versions.push({
+          id: `version-${randomUUID()}`,
+          text,
+          status,
+          ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
+          ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
+          createdAt: timestamp,
+        });
+        group.currentIndex = group.versions.length - 1;
+        this._persistReplyGroup(anchorUserMessageId, group);
+        this._mirrorReplyVersion(group, timestamp);
+        this.db
+          .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+          .run(timestamp, conversationId);
+        return { conversation: this._conversation(conversationId), replayed: false };
+      });
+    });
+  }
+
+  /** Switch the current version pointer; the assistant row (and thus
+   * model history) mirrors the selected version only. */
+  selectAssistantVersion(conversationId, assistantMessageId, index) {
+    return this._serialize(async () => {
+      validateChatId(conversationId, 'conversation.id');
+      validateChatId(assistantMessageId, 'message.id');
+      if (!Number.isInteger(index) || index < 0)
+        throw new AppError(400, 'INVALID_VERSION_INDEX', '版本序号无效。');
+      const conversation = this._conversation(conversationId);
+      await this._requireProjects([conversation.projectId]);
+      return this._transaction(() => {
+        const { anchorUserMessageId, group } = this._replyGroupForAssistant(
+          conversationId,
+          assistantMessageId,
+        );
+        if (index >= group.versions.length)
+          throw new AppError(400, 'INVALID_VERSION_INDEX', '版本序号超出范围。');
+        group.currentIndex = index;
+        const timestamp = new Date().toISOString();
+        this._persistReplyGroup(anchorUserMessageId, group);
+        this._mirrorReplyVersion(group, timestamp);
+        this.db
+          .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
+          .run(timestamp, conversationId);
+        return { conversation: this._conversation(conversationId) };
       });
     });
   }
@@ -772,11 +1040,14 @@ export class ChatStore {
       { id, projectId, title, ...(source.source ? { source: source.source } : {}) },
       timestamp,
     );
+    const idMap = new Map();
     source.messages.forEach((message, index) => {
+      const newId = `message-${randomUUID()}`;
+      idMap.set(message.id, newId);
       this._insertMessage(
         id,
         {
-          id: `message-${randomUUID()}`,
+          id: newId,
           role: message.role,
           text: message.text,
           attachments: message.attachments ?? [],
@@ -786,13 +1057,35 @@ export class ChatStore {
         message.createdAt,
         message.status,
       );
+      if (message.toolSteps) this._persistToolSteps(newId, message.toolSteps);
+      if (message.note) this._persistMessageNote(newId, message.note);
     });
+    // Carry reply version groups across the branch, remapped to the
+    // copied anchor/assistant ids (variant ids are re-minted).
+    for (const message of source.messages) {
+      if (message.role !== 'user') continue;
+      const group = this._replyGroup(message.id);
+      if (!group || !idMap.has(group.assistantMessageId)) continue;
+      this._persistReplyGroup(idMap.get(message.id), {
+        assistantMessageId: idMap.get(group.assistantMessageId),
+        currentIndex: group.currentIndex,
+        versions: group.versions.map((version) => ({
+          ...version,
+          id: `version-${randomUUID()}`,
+        })),
+      });
+    }
     this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, id);
   }
 
   _deleteConversationRows(id) {
-    for (const row of this.db.prepare('SELECT id FROM messages WHERE conversation_id = ?').all(id))
+    for (const row of this.db
+      .prepare('SELECT id FROM messages WHERE conversation_id = ?')
+      .all(id)) {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${row.id}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${row.id}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${row.id}`);
+    }
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
     // Migration records reference conversation ids; keep them consistent so

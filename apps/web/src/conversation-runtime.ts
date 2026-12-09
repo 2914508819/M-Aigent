@@ -62,6 +62,9 @@ function validConversation(value: unknown): value is ServerConversation {
         (message.attachments === undefined ||
           (Array.isArray(message.attachments) &&
             message.attachments.every((name) => typeof name === 'string'))) &&
+        (message.note === undefined || typeof message.note === 'string') &&
+        (message.versionIndex === undefined || Number.isInteger(message.versionIndex)) &&
+        (message.versionCount === undefined || Number.isInteger(message.versionCount)) &&
         (message.toolSteps === undefined ||
           (Array.isArray(message.toolSteps) &&
             message.toolSteps.every(
@@ -153,6 +156,18 @@ export async function deleteConversation(id: string) {
   if (result.conversation !== null && !validConversation(result.conversation))
     throw new ApiError('删除会话结果格式有误。');
   return result;
+}
+export async function selectMessageVersion(
+  conversationId: string,
+  messageId: string,
+  index: number,
+) {
+  return conversationResult(
+    await post<{ conversation: ServerConversation }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/version`,
+      { index },
+    ),
+  );
 }
 export async function importConversations(payload: LegacyImport) {
   const result = await post<{ conversations: ServerConversation[] }>(
@@ -329,6 +344,7 @@ export interface ApprovalRequestEvent {
   arguments: Record<string, unknown>;
   summary: string;
   risk: 'read' | 'write' | 'execute';
+  approvalPrompt?: string;
   expiresAt: string;
 }
 export interface ToolResultEvent {
@@ -353,6 +369,33 @@ export interface StreamHandlers {
 export async function appendMessageStream(
   conversationId: string,
   input: MessageInput,
+  handlers: StreamHandlers = {},
+) {
+  return streamReply(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/stream`,
+    input,
+    handlers,
+  );
+}
+
+/** Retry/regenerate: streams a new version of an existing assistant
+ * message; no new user message is sent. */
+export async function regenerateMessageStream(
+  conversationId: string,
+  messageId: string,
+  input: { model?: string; toolsEnabled?: boolean },
+  handlers: StreamHandlers = {},
+) {
+  return streamReply(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/regenerate/stream`,
+    input,
+    handlers,
+  );
+}
+
+async function streamReply(
+  path: string,
+  input: MessageInput | { model?: string; toolsEnabled?: boolean },
   handlers: StreamHandlers = {},
 ): Promise<{
   conversation: ServerConversation;
@@ -389,16 +432,13 @@ export async function appendMessageStream(
     armIdle();
     let response: Response;
     try {
-      response = await fetch(
-        `/api/conversations/${encodeURIComponent(conversationId)}/messages/stream`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(input),
-          signal: controller.signal,
-          cache: 'no-store',
-        },
-      );
+      response = await fetch(path, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(input),
+        signal: controller.signal,
+        cache: 'no-store',
+      });
     } catch (error) {
       if (timedOut)
         throw new ApiError(

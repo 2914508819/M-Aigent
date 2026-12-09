@@ -20,6 +20,7 @@ import type { Settings, Theme, UiScale, UpdateWorkspace, WorkspaceState } from '
 import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
 import {
+  loadDshaStatus,
   loadToolSettings,
   updateToolSettings,
   type ApprovalMode,
@@ -345,6 +346,12 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [settings, setSettings] = useState<ToolSettings | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [dshaUrl, setDshaUrl] = useState('');
+  const [dshaToken, setDshaToken] = useState('');
+  const [dshaMessage, setDshaMessage] = useState('');
+  useEffect(() => {
+    if (settings) setDshaUrl(settings.dsha.baseUrl);
+  }, [settings?.dsha.baseUrl]);
   const load = () => {
     setError('');
     loadToolSettings()
@@ -354,10 +361,10 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
       );
   };
   useEffect(load, []);
-  async function save(patch: Partial<ToolSettings>, label: string) {
+  async function save(patch: Parameters<typeof updateToolSettings>[0], label: string) {
     if (!settings || saving) return;
     const previous = settings;
-    setSettings({ ...settings, ...patch });
+    setSettings({ ...settings, ...patch, dsha: settings.dsha });
     setSaving(true);
     try {
       const saved = await updateToolSettings(patch);
@@ -449,6 +456,77 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                   )
                 }
               />
+            </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>DSHA 桥</h3>
+                <p>
+                  HTTP 桥地址与 token（token
+                  只存后端私有文件、不回显，留空保持不变）。保存后自动检测 /app/version；未配置时
+                  DSHA 工具不可用。
+                  {settings.dsha.configured
+                    ? ` 当前已配置${settings.dsha.tokenConfigured ? '（token 已保存）' : '（无 token）'}。`
+                    : ' 当前未配置。'}
+                </p>
+              </div>
+            </div>
+            <div className="setting-row">
+              <label className="setting-description">
+                <h3>桥地址</h3>
+                <input
+                  className="text-input"
+                  aria-label="DSHA 桥地址"
+                  placeholder="http://127.0.0.1:3090"
+                  value={dshaUrl}
+                  onChange={(event) => setDshaUrl(event.target.value)}
+                />
+              </label>
+              <label className="setting-description">
+                <h3>桥 token</h3>
+                <input
+                  className="text-input"
+                  aria-label="DSHA 桥 token"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={settings.dsha.tokenConfigured ? '已保存，留空不改' : 'X-Token'}
+                  value={dshaToken}
+                  onChange={(event) => setDshaToken(event.target.value)}
+                />
+              </label>
+            </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                {dshaMessage && <p role="status">{dshaMessage}</p>}
+              </div>
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                disabled={saving}
+                onClick={() => {
+                  void (async () => {
+                    await save({ dsha: { baseUrl: dshaUrl, token: dshaToken } }, 'DSHA 桥配置');
+                    setDshaToken('');
+                    try {
+                      const status = await loadDshaStatus(true);
+                      setDshaMessage(status.message);
+                    } catch {
+                      setDshaMessage('DSHA 桥状态检测失败。');
+                    }
+                  })();
+                }}
+              >
+                保存并检测 DSHA 桥
+              </button>
+              {settings.dsha.tokenConfigured && (
+                <button
+                  type="button"
+                  className="button button-secondary button-small"
+                  disabled={saving}
+                  onClick={() => void save({ dsha: { token: null } }, 'DSHA 桥 token 清除')}
+                >
+                  清除 token
+                </button>
+              )}
             </div>
             {error && (
               <div className="platform-note" role="alert">

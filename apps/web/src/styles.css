@@ -5998,6 +5998,67 @@ select {
   color: var(--amber);
 }
 
+/* Reply version switcher <1/2> + regenerate, under the assistant reply */
+.message-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+.version-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.version-switcher button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.version-switcher button:hover:not(:disabled) {
+  background: var(--surface-muted, var(--surface));
+  color: var(--text);
+}
+.version-switcher button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.version-position {
+  min-width: 28px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.message-regenerate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.message-regenerate:hover:not(:disabled) {
+  background: var(--surface-muted, var(--surface));
+  color: var(--text);
+}
+.message-regenerate:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* Approval card */
 .approval-card {
   margin: 8px 0;

@@ -14,6 +14,7 @@ import {
   Terminal,
   TriangleAlert,
   Wrench,
+  Smartphone,
 } from 'lucide-react';
 import { Badge, Modal, Switch, Tabs } from '../components';
 import {
@@ -23,28 +24,33 @@ import {
   TOOL_STEP_STATUS_LABEL,
   formatToolDuration,
   loadCapabilities,
+  loadDshaStatus,
   loadToolLogs,
   updateToolSettings,
   type Capabilities,
   type CatalogTool,
+  type DshaStatus,
   type ToolLogEntry,
 } from '../tools-runtime';
 
-type ToolTab = 'builtin' | 'mcp' | 'skill' | 'logs';
+type ToolTab = 'builtin' | 'dsha' | 'mcp' | 'skill' | 'logs';
 const tabs = [
   { id: 'builtin' as const, label: '内置', icon: Layers3 },
+  { id: 'dsha' as const, label: 'DSHA', icon: Smartphone },
   { id: 'mcp' as const, label: 'MCP', icon: Plug },
   { id: 'skill' as const, label: '技能', icon: Brain },
   { id: 'logs' as const, label: '调用日志', icon: History },
 ];
 const tabNames: Record<ToolTab, string> = {
   builtin: '内置工具',
+  dsha: 'DSHA 桥工具',
   mcp: 'MCP 工具',
   skill: '技能',
   logs: '调用日志',
 };
 
 function toolIcon(name: string) {
+  if (name.startsWith('android_') || name.startsWith('app_')) return Smartphone;
   if (name.startsWith('file_') || name.includes('workspace')) return Folder;
   if (name.startsWith('shell') || name.includes('exec')) return Terminal;
   if (name.startsWith('skill')) return Brain;
@@ -77,6 +83,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const [logsLoading, setLogsLoading] = useState(false);
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [toggling, setToggling] = useState<Set<string>>(new Set());
+  const [dshaStatus, setDshaStatus] = useState<DshaStatus | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -107,13 +114,20 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   useEffect(() => {
     if (tab === 'logs' && logs === null && !logsLoading) void loadLogs();
   }, [tab, logs, logsLoading, loadLogs]);
+  useEffect(() => {
+    // Feature detection: opening the DSHA tab probes /app/version.
+    if (tab === 'dsha')
+      loadDshaStatus(true)
+        .then(setDshaStatus)
+        .catch(() => setDshaStatus(null));
+  }, [tab]);
 
   const tools = capabilities?.tools ?? [];
   const skills = capabilities?.skills.skills ?? [];
   const detail = tools.find((tool) => tool.key === detailKey) ?? null;
   const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
   const selectedTools =
-    tab === 'builtin' || tab === 'mcp'
+    tab === 'builtin' || tab === 'dsha' || tab === 'mcp'
       ? tools.filter((tool) => tool.kind === tab && matches(`${tool.name}${tool.description}`))
       : [];
   // Skill-kind tools (skill.load / skill.resource.read) belong with the
@@ -122,6 +136,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const selectedSkills = skills.filter((skill) => matches(`${skill.name}${skill.description}`));
   const counts: Record<ToolTab, number | undefined> = {
     builtin: capabilities ? tools.filter((tool) => tool.kind === 'builtin').length : undefined,
+    dsha: capabilities ? tools.filter((tool) => tool.kind === 'dsha').length : undefined,
     mcp: capabilities ? tools.filter((tool) => tool.kind === 'mcp').length : undefined,
     skill: capabilities ? skills.length : undefined,
     logs: logs ? logs.length : undefined,
@@ -129,7 +144,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
 
   async function toggleTool(tool: CatalogTool) {
     if (toggling.has(tool.key)) return;
-    const nextEnabled = !tool.enabled;
+    const nextEnabled = !(tool.enabledPreference ?? tool.enabled);
     setToggling((current) => new Set(current).add(tool.key));
     // Optimistic flip; roll back and say so if the backend rejects it.
     setCapabilities((current) =>
@@ -137,7 +152,13 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
         ? {
             ...current,
             tools: current.tools.map((item) =>
-              item.key === tool.key ? { ...item, enabled: nextEnabled } : item,
+              item.key === tool.key
+                ? {
+                    ...item,
+                    enabledPreference: nextEnabled,
+                    enabled: nextEnabled && item.available !== false,
+                  }
+                : item,
             ),
           }
         : current,
@@ -154,7 +175,13 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
               approvalMode: settings.approvalMode,
               toolsEnabledDefault: settings.toolsEnabledDefault,
               tools: current.tools.map((item) =>
-                item.key === tool.key ? { ...item, enabled: saved } : item,
+                item.key === tool.key
+                  ? {
+                      ...item,
+                      enabledPreference: saved,
+                      enabled: saved && item.available !== false,
+                    }
+                  : item,
               ),
             }
           : current,
@@ -166,7 +193,9 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
           ? {
               ...current,
               tools: current.tools.map((item) =>
-                item.key === tool.key ? { ...item, enabled: tool.enabled } : item,
+                item.key === tool.key
+                  ? { ...item, enabled: tool.enabled, enabledPreference: tool.enabledPreference }
+                  : item,
               ),
             }
           : current,
@@ -200,14 +229,20 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
         <div className="tool-detail">
           <ShieldCheck size={12} />
           <span>
-            {tool.enabled ? '已启用' : '已停用'} · 副作用 {tool.sideEffects}
+            {tool.available === false
+              ? (tool.unavailableReason ?? '不可用')
+              : tool.enabled
+                ? '已启用'
+                : '已停用'}{' '}
+            · 副作用 {tool.sideEffects}
+            {tool.requiresApproval ? ' · 需审批' : ''}
           </span>
         </div>
         <div className="tool-card-footer">
           <Switch
-            checked={tool.enabled}
+            checked={tool.enabledPreference ?? tool.enabled}
             disabled={toggling.has(tool.key)}
-            label={`${tool.enabled ? '停用' : '启用'}工具 ${tool.name}`}
+            label={`${(tool.enabledPreference ?? tool.enabled) ? '停用' : '启用'}工具 ${tool.name}`}
             onChange={() => void toggleTool(tool)}
           />
           <button
@@ -356,6 +391,25 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
                 />
               </label>
             </div>
+            {tab === 'dsha' && (
+              <div className="empty-list">
+                <Smartphone size={28} />
+                <h3>
+                  {!dshaStatus
+                    ? '正在检测 DSHA 桥…'
+                    : !dshaStatus.configured
+                      ? 'DSHA 桥未配置'
+                      : dshaStatus.reachable && dshaStatus.compatible
+                        ? 'DSHA 桥已连接'
+                        : 'DSHA 桥不可用'}
+                </h3>
+                <p>
+                  {dshaStatus
+                    ? `${dshaStatus.message}（${dshaStatus.baseUrl}${dshaStatus.protocol !== null ? ` · BRIDGE_PROTOCOL=${dshaStatus.protocol}` : ''}）在设置「工具与审批」填写桥地址与 token；只读工具默认开启，动作类需审批。`
+                    : '通过 /app/version 做特性检测。'}
+                </p>
+              </div>
+            )}
             {tab === 'mcp' && capabilities && capabilities.mcpConnections.length === 0 && (
               <div className="empty-list">
                 <Plug size={28} />

@@ -35,6 +35,11 @@ export interface ServerMessage {
   attachments?: string[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
+  /** Small note under the reply (e.g. tools fallback). */
+  note?: string;
+  /** Reply version position when regenerated/retried (>1 versions). */
+  versionIndex?: number;
+  versionCount?: number;
   status: MessageStatus;
   kind: MessageKind;
   createdAt: string;

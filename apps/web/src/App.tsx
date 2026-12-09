@@ -1098,9 +1098,10 @@ export function App() {
               hints={state.settings.hints}
               connected={!!runtime}
               chatReady={chats.ready}
-              sending={chats.outbox.some(
-                (message) => message.conversationId === activeConversation.id,
-              )}
+              sending={
+                chats.outbox.some((message) => message.conversationId === activeConversation.id) ||
+                chats.regenerating.has(activeConversation.id)
+              }
               sendMessage={chats.send}
               streaming={chats.streaming[activeConversation.id]}
               usageStats={chats.usageStats[activeConversation.id]}
@@ -1109,6 +1110,12 @@ export function App() {
                 void chats.decideApproval(activeConversation.id, approvalId, decision)
               }
               retryMessage={chats.retry}
+              regenerateMessage={(messageId, model, toolsEnabled) =>
+                void chats.regenerate(activeConversation.id, messageId, model, toolsEnabled)
+              }
+              selectMessageVersion={(messageId, index) =>
+                void chats.selectVersion(activeConversation.id, messageId, index)
+              }
               openMigration={() => navigate('settings')}
               openStatus={() => {
                 setStatusTab('devices');

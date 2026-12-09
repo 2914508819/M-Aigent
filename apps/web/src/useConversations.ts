@@ -16,11 +16,14 @@ import {
   mergeConversations,
   pendingMatches,
   pinConversation as pinConversationRequest,
+  regenerateMessageStream,
   renameConversation as renameConversationRequest,
+  selectMessageVersion as selectMessageVersionRequest,
   type ApprovalRequestEvent,
   type LegacyArchive,
   type PendingMessage,
   type ServerConversation,
+  type StreamHandlers,
 } from './conversation-runtime';
 import { decideToolApproval as decideToolApprovalRequest } from './tools-runtime';
 
@@ -146,7 +149,10 @@ export function useConversations({
   const [createBusy, setCreateBusy] = useState(false);
   const [migrationBusy, setMigrationBusy] = useState(false);
   const inflight = useRef(new Set<string>());
-  const streamControllers = useRef(new Map<string, AbortController>());
+  const streamControllers = useRef(
+    new Map<string, { controller: AbortController; conversationId: string }>(),
+  );
+  const [regenerating, setRegenerating] = useState<ReadonlySet<string>>(new Set());
   const decidedApprovals = useRef(new Set<string>());
   const [streaming, setStreaming] = useState<Record<string, StreamingState>>({});
   // Per-conversation usage totals (upstream usage when reported), kept
@@ -473,12 +479,178 @@ export function useConversations({
     [remember],
   );
 
+  // Shared SSE handlers for a fresh send and for regenerate/retry.
+  const streamHandlers = useCallback(
+    (conversationId: string, signal: AbortSignal): StreamHandlers => ({
+      signal,
+      onDelta: (text) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          return {
+            ...current,
+            [conversationId]: { ...prior, text: prior.text + text },
+          };
+        });
+      },
+      onReasoning: (text) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          return {
+            ...current,
+            [conversationId]: { ...prior, reasoning: prior.reasoning + text },
+          };
+        });
+      },
+      onToolCall: (event) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              toolSteps: exists
+                ? prior.toolSteps.map((step) =>
+                    step.callId === event.callId ? { ...step, status: event.status } : step,
+                  )
+                : [
+                    ...prior.toolSteps,
+                    {
+                      callId: event.callId,
+                      name: event.name,
+                      argumentsSummary: event.argumentsSummary ?? '',
+                      risk: event.risk ?? 'write',
+                      status: event.status,
+                    },
+                  ],
+            },
+          };
+        });
+      },
+      onApprovalRequest: (event) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          if (prior.approvals.some((item) => item.approvalId === event.approvalId)) return current;
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              approvals: [...prior.approvals, { ...event }],
+            },
+          };
+        });
+      },
+      onToolResult: (event) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              toolSteps: exists
+                ? prior.toolSteps.map((step) =>
+                    step.callId === event.callId
+                      ? {
+                          ...step,
+                          status: event.status,
+                          durationMs: event.durationMs,
+                          summary: event.summary,
+                        }
+                      : step,
+                  )
+                : [
+                    ...prior.toolSteps,
+                    {
+                      callId: event.callId,
+                      name: event.name,
+                      argumentsSummary: '',
+                      risk: 'write' as const,
+                      status: event.status,
+                      durationMs: event.durationMs,
+                      summary: event.summary,
+                    },
+                  ],
+            },
+          };
+        });
+      },
+      onToolsFallback: (reason) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          return {
+            ...current,
+            [conversationId]: {
+              ...prior,
+              toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
+            },
+          };
+        });
+      },
+    }),
+    [],
+  );
+  const recordUsage = useCallback(
+    (
+      conversationId: string,
+      result: {
+        usage?: {
+          promptTokens: number | null;
+          completionTokens: number | null;
+          totalTokens: number | null;
+          cachedTokens?: number | null;
+        } | null;
+        durationMs?: number | null;
+        ttftMs?: number | null;
+        toolMs?: number;
+      },
+    ) => {
+      if (!alive.current || !(result.usage || result.durationMs != null || result.toolMs)) return;
+      setUsageStats((current) => {
+        const prior = { ...emptyUsageStats(), ...current[conversationId] };
+        const next = {
+          ...current,
+          [conversationId]: {
+            promptTokens: prior.promptTokens + (result.usage?.promptTokens ?? 0),
+            completionTokens: prior.completionTokens + (result.usage?.completionTokens ?? 0),
+            totalTokens:
+              prior.totalTokens +
+              (result.usage?.totalTokens ??
+                (result.usage?.promptTokens ?? 0) + (result.usage?.completionTokens ?? 0)),
+            cachedTokens: prior.cachedTokens + (result.usage?.cachedTokens ?? 0),
+            cacheReported: prior.cacheReported || result.usage?.cachedTokens != null,
+            lastDurationMs: result.durationMs ?? prior.lastDurationMs,
+            modelMs: prior.modelMs + (result.durationMs ?? 0),
+            toolMs: prior.toolMs + (result.toolMs ?? 0),
+            ttftTotalMs: prior.ttftTotalMs + (result.ttftMs ?? 0),
+            ttftCount: prior.ttftCount + (result.ttftMs != null ? 1 : 0),
+            reported: prior.reported || !!result.usage,
+          },
+        };
+        try {
+          localStorage.setItem('m-aigent.usage-stats', JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+    },
+    [],
+  );
+
   const deliver = useCallback(
     async (pending: PendingMessage) => {
       if (inflight.current.has(pending.id)) return;
       inflight.current.add(pending.id);
       const controller = new AbortController();
-      streamControllers.current.set(pending.id, controller);
+      streamControllers.current.set(pending.id, {
+        controller,
+        conversationId: pending.conversationId,
+      });
       if (alive.current)
         setStreaming((current) => ({
           ...current,
@@ -516,150 +688,10 @@ export function useConversations({
             ...(pending.model ? { model: pending.model } : {}),
             ...(pending.toolsEnabled !== undefined ? { toolsEnabled: pending.toolsEnabled } : {}),
           },
-          {
-            signal: controller.signal,
-            onDelta: (text) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                return {
-                  ...current,
-                  [pending.conversationId]: { ...prior, text: prior.text + text },
-                };
-              });
-            },
-            onReasoning: (text) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                return {
-                  ...current,
-                  [pending.conversationId]: { ...prior, reasoning: prior.reasoning + text },
-                };
-              });
-            },
-            onToolCall: (event) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-                return {
-                  ...current,
-                  [pending.conversationId]: {
-                    ...prior,
-                    toolSteps: exists
-                      ? prior.toolSteps.map((step) =>
-                          step.callId === event.callId ? { ...step, status: event.status } : step,
-                        )
-                      : [
-                          ...prior.toolSteps,
-                          {
-                            callId: event.callId,
-                            name: event.name,
-                            argumentsSummary: event.argumentsSummary ?? '',
-                            risk: event.risk ?? 'write',
-                            status: event.status,
-                          },
-                        ],
-                  },
-                };
-              });
-            },
-            onApprovalRequest: (event) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                if (prior.approvals.some((item) => item.approvalId === event.approvalId))
-                  return current;
-                return {
-                  ...current,
-                  [pending.conversationId]: {
-                    ...prior,
-                    approvals: [...prior.approvals, { ...event }],
-                  },
-                };
-              });
-            },
-            onToolResult: (event) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-                return {
-                  ...current,
-                  [pending.conversationId]: {
-                    ...prior,
-                    toolSteps: exists
-                      ? prior.toolSteps.map((step) =>
-                          step.callId === event.callId
-                            ? {
-                                ...step,
-                                status: event.status,
-                                durationMs: event.durationMs,
-                                summary: event.summary,
-                              }
-                            : step,
-                        )
-                      : [
-                          ...prior.toolSteps,
-                          {
-                            callId: event.callId,
-                            name: event.name,
-                            argumentsSummary: '',
-                            risk: 'write' as const,
-                            status: event.status,
-                            durationMs: event.durationMs,
-                            summary: event.summary,
-                          },
-                        ],
-                  },
-                };
-              });
-            },
-            onToolsFallback: (reason) => {
-              if (!alive.current) return;
-              setStreaming((current) => {
-                const prior = current[pending.conversationId] ?? emptyStreaming();
-                return {
-                  ...current,
-                  [pending.conversationId]: {
-                    ...prior,
-                    toolsFallback: reason || '上游不支持工具调用，已回退为纯聊天回复。',
-                  },
-                };
-              });
-            },
-          },
+          streamHandlers(pending.conversationId, controller.signal),
         );
         apply([result.conversation]);
-        if (alive.current && (result.usage || result.durationMs != null || result.toolMs)) {
-          setUsageStats((current) => {
-            const prior = { ...emptyUsageStats(), ...current[pending.conversationId] };
-            const next = {
-              ...current,
-              [pending.conversationId]: {
-                promptTokens: prior.promptTokens + (result.usage?.promptTokens ?? 0),
-                completionTokens: prior.completionTokens + (result.usage?.completionTokens ?? 0),
-                totalTokens:
-                  prior.totalTokens +
-                  (result.usage?.totalTokens ??
-                    (result.usage?.promptTokens ?? 0) + (result.usage?.completionTokens ?? 0)),
-                cachedTokens: prior.cachedTokens + (result.usage?.cachedTokens ?? 0),
-                cacheReported: prior.cacheReported || result.usage?.cachedTokens != null,
-                lastDurationMs: result.durationMs ?? prior.lastDurationMs,
-                modelMs: prior.modelMs + (result.durationMs ?? 0),
-                toolMs: prior.toolMs + (result.toolMs ?? 0),
-                ttftTotalMs: prior.ttftTotalMs + (result.ttftMs ?? 0),
-                ttftCount: prior.ttftCount + (result.ttftMs != null ? 1 : 0),
-                reported: prior.reported || !!result.usage,
-              },
-            };
-            try {
-              localStorage.setItem('m-aigent.usage-stats', JSON.stringify(next));
-            } catch {}
-            return next;
-          });
-        }
+        recordUsage(pending.conversationId, result);
         if (result.modelError && !result.stopped && alive.current)
           context.current.notify(`模型调用失败：${result.modelError.message}`);
       } catch (failure) {
@@ -717,7 +749,7 @@ export function useConversations({
           });
       }
     },
-    [apply, remember, update],
+    [apply, remember, update, streamHandlers, recordUsage],
   );
 
   // Approval cards: one decision per approvalId; repeat clicks while a
@@ -784,9 +816,8 @@ export function useConversations({
   );
 
   const stopStreaming = useCallback((conversationId: string) => {
-    for (const pending of outboxRef.current)
-      if (pending.conversationId === conversationId)
-        streamControllers.current.get(pending.id)?.abort();
+    for (const entry of streamControllers.current.values())
+      if (entry.conversationId === conversationId) entry.controller.abort();
   }, []);
 
   const send = useCallback(
@@ -849,6 +880,78 @@ export function useConversations({
       void deliver(next);
     },
     [deliver, remember, update],
+  );
+
+  // Retry/regenerate an existing assistant reply: streams a new
+  // version under the original user message. No outbox entry, no new
+  // user message; the old version stays switchable via <1/2>.
+  const regenerate = useCallback(
+    async (conversationId: string, messageId: string, model?: string, toolsEnabled?: boolean) => {
+      const key = `regen:${messageId}`;
+      if (inflight.current.has(key)) return;
+      inflight.current.add(key);
+      const controller = new AbortController();
+      streamControllers.current.set(key, { controller, conversationId });
+      if (alive.current) {
+        setRegenerating((current) => new Set(current).add(conversationId));
+        setStreaming((current) => ({ ...current, [conversationId]: emptyStreaming() }));
+      }
+      try {
+        const result = await regenerateMessageStream(
+          conversationId,
+          messageId,
+          {
+            ...(model ? { model } : {}),
+            ...(toolsEnabled !== undefined ? { toolsEnabled } : {}),
+          },
+          streamHandlers(conversationId, controller.signal),
+        );
+        apply([result.conversation]);
+        recordUsage(conversationId, result);
+        if (result.modelError && !result.stopped && alive.current)
+          context.current.notify(`模型调用失败：${result.modelError.message}`);
+        else if (result.stopped && alive.current) context.current.notify('已停止生成。');
+      } catch (failure) {
+        const stopped =
+          controller.signal.aborted ||
+          (failure instanceof ApiError && failure.code === 'MODEL_STREAM_STOPPED');
+        if (stopped) {
+          try {
+            apply([await getConversation(conversationId)]);
+          } catch {}
+          if (alive.current) context.current.notify('已停止生成。');
+        } else if (alive.current) {
+          context.current.notify(`重新生成失败：${(failure as Error).message}`);
+        }
+      } finally {
+        inflight.current.delete(key);
+        streamControllers.current.delete(key);
+        if (alive.current) {
+          setRegenerating((current) => {
+            const next = new Set(current);
+            next.delete(conversationId);
+            return next;
+          });
+          setStreaming((current) => {
+            const next = { ...current };
+            delete next[conversationId];
+            return next;
+          });
+        }
+      }
+    },
+    [apply, streamHandlers, recordUsage],
+  );
+
+  const selectVersion = useCallback(
+    async (conversationId: string, messageId: string, index: number) => {
+      try {
+        apply([await selectMessageVersionRequest(conversationId, messageId, index)]);
+      } catch (failure) {
+        if (alive.current) context.current.notify(`切换版本失败：${(failure as Error).message}`);
+      }
+    },
+    [apply],
   );
 
   const migrate = useCallback(async () => {
@@ -918,6 +1021,9 @@ export function useConversations({
     applyServerConversations: apply,
     send,
     retry,
+    regenerate,
+    regenerating,
+    selectVersion,
     streaming,
     usageStats,
     stopStreaming,

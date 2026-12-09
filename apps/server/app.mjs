@@ -386,6 +386,160 @@ export async function createApp(options = {}) {
     });
   const serveStatic = staticHandler(staticDirectory);
   const approvals = new ApprovalRegistry();
+
+  // Model history from stored messages: receipts and failed replies
+  // never reach the model, and an assistant row mirrors its currently
+  // selected version, so switched-away versions stay out too.
+  const modelHistory = (messages) =>
+    messages
+      .filter(
+        (message) =>
+          message.kind !== 'receipt' &&
+          message.status !== 'failed' &&
+          typeof message.text === 'string' &&
+          message.text.trim(),
+      )
+      .slice(-20)
+      .map((message) => ({
+        role: message.role,
+        content:
+          message.attachments?.length && message.role === 'user'
+            ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
+            : message.text,
+      }));
+
+  // Shared SSE model reply for a fresh send and for regenerate/retry
+  // (which persists as a new version of the same assistant message).
+  // persist({ text, status, toolSteps, note }) stores the reply and
+  // returns { conversation }.
+  async function streamModelReply({
+    request,
+    response,
+    conversationId,
+    history,
+    model,
+    toolsEnabled,
+    initialConversation,
+    replayed = false,
+    statusCode = 201,
+    persist,
+  }) {
+    request.setTimeout(0);
+    response.setTimeout(0);
+    response.writeHead(statusCode, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    response.socket?.setNoDelay(true);
+    const sendEvent = (event, data) => {
+      if (!response.destroyed && !response.writableEnded)
+        response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    sendEvent('saved', { conversation: initialConversation, replayed });
+    const controller = new AbortController();
+    let partial = '';
+    let finished = false;
+    const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 5_000);
+    response.on('close', () => {
+      if (!finished) controller.abort();
+    });
+    const startedAt = Date.now();
+    let firstDeltaAt = null;
+    const markFirstDelta = () => {
+      if (firstDeltaAt === null) firstDeltaAt = Date.now();
+    };
+    try {
+      const reply = await runAgentLoop({
+        modelGateway,
+        capabilities,
+        approvals,
+        conversationId,
+        history,
+        model,
+        toolsEnabled,
+        signal: controller.signal,
+        sendEvent,
+        onDelta: (text) => {
+          markFirstDelta();
+          partial += text;
+          sendEvent('delta', { text });
+        },
+        onReasoning: (text) => {
+          markFirstDelta();
+          sendEvent('reasoning', { text });
+        },
+      });
+      finished = true;
+      const result = await persist({
+        text: reply.content,
+        status: 'completed',
+        toolSteps: reply.toolStepDetails,
+        ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+      });
+      sendEvent('done', {
+        conversation: result.conversation,
+        replayed,
+        model: reply.model,
+        usage: reply.usage ?? null,
+        durationMs: Date.now() - startedAt,
+        ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
+        toolSteps: reply.toolSteps,
+        toolMs: reply.toolMs,
+        toolStepDetails: reply.toolStepDetails,
+        toolsFallback: reply.toolsFallback,
+      });
+    } catch (error) {
+      finished = true;
+      const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
+      const generated =
+        typeof error?.partialContent === 'string' && error.partialContent
+          ? error.partialContent
+          : partial;
+      const modelError = {
+        code: stopped
+          ? 'MODEL_STREAM_STOPPED'
+          : typeof error?.code === 'string'
+            ? error.code
+            : 'MODEL_CALL_FAILED',
+        message: stopped
+          ? '已停止生成。'
+          : typeof error?.message === 'string' && error.message
+            ? error.message.slice(0, 500)
+            : '模型调用失败。',
+      };
+      // Keep already-generated text when stopped, or when tool steps
+      // already ran before a later round failed.
+      const keepPartial = generated.trim() && (stopped || (error?.toolSteps ?? 0) > 0);
+      try {
+        const result = await persist({
+          text: keepPartial
+            ? `${generated}\n\n[${stopped ? '已停止生成' : `生成中断：${modelError.message}`}]`
+            : `模型调用失败（${modelError.code}）：${modelError.message}`,
+          status: keepPartial ? 'completed' : 'failed',
+          toolSteps: error?.toolStepDetails ?? [],
+        });
+        sendEvent(keepPartial ? 'done' : 'error', {
+          conversation: result.conversation,
+          replayed,
+          modelError,
+          stopped,
+          durationMs: Date.now() - startedAt,
+          ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
+          toolSteps: error?.toolSteps ?? 0,
+          toolMs: error?.toolMs ?? 0,
+          toolStepDetails: error?.toolStepDetails ?? [],
+          usage: error?.usage ?? null,
+        });
+      } catch {
+        sendEvent('error', { modelError, stopped });
+      }
+    } finally {
+      clearInterval(heartbeat);
+      if (!response.destroyed && !response.writableEnded) response.end();
+    }
+  }
   const app = http.createServer(
     { requestTimeout: 300_000, headersTimeout: 15_000 },
     async (request, response) => {
@@ -573,6 +727,10 @@ export async function createApp(options = {}) {
               await capabilities.updateToolSettings(await readJson(request, bodyLimit)),
             );
           }
+        } else if (pathname === '/api/tools/dsha/status') {
+          allowMethod(request, response, ['GET']);
+          const force = new URL(request.url, origin).searchParams.get('force') === '1';
+          sendJson(response, 200, await capabilities.dshaStatus(force));
         } else if (pathname === '/api/tools/logs') {
           allowMethod(request, response, ['GET']);
           const limitParam = new URL(request.url, origin).searchParams.get('limit');
@@ -727,157 +885,114 @@ export async function createApp(options = {}) {
                 : await chatStore.deleteConversation(conversationId);
             sendJson(response, action === 'branch' ? 201 : 200, result);
           }
+        } else if (
+          /^\/api\/conversations\/[^/]+\/messages\/[^/]+\/regenerate\/stream$/.test(pathname)
+        ) {
+          // Retry/regenerate: a new version under the original user
+          // message, never a new user turn. History is the context up
+          // to that user message (current versions only).
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , id, , messageId] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['model', 'toolsEnabled'], '重新生成请求');
+          if (
+            payload.model !== undefined &&
+            (typeof payload.model !== 'string' ||
+              payload.model.length > 512 ||
+              /[\s#\u0000-\u001f\u007f]/.test(payload.model))
+          )
+            throw new AppError(400, 'INVALID_MODEL', 'model 请使用不含空白的模型 ID 字符串。');
+          if (payload.toolsEnabled !== undefined && typeof payload.toolsEnabled !== 'boolean')
+            throw new AppError(400, 'INVALID_TOOLS_ENABLED', 'toolsEnabled 请使用布尔值。');
+          const { conversation } = await chatStore.getConversation(id);
+          const assistantIndex = conversation.messages.findIndex(
+            (message) => message.id === messageId,
+          );
+          const assistant = conversation.messages[assistantIndex];
+          if (!assistant || assistant.role !== 'assistant' || assistant.kind === 'receipt')
+            throw new AppError(404, 'MESSAGE_NOT_FOUND', '未找到该助手消息。');
+          const anchorIndex = conversation.messages
+            .slice(0, assistantIndex)
+            .map((message, index) => ({ message, index }))
+            .filter(({ message }) => message.role === 'user')
+            .at(-1)?.index;
+          if (anchorIndex === undefined)
+            throw new AppError(400, 'MESSAGE_NOT_REGENERABLE', '该消息没有对应的用户消息。');
+          if (typeof modelGateway.chat !== 'function')
+            throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型。');
+          await streamModelReply({
+            request,
+            response,
+            conversationId: id,
+            history: modelHistory(conversation.messages.slice(0, anchorIndex + 1)),
+            model:
+              typeof payload.model === 'string' && payload.model
+                ? payload.model
+                : process.env.MAIGENT_MODEL,
+            toolsEnabled: payload.toolsEnabled,
+            initialConversation: conversation,
+            persist: (reply) => chatStore.addAssistantVersion(id, messageId, reply),
+          });
+        } else if (/^\/api\/conversations\/[^/]+\/messages\/[^/]+\/version$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , id, , messageId] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['index'], '切换回复版本请求');
+          sendJson(
+            response,
+            200,
+            await chatStore.selectAssistantVersion(id, messageId, payload.index),
+          );
         } else if (/^\/api\/conversations\/[^/]+\/messages\/stream$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
           const id = pathname.split('/')[3];
           const payload = await readJson(request, bodyLimit);
-          request.setTimeout(0);
-          response.setTimeout(0);
           const saved = await chatStore.appendUserMessage(id, payload);
           const messages = saved.conversation.messages;
           const userIndex = messages.findIndex((message) => message.id === payload.id);
           const alreadyAnswered =
             userIndex >= 0 &&
             messages.slice(userIndex + 1).some((message) => message.role === 'assistant');
-          response.writeHead(saved.replayed || alreadyAnswered ? 200 : 201, {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-store',
-            Connection: 'keep-alive',
-            'X-Accel-Buffering': 'no',
-          });
-          response.socket?.setNoDelay(true);
-          const sendEvent = (event, data) => {
-            if (!response.destroyed && !response.writableEnded)
-              response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-          };
-          sendEvent('saved', { conversation: saved.conversation, replayed: saved.replayed });
           if (alreadyAnswered || typeof modelGateway.chat !== 'function') {
-            sendEvent('done', { conversation: saved.conversation, replayed: true });
+            request.setTimeout(0);
+            response.setTimeout(0);
+            response.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-store',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+            });
+            response.socket?.setNoDelay(true);
+            response.write(
+              `event: saved\ndata: ${JSON.stringify({ conversation: saved.conversation, replayed: saved.replayed })}\n\n`,
+            );
+            response.write(
+              `event: done\ndata: ${JSON.stringify({ conversation: saved.conversation, replayed: true })}\n\n`,
+            );
             response.end();
           } else {
-            const history = messages
-              .filter(
-                (message) =>
-                  message.kind !== 'receipt' &&
-                  message.status !== 'failed' &&
-                  typeof message.text === 'string' &&
-                  message.text.trim(),
-              )
-              .slice(-20)
-              .map((message) => ({
-                role: message.role,
-                content:
-                  message.attachments?.length && message.role === 'user'
-                    ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
-                    : message.text,
-              }));
-            const controller = new AbortController();
-            let partial = '';
-            let finished = false;
-            const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 5_000);
-            response.on('close', () => {
-              if (!finished) controller.abort();
-            });
-            let startedAt = Date.now();
-            let firstDeltaAt = null;
-            try {
-              const selectedModel =
+            await streamModelReply({
+              request,
+              response,
+              conversationId: id,
+              history: modelHistory(messages),
+              model:
                 typeof payload.model === 'string' && payload.model
                   ? payload.model
-                  : process.env.MAIGENT_MODEL;
-              startedAt = Date.now();
-              // TTFT: send -> first streamed token (reasoning or text),
-              // first model round only.
-              const markFirstDelta = () => {
-                if (firstDeltaAt === null) firstDeltaAt = Date.now();
-              };
-              const reply = await runAgentLoop({
-                modelGateway,
-                capabilities,
-                approvals,
-                conversationId: id,
-                history,
-                model: selectedModel,
-                toolsEnabled: payload.toolsEnabled,
-                signal: controller.signal,
-                sendEvent,
-                onDelta: (text) => {
-                  markFirstDelta();
-                  partial += text;
-                  sendEvent('delta', { text });
-                },
-                onReasoning: (text) => {
-                  markFirstDelta();
-                  sendEvent('reasoning', { text });
-                },
-              });
-              finished = true;
-              const result = await chatStore.appendAssistantMessage(id, {
-                text: reply.content,
-                toolSteps: reply.toolStepDetails,
-              });
-              sendEvent('done', {
-                conversation: result.conversation,
-                replayed: saved.replayed,
-                model: reply.model,
-                usage: reply.usage ?? null,
-                durationMs: Date.now() - startedAt,
-                ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
-                toolSteps: reply.toolSteps,
-                toolMs: reply.toolMs,
-                toolStepDetails: reply.toolStepDetails,
-                toolsFallback: reply.toolsFallback,
-              });
-            } catch (error) {
-              finished = true;
-              const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
-              const generated =
-                typeof error?.partialContent === 'string' && error.partialContent
-                  ? error.partialContent
-                  : partial;
-              const modelError = {
-                code: stopped
-                  ? 'MODEL_STREAM_STOPPED'
-                  : typeof error?.code === 'string'
-                    ? error.code
-                    : 'MODEL_CALL_FAILED',
-                message: stopped
-                  ? '已停止生成。'
-                  : typeof error?.message === 'string' && error.message
-                    ? error.message.slice(0, 500)
-                    : '模型调用失败。',
-              };
-              // Keep already-generated text when stopped, or when tool
-              // steps already ran before a later round failed.
-              const keepPartial = generated.trim() && (stopped || (error?.toolSteps ?? 0) > 0);
-              try {
-                const result = await chatStore.appendAssistantMessage(id, {
-                  text: keepPartial
-                    ? `${generated}\n\n[${stopped ? '已停止生成' : `生成中断：${modelError.message}`}]`
-                    : `模型调用失败（${modelError.code}）：${modelError.message}`,
-                  status: keepPartial ? 'completed' : 'failed',
-                  toolSteps: error?.toolStepDetails ?? [],
-                });
-                sendEvent(keepPartial ? 'done' : 'error', {
-                  conversation: result.conversation,
-                  replayed: saved.replayed,
-                  modelError,
-                  stopped,
-                  durationMs: Date.now() - startedAt,
-                  ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
-                  toolSteps: error?.toolSteps ?? 0,
-                  toolMs: error?.toolMs ?? 0,
-                  toolStepDetails: error?.toolStepDetails ?? [],
-                  usage: error?.usage ?? null,
-                });
-              } catch {
-                sendEvent('error', { modelError, stopped });
-              }
-            } finally {
-              clearInterval(heartbeat);
-              if (!response.destroyed && !response.writableEnded) response.end();
-            }
+                  : process.env.MAIGENT_MODEL,
+              toolsEnabled: payload.toolsEnabled,
+              initialConversation: saved.conversation,
+              replayed: saved.replayed,
+              statusCode: saved.replayed ? 200 : 201,
+              persist: (reply) =>
+                chatStore.appendAssistantMessage(id, {
+                  ...reply,
+                  anchorUserMessageId: payload.id,
+                }),
+            });
           }
         } else if (/^\/api\/conversations\/[^/]+\/messages$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
@@ -897,22 +1012,7 @@ export async function createApp(options = {}) {
             if (alreadyAnswered) {
               sendJson(response, 200, { conversation: saved.conversation, replayed: true });
             } else {
-              const history = messages
-                .filter(
-                  (message) =>
-                    message.kind !== 'receipt' &&
-                    message.status !== 'failed' &&
-                    typeof message.text === 'string' &&
-                    message.text.trim(),
-                )
-                .slice(-20)
-                .map((message) => ({
-                  role: message.role,
-                  content:
-                    message.attachments?.length && message.role === 'user'
-                      ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
-                      : message.text,
-                }));
+              const history = modelHistory(messages);
               try {
                 const selectedModel =
                   typeof payload.model === 'string' && payload.model
@@ -924,6 +1024,7 @@ export async function createApp(options = {}) {
                 });
                 const result = await chatStore.appendAssistantMessage(id, {
                   text: reply.content,
+                  anchorUserMessageId: payload.id,
                 });
                 sendJson(response, saved.replayed ? 200 : 201, {
                   conversation: result.conversation,
@@ -941,6 +1042,7 @@ export async function createApp(options = {}) {
                 const result = await chatStore.appendAssistantMessage(id, {
                   text: `模型调用失败（${modelError.code}）：${modelError.message}`,
                   status: 'failed',
+                  anchorUserMessageId: payload.id,
                 });
                 sendJson(response, saved.replayed ? 200 : 201, {
                   conversation: result.conversation,

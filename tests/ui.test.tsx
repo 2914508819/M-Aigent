@@ -183,6 +183,8 @@ let serverConversations = new Map<string, ServerConversation>();
 let importOperations = new Map<string, string[]>();
 let conversationPosts: any[] = [];
 let messagePosts: any[] = [];
+let regeneratePosts: any[] = [];
+let replyVersions = new Map<string, any[]>();
 let importPosts: any[] = [];
 let conversationInspects = 0;
 let apiOffline = false;
@@ -244,6 +246,19 @@ globalThis.fetch = async (input, options) => {
         toolFixture('builtin', 'file_write', 'file_write', 'write', '写入项目内文件'),
         toolFixture('builtin', 'shell_exec', 'shell_exec', 'execute', '在本机执行命令'),
         toolFixture('skill', 'skill.load', 'skill.load', 'read', '加载技能说明'),
+        {
+          ...toolFixture(
+            'dsha',
+            'android_get_state',
+            'android_get_state',
+            'read',
+            '获取当前页面结构',
+          ),
+          enabled: false,
+          enabledPreference: true,
+          available: false,
+          unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
+        },
         ...(includeMcpFixture
           ? [toolFixture('mcp', 'mcp:docs/search', 'docs_search', 'read', '搜索文档')]
           : []),
@@ -265,6 +280,7 @@ globalThis.fetch = async (input, options) => {
       approvalMode: toolSettingsState.approvalMode,
       toolsEnabledDefault: toolSettingsState.toolsEnabledDefault,
       agentLoopConnected: true,
+      dsha: toolSettingsState.dsha,
     });
   }
   if (path === '/api/tools/settings' && method === 'GET')
@@ -279,8 +295,27 @@ globalThis.fetch = async (input, options) => {
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
+    if (body.dsha)
+      toolSettingsState.dsha = {
+        baseUrl: body.dsha.baseUrl ?? toolSettingsState.dsha.baseUrl,
+        configured: true,
+        tokenConfigured:
+          body.dsha.token === null
+            ? false
+            : Boolean(body.dsha.token) || toolSettingsState.dsha.tokenConfigured,
+      };
     return json(structuredClone(toolSettingsState));
   }
+  if (path.startsWith('/api/tools/dsha/status') && method === 'GET')
+    return json({
+      ...toolSettingsState.dsha,
+      reachable: toolSettingsState.dsha.configured,
+      protocol: toolSettingsState.dsha.configured ? 3 : null,
+      compatible: toolSettingsState.dsha.configured,
+      message: toolSettingsState.dsha.configured
+        ? 'DSHA 桥已连接。'
+        : 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
+    });
   if (path.startsWith('/api/tools/logs') && method === 'GET')
     return json({ logs: structuredClone(toolLogsState) });
   const approvalPath = path.match(/^\/api\/tool-approvals\/([^/]+)$/);
@@ -323,7 +358,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.5.0' },
+      app: { name: 'M-Aigent', version: '0.1.5.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -346,7 +381,7 @@ globalThis.fetch = async (input, options) => {
         '当前目录不是 git 仓库（多半是解压包），无法在线更新。请到私有仓库拉取最新代码或下载最新包后覆盖，数据目录不受影响。',
     });
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.5.0', bootId: 'test-boot' });
+    return json({ service: 'm-aigent', version: '0.1.5.2', bootId: 'test-boot' });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -545,6 +580,60 @@ globalThis.fetch = async (input, options) => {
       conversation: replacement,
     });
   }
+
+  const versionPath = path.match(
+    /^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/(regenerate\/stream|version)$/,
+  );
+  if (versionPath && method === 'POST') {
+    const conversation = serverConversations.get(decodeURIComponent(versionPath[1]));
+    const messageId = decodeURIComponent(versionPath[2]);
+    const body = JSON.parse(String(options?.body));
+    if (!conversation) return json({ error: '对话未登记' }, 404);
+    const assistant: any = conversation.messages.find(({ id }) => id === messageId);
+    if (!assistant) return json({ error: '未找到该助手消息' }, 404);
+    if (!replyVersions.has(messageId))
+      replyVersions.set(messageId, [{ text: assistant.text, status: assistant.status }]);
+    const versions = replyVersions.get(messageId)!;
+    if (versionPath[3] === 'version') {
+      const selected = versions[body.index];
+      if (!selected) return json({ error: '版本序号超出范围' }, 400);
+      assistant.text = selected.text;
+      assistant.status = selected.status;
+      assistant.versionIndex = body.index;
+      assistant.versionCount = versions.length;
+      return json({ conversation });
+    }
+    regeneratePosts.push({ conversationId: conversation.id, messageId, ...structuredClone(body) });
+    const version = failModelReply
+      ? {
+          text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
+          status: 'failed',
+        }
+      : { text: `重新生成的回复 ${versions.length + 1}`, status: 'completed' };
+    versions.push(version);
+    assistant.text = version.text;
+    assistant.status = version.status;
+    assistant.kind = 'message';
+    assistant.versionIndex = versions.length - 1;
+    assistant.versionCount = versions.length;
+    const events = [
+      `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
+      ...(failModelReply
+        ? []
+        : [`event: delta\ndata: ${JSON.stringify({ text: version.text })}\n\n`]),
+      `event: ${failModelReply ? 'error' : 'done'}\ndata: ${JSON.stringify({
+        conversation,
+        replayed: false,
+        ...(failModelReply
+          ? { modelError: { code: 'DIRECT_UPSTREAM_FAILED', message: 'HTTP 400' } }
+          : {}),
+      })}\n\n`,
+    ];
+    return new Response(events.join(''), {
+      status: 201,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    });
+  }
   const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages(?:\/stream)?$/);
   if (messagePath && method === 'POST') {
     const conversationId = decodeURIComponent(messagePath[1]);
@@ -691,6 +780,8 @@ beforeEach(() => {
   importOperations = new Map();
   conversationPosts = [];
   messagePosts = [];
+  regeneratePosts = [];
+  replyVersions = new Map();
   importPosts = [];
   conversationInspects = 0;
   apiOffline = false;
@@ -703,7 +794,12 @@ beforeEach(() => {
   postCount = 0;
   inspectCount = 0;
   fetchRequests = [];
-  toolSettingsState = { approvalMode: 'ask', toolsEnabledDefault: true, tools: {} };
+  toolSettingsState = {
+    approvalMode: 'ask',
+    toolsEnabledDefault: true,
+    tools: {},
+    dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
+  };
   toolSettingsPuts = [];
   toolLogsState = [];
   approvalPosts = [];
@@ -1751,7 +1847,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await navigate(user, '工具');
   assert.equal(
     within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
-    4,
+    5,
   );
   // Builtin list from /api/capabilities with risk badges, no demo tools.
   assert.ok(await screen.findByText('file_read', { exact: true }));
@@ -1793,6 +1889,11 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   assert.match(dialog.textContent ?? '', /"path"/);
   assert.match(dialog.textContent ?? '', /只读工具自动执行/);
   await user.click(within(dialog).getByRole('button', { name: '完成', exact: true }));
+  // DSHA tab: unconfigured bridge is explained, tools listed but unavailable.
+  await user.click(screen.getByRole('tab', { name: /^DSHA/ }));
+  assert.ok(await screen.findByText('android_get_state', { exact: true }));
+  assert.ok(await screen.findByText('DSHA 桥未配置', { exact: true }));
+  assert.match(document.body.textContent ?? '', /填桥地址与 token/);
   // MCP empty state: config lives in trusted local config, no command form.
   await user.click(screen.getByRole('tab', { name: /^MCP/ }));
   assert.ok(screen.getByText('尚未连接 MCP 服务', { exact: true }));
@@ -2180,9 +2281,56 @@ test('模型调用失败显示醒目错误条含上游状态与代码，可重�
   assert.equal(screen.queryByText('服务端已保存', { exact: true }), null);
   failModelReply = false;
   await user.click(within(banner).getByRole('button', { name: '重试这条消息', exact: true }));
-  await waitFor(() => assert.equal(messagePosts.length, 2));
-  assert.equal(messagePosts[1].text, '会失败的问题');
-  assert.ok(await screen.findByText('存储回执', { exact: true }));
+  // Retry is a new version of the same reply: no new user message post.
+  assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
+  assert.equal(messagePosts.length, 1);
+  assert.equal(regeneratePosts.length, 1);
+  assert.equal(document.querySelectorAll('.user-message-text').length, 1);
+  assert.ok(screen.getByText('2/2', { exact: true }));
+  // <1/2> switches back to the failed version, then forward again.
+  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
+  assert.ok(await screen.findByText('1/2', { exact: true }));
+  assert.ok(screen.getByRole('alert'));
+  await user.click(screen.getByRole('button', { name: '下一个版本', exact: true }));
+  assert.ok(await screen.findByText('2/2', { exact: true }));
+  assert.ok(screen.getByText('重新生成的回复 2', { exact: true }));
+});
+
+test('成功回复可重新生成新版本，<1/2> 切换不新增用户消息', async () => {
+  const now = new Date().toISOString();
+  const chat = conversationRecord(ROOT_CONVERSATION);
+  chat.messages = [
+    {
+      id: 'u-regen',
+      role: 'user',
+      text: '讲个笑话',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'a-regen',
+      role: 'assistant',
+      text: '第一版笑话',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  serverConversations.set(ROOT_CONVERSATION, chat);
+  const user = await start();
+  assert.ok(screen.getByText('第一版笑话', { exact: true }));
+  await user.click(screen.getByRole('button', { name: '重新生成这条回复', exact: true }));
+  assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
+  assert.ok(screen.getByText('2/2', { exact: true }));
+  assert.equal(messagePosts.length, 0);
+  assert.equal(regeneratePosts.length, 1);
+  assert.equal(document.querySelectorAll('.user-message-text').length, 1);
+  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
+  assert.ok(await screen.findByText('1/2', { exact: true }));
+  assert.ok(screen.getByText('第一版笑话', { exact: true }));
 });
 
 test('root 历史保留可看，且可直接继续发新消息', async () => {

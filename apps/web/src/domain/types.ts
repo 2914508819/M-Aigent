@@ -15,6 +15,11 @@ export interface ChatMessage {
   attachments?: string[];
   /** Agent tool steps that produced this reply (summary only). */
   toolSteps?: ToolStepSummary[];
+  /** Small note under the reply (e.g. tools fallback). */
+  note?: string;
+  /** Reply version position when regenerated/retried (>1 versions). */
+  versionIndex?: number;
+  versionCount?: number;
   status?: 'sending' | 'completed' | 'failed';
   kind?: 'message' | 'receipt' | 'legacy';
   createdAt?: string;

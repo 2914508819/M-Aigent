@@ -12,7 +12,8 @@ import { ToolJournal } from './tool-journal.mjs';
 import { SkillRegistry } from './skills.mjs';
 import { McpConnections } from './mcp-client.mjs';
 import { workspaceToolDefinitions } from './workspace-tools.mjs';
-import { ToolSettingsStore } from './tool-settings.mjs';
+import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
+import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
 import {
   BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
@@ -77,6 +78,7 @@ export async function createCapabilityService(options) {
   const mcp = new McpConnections();
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
   let runtime;
+  let dshaClient;
   const failures = [];
   const resolveContext = async (conversationId = ROOT_CONVERSATION_ID) => {
     identifier(conversationId, 'conversationId');
@@ -178,6 +180,18 @@ export async function createCapabilityService(options) {
     });
     for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
       runtime.registerBuiltin(definition);
+    // DSHA is an HTTP-bridge builtin tool group under M-Aigent's own tool
+    // contract. The MCP layer stays on the official SDK definitions and is
+    // not reshaped after DSHA's hand-rolled MCP surface.
+    dshaClient =
+      options.dshaClient ??
+      new DshaBridgeClient({
+        resolveConfig: async () => (await toolSettings.get()).dsha,
+        fetchImpl: options.dshaFetch,
+      });
+    for (const definition of dshaToolDefinitions(dshaClient)) runtime.registerBuiltin(definition);
+    // Feature detection at startup when configured; never blocks boot.
+    dshaClient.status().catch(() => {});
     for (const server of options.mcpServers ?? config.mcpServers ?? []) {
       try {
         await mcp.connect(server);
@@ -200,12 +214,18 @@ export async function createCapabilityService(options) {
   // (read/write/execute), enabled state and the model-facing input schema.
   async function toolCatalog() {
     const settings = await toolSettings.get();
+    const dshaConfigured = Boolean(
+      settings.dsha?.configured ||
+      process.env.MAIGENT_DSHA_BRIDGE_URL ||
+      process.env.MAIGENT_DSHA_BRIDGE_TOKEN,
+    );
     return (await runtime.listTools()).map((tool) => {
       const definition = tool.definition ?? {};
       const isMcp = tool.reference.kind === 'mcp';
       const isSkill =
         tool.reference.kind === 'builtin' &&
         ['skill.load', 'skill.resource.read'].includes(tool.reference.toolId);
+      const isDsha = definition.group === 'dsha';
       const key = isMcp
         ? `mcp:${tool.reference.connectionId}/${tool.reference.remoteName}`
         : definition.name;
@@ -218,14 +238,25 @@ export async function createCapabilityService(options) {
         : (definition.risk ?? (definition.sideEffects === 'none' ? 'read' : 'write'));
       return {
         ...tool,
-        kind: isMcp ? 'mcp' : isSkill ? 'skill' : 'builtin',
+        kind: isMcp ? 'mcp' : isDsha ? 'dsha' : isSkill ? 'skill' : 'builtin',
         key,
         name: definition.name,
         description: typeof definition.description === 'string' ? definition.description : '',
         inputSchema: definition.inputSchema ?? { type: 'object', properties: {} },
         sideEffects: definition.sideEffects ?? (isMcp ? 'unknown' : 'none'),
         risk,
-        enabled: settings.tools[key]?.enabled ?? true,
+        requiresApproval: definition.requiresApproval === true,
+        ...(definition.approvalPrompt ? { approvalPrompt: definition.approvalPrompt } : {}),
+        // DSHA tools are unavailable until the bridge is configured; the
+        // stored enable preference is preserved separately for the UI.
+        available: isDsha ? dshaConfigured : true,
+        ...(isDsha && !dshaConfigured
+          ? { unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。' }
+          : {}),
+        enabledPreference: settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true,
+        enabled:
+          (settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true) &&
+          (!isDsha || dshaConfigured),
       };
     });
   }
@@ -236,7 +267,7 @@ export async function createCapabilityService(options) {
     // Keep overrides for tools that are not currently registered (e.g. an
     // MCP server that is offline) so re-enabling later is not lost.
     for (const [key, value] of Object.entries(settings.tools)) tools[key] ??= value;
-    return { ...settings, tools };
+    return { ...publicToolSettings(settings), tools };
   }
   return {
     runtime,
@@ -265,6 +296,9 @@ export async function createCapabilityService(options) {
       await toolSettings.update(patch);
       return mergedToolSettings();
     },
+    dshaStatus(force = false) {
+      return dshaClient.status({ force });
+    },
     recordToolLog(entry) {
       return toolSettings.record(entry);
     },
@@ -283,6 +317,7 @@ export async function createCapabilityService(options) {
         skills: await skills.list(context),
         mcpConnections: mcp.listConnections(),
         diagnostics: failures,
+        dsha: publicToolSettings(settings).dsha,
         approvalMode: settings.approvalMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,
         agentLoopConnected: true,

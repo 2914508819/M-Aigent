@@ -64,6 +64,12 @@ export interface StreamingState {
    * the UI covers the old reply in place instead of appending a
    * second streaming message below it. */
   regeneratingMessageId?: string;
+  /** Long-press edit in flight: the anchor user message is shown
+   * already rewritten (editingText) and its old reply is covered in
+   * place by the generating new version, exactly like a rewrite. */
+  editingMessageId?: string;
+  editingText?: string;
+  editingAttachments?: import('./domain/types').MessageAttachment[];
   /** Occurrence order of text / tool steps / approval cards, so they
    * render interleaved ([approval] text [approval] text) instead of
    * approvals stacked together with all text after them. */
@@ -1117,9 +1123,28 @@ export function useConversations({
       inflight.current.add(key);
       const controller = new AbortController();
       streamControllers.current.set(key, { controller, conversationId });
+      // Cover in place like a rewrite: find the reply row under the
+      // anchor so the stream renders over it (old reply disappears
+      // immediately), and show the edited user text right away.
+      const known = context.current.state.projects
+        .flatMap((project) => project.conversations)
+        .find((chat) => chat.id === conversationId);
+      const anchorIndex = known?.messages.findIndex((message) => message.id === messageId) ?? -1;
+      const reply = anchorIndex >= 0 ? known?.messages[anchorIndex + 1] : undefined;
+      const replyId =
+        reply && reply.role === 'assistant' && reply.kind !== 'receipt' ? reply.id : undefined;
       if (alive.current) {
         setRegenerating((current) => new Set(current).add(conversationId));
-        setStreaming((current) => ({ ...current, [conversationId]: emptyStreaming() }));
+        setStreaming((current) => ({
+          ...current,
+          [conversationId]: {
+            ...emptyStreaming(),
+            ...(replyId ? { regeneratingMessageId: replyId } : {}),
+            editingMessageId: messageId,
+            editingText: text,
+            editingAttachments: attachments,
+          },
+        }));
       }
       try {
         const stream = streamHandlers(conversationId, controller.signal);

@@ -197,6 +197,7 @@ let failConversationCreate = false;
 let failModelReply = false;
 let deferredMessageResponse: ReturnType<typeof deferResponse> | null = null;
 let deferredRegenerateResponse: ReturnType<typeof deferResponse> | null = null;
+let deferredEditResponse: ReturnType<typeof deferResponse> | null = null;
 let postCount = 0;
 let inspectCount = 0;
 let fetchRequests: { url: string; method: string }[] = [];
@@ -371,7 +372,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.8.0' },
+      app: { name: 'M-Aigent', version: '0.1.8.1' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -424,7 +425,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.8.0', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.8.1', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -669,19 +670,25 @@ globalThis.fetch = async (input, options) => {
       }));
       serverConversations.set(backupConversation.id, backupConversation);
     }
+    const preEditUserText = conversation.messages[index].text;
     conversation.messages[index].text = body.text;
     conversation.messages[index].attachments = body.attachments ?? [];
     conversation.messages = conversation.messages.slice(0, index + 1 + (keptReply ? 1 : 0));
     const now = new Date().toISOString();
     if (keptReply) {
       if (!replyVersions.has(keptReply.id))
-        replyVersions.set(keptReply.id, [{ text: keptReply.text, status: keptReply.status }]);
+        replyVersions.set(keptReply.id, [
+          { text: keptReply.text, status: keptReply.status, userText: preEditUserText },
+        ]);
       const versions = replyVersions.get(keptReply.id)!;
-      versions.push({ text: '编辑后回复', status: 'completed' });
+      for (const version of versions) version.userText ??= preEditUserText;
+      versions.push({ text: '编辑后回复', status: 'completed', userText: body.text });
       keptReply.text = '编辑后回复';
       keptReply.status = 'completed';
       keptReply.versionIndex = versions.length - 1;
       keptReply.versionCount = versions.length;
+      conversation.messages[index].versionIndex = versions.length - 1;
+      conversation.messages[index].versionCount = versions.length;
     } else {
       conversation.messages.push({
         id: `assistant-${Math.random().toString(36).slice(2)}`,
@@ -694,6 +701,35 @@ globalThis.fetch = async (input, options) => {
       });
     }
     conversation.updatedAt = now;
+    if (deferredEditResponse) {
+      const gate = deferredEditResponse;
+      const encoder = new TextEncoder();
+      const bodyStream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
+            ),
+          );
+          await gate.promise;
+          controller.enqueue(
+            encoder.encode(
+              `event: delta\ndata: ${JSON.stringify({ text: '编辑后回复' })}\n\n` +
+                `event: done\ndata: ${JSON.stringify({
+                  conversation,
+                  replayed: false,
+                  ...(backupConversation ? { backupConversation } : {}),
+                })}\n\n`,
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(bodyStream, {
+        status: 201,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }
     const events = [
       `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
       `event: delta\ndata: ${JSON.stringify({ text: '编辑后回复' })}\n\n`,
@@ -716,11 +752,23 @@ globalThis.fetch = async (input, options) => {
     const messageId = decodeURIComponent(versionPath[2]);
     const body = JSON.parse(String(options?.body));
     if (!conversation) return json({ error: '对话未登记' }, 404);
-    const assistant: any = conversation.messages.find(({ id }) => id === messageId);
+    const targetIndex = conversation.messages.findIndex(({ id }) => id === messageId);
+    const target: any = conversation.messages[targetIndex];
+    if (!target) return json({ error: '未找到该助手消息' }, 404);
+    // Either switcher works: user anchor id or assistant row id.
+    const assistant: any = target.role === 'user' ? conversation.messages[targetIndex + 1] : target;
+    const anchor: any =
+      target.role === 'user'
+        ? target
+        : [...conversation.messages.slice(0, targetIndex)]
+            .reverse()
+            .find((message: any) => message.role === 'user');
     if (!assistant) return json({ error: '未找到该助手消息' }, 404);
-    if (!replyVersions.has(messageId))
-      replyVersions.set(messageId, [{ text: assistant.text, status: assistant.status }]);
-    const versions = replyVersions.get(messageId)!;
+    if (!replyVersions.has(assistant.id))
+      replyVersions.set(assistant.id, [
+        { text: assistant.text, status: assistant.status, userText: anchor?.text },
+      ]);
+    const versions = replyVersions.get(assistant.id)!;
     if (versionPath[3] === 'version') {
       const selected = versions[body.index];
       if (!selected) return json({ error: '版本序号超出范围' }, 400);
@@ -728,6 +776,11 @@ globalThis.fetch = async (input, options) => {
       assistant.status = selected.status;
       assistant.versionIndex = body.index;
       assistant.versionCount = versions.length;
+      if (anchor && typeof selected.userText === 'string') {
+        anchor.text = selected.userText;
+        anchor.versionIndex = body.index;
+        anchor.versionCount = versions.length;
+      }
       return json({ conversation });
     }
     regeneratePosts.push({ conversationId: conversation.id, messageId, ...structuredClone(body) });
@@ -742,13 +795,21 @@ globalThis.fetch = async (input, options) => {
             ),
           );
           await gate.promise;
-          const version = { text: `重新生成的回复 ${versions.length + 1}`, status: 'completed' };
+          const version = {
+            text: `重新生成的回复 ${versions.length + 1}`,
+            status: 'completed',
+            userText: anchor?.text,
+          };
           versions.push(version);
           assistant.text = version.text;
           assistant.status = version.status;
           assistant.kind = 'message';
           assistant.versionIndex = versions.length - 1;
           assistant.versionCount = versions.length;
+          if (anchor) {
+            anchor.versionIndex = versions.length - 1;
+            anchor.versionCount = versions.length;
+          }
           controller.enqueue(
             encoder.encode(
               `event: delta\ndata: ${JSON.stringify({ text: version.text })}\n\n` +
@@ -767,14 +828,23 @@ globalThis.fetch = async (input, options) => {
       ? {
           text: '模型调用失败（DIRECT_UPSTREAM_FAILED）：直连模型请求失败（HTTP 400）：Upstream request failed',
           status: 'failed',
+          userText: anchor?.text,
         }
-      : { text: `重新生成的回复 ${versions.length + 1}`, status: 'completed' };
+      : {
+          text: `重新生成的回复 ${versions.length + 1}`,
+          status: 'completed',
+          userText: anchor?.text,
+        };
     versions.push(version);
     assistant.text = version.text;
     assistant.status = version.status;
     assistant.kind = 'message';
     assistant.versionIndex = versions.length - 1;
     assistant.versionCount = versions.length;
+    if (anchor) {
+      anchor.versionIndex = versions.length - 1;
+      anchor.versionCount = versions.length;
+    }
     const events = [
       `event: saved\ndata: ${JSON.stringify({ conversation, replayed: false })}\n\n`,
       ...(failModelReply
@@ -952,6 +1022,7 @@ beforeEach(() => {
   failModelReply = false;
   deferredMessageResponse = null;
   deferredRegenerateResponse = null;
+  deferredEditResponse = null;
   postCount = 0;
   inspectCount = 0;
   fetchRequests = [];
@@ -2731,13 +2802,13 @@ test('模型调用失败显示醒目错误条含上游状态与代码，可重�
   assert.equal(messagePosts.length, 1);
   assert.equal(regeneratePosts.length, 1);
   assert.equal(document.querySelectorAll('.user-message-text').length, 1);
-  assert.ok(screen.getByText('2/2', { exact: true }));
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2, '用户与回复双入口');
   // <1/2> switches back to the failed version, then forward again.
-  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
-  assert.ok(await screen.findByText('1/2', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '上一个版本', exact: true })[0]);
+  await waitFor(() => assert.equal(screen.getAllByText('1/2', { exact: true }).length, 2));
   assert.ok(screen.getByRole('alert'));
-  await user.click(screen.getByRole('button', { name: '下一个版本', exact: true }));
-  assert.ok(await screen.findByText('2/2', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '下一个版本', exact: true })[1]);
+  await waitFor(() => assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2));
   assert.ok(screen.getByText('重新生成的回复 2', { exact: true }));
 });
 
@@ -2769,12 +2840,12 @@ test('成功回复可重新生成新版本，<1/2> 切换不新增用户消息',
   assert.ok(screen.getByText('第一版笑话', { exact: true }));
   await user.click(screen.getByRole('button', { name: '重写这条回复', exact: true }));
   assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
-  assert.ok(screen.getByText('2/2', { exact: true }));
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2, '用户与回复双入口');
   assert.equal(messagePosts.length, 0);
   assert.equal(regeneratePosts.length, 1);
   assert.equal(document.querySelectorAll('.user-message-text').length, 1);
-  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
-  assert.ok(await screen.findByText('1/2', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '上一个版本', exact: true })[0]);
+  await waitFor(() => assert.equal(screen.getAllByText('1/2', { exact: true }).length, 2));
   assert.ok(screen.getByText('第一版笑话', { exact: true }));
 });
 
@@ -4058,8 +4129,27 @@ test('长按菜单编辑：回填输入框，发送后截断重生成，旧回�
   assert.ok(await screen.findByText('编辑后回复', { exact: true }));
   assert.ok(screen.getByText('第二问改', { exact: true }));
   assert.equal(screen.queryByText('第三问', { exact: true }), null);
-  assert.ok(screen.getByText('2/2', { exact: true }), '旧回复保留为可切换版本');
+  // Same <2/2> under the user message and under the reply.
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2, '双入口版本切换');
   assert.equal(screen.queryByText(/正在编辑这条消息/), null);
+  // Switching from the user side moves both: old user text + old reply.
+  const prevButtons = screen.getAllByRole('button', { name: '上一个版本', exact: true });
+  assert.equal(prevButtons.length, 2);
+  await user.click(prevButtons[0]);
+  await waitFor(() =>
+    assert.equal(screen.getAllByText('1/2', { exact: true }).length, 2, '双入口同步到 1/2'),
+  );
+  assert.ok(screen.getByText('第二问', { exact: true }), '用户文本切回编辑前');
+  assert.ok(screen.getByText('回复二', { exact: true }), '回复切回编辑前');
+  assert.equal(screen.queryByText('第二问改', { exact: true }), null);
+  // Switching from the reply side moves both back.
+  const nextButtons = screen.getAllByRole('button', { name: '下一个版本', exact: true });
+  await user.click(nextButtons[1]);
+  await waitFor(() =>
+    assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2, '双入口同步回 2/2'),
+  );
+  assert.ok(screen.getByText('第二问改', { exact: true }));
+  assert.ok(screen.getByText('编辑后回复', { exact: true }));
   // Later turns preserved in the 编辑前 backup branch.
   assert.ok([...serverConversations.values()].some((chat: any) => /编辑前$/.test(chat.title)));
 });
@@ -4095,20 +4185,59 @@ test('重写原地覆盖：旧回复立即消失显示正在思考，<2/2> 可�
   await user.click(screen.getByRole('button', { name: '重写这条回复', exact: true }));
   // Old reply covered immediately, in place, with <2/2> already shown
   // and no second streaming article stacked below.
-  assert.ok(await screen.findByText('2/2', { exact: true }));
+  await waitFor(() => assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2));
   assert.equal(screen.queryByText('第一版笑话', { exact: true }), null);
   assert.ok(screen.getByText(/正在思考/));
   assert.equal(document.querySelectorAll('.message-streaming').length, 0);
   // Peek at the old version mid-generation, then back to the new one.
-  await user.click(screen.getByRole('button', { name: '上一个版本', exact: true }));
-  assert.ok(await screen.findByText('1/2', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '上一个版本', exact: true })[0]);
+  await waitFor(() => assert.equal(screen.getAllByText('1/2', { exact: true }).length, 2));
   assert.ok(screen.getByText('第一版笑话', { exact: true }));
-  await user.click(screen.getByRole('button', { name: '下一个版本', exact: true }));
-  assert.ok(await screen.findByText('2/2', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '下一个版本', exact: true })[1]);
+  await waitFor(() => assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2));
   assert.equal(screen.queryByText('第一版笑话', { exact: true }), null);
   // Generation lands in the same spot as the new current version.
   await act(async () => gate.resolve());
   assert.ok(await screen.findByText('重新生成的回复 2', { exact: true }));
-  assert.ok(screen.getByText('2/2', { exact: true }));
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2);
   assert.equal(document.querySelectorAll('.user-message-text').length, 1);
+});
+
+test('编辑原地覆盖：发送即覆盖旧回复显示正在思考，双 <2/2> 同步 peek', async () => {
+  seedThreeTurns();
+  const gate = deferResponse();
+  deferredEditResponse = gate;
+  const user = await start();
+  const menuButtons = screen.getAllByRole('button', { name: '消息菜单', exact: true });
+  await user.click(menuButtons[1]);
+  await user.click(
+    within(screen.getByRole('menu', { name: '消息菜单' })).getByRole('menuitem', { name: /^编辑/ }),
+  );
+  const dialog = screen.getByRole('alertdialog', { name: '确认编辑' });
+  await user.click(within(dialog).getByRole('button', { name: '开始编辑', exact: true }));
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  await user.clear(textbox);
+  await user.type(textbox, '第二问改');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  // Edited user text in place, old reply covered by 正在思考, later
+  // turns hidden, banner gone, both switchers already at <2/2>.
+  assert.ok(await screen.findByText('第二问改', { exact: true }));
+  assert.equal(screen.queryByText('回复二', { exact: true }), null, '旧回复立即被覆盖');
+  assert.ok(screen.getByText(/正在思考/));
+  assert.equal(screen.queryByText('第三问', { exact: true }), null, '后续对话不再露出');
+  assert.equal(screen.queryByText(/正在编辑这条消息/), null);
+  assert.equal(document.querySelectorAll('.message-streaming').length, 0, '没有另起一条');
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2, '双 <2/2>');
+  // Peek old from either side: both move to 1/2, old pair shows.
+  await user.click(screen.getAllByRole('button', { name: '上一个版本', exact: true })[0]);
+  await waitFor(() => assert.equal(screen.getAllByText('1/2', { exact: true }).length, 2));
+  assert.ok(screen.getByText('第二问', { exact: true }));
+  assert.ok(screen.getByText('回复二', { exact: true }));
+  await user.click(screen.getAllByRole('button', { name: '下一个版本', exact: true })[1]);
+  await waitFor(() => assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2));
+  assert.ok(screen.getByText('第二问改', { exact: true }));
+  assert.equal(screen.queryByText('回复二', { exact: true }), null);
+  await act(async () => gate.resolve());
+  assert.ok(await screen.findByText('编辑后回复', { exact: true }));
+  assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2);
 });

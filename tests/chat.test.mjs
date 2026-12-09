@@ -923,3 +923,41 @@ test('登记丢失项目按目录置顶/重命名/分支不报未找到', async 
   const workspace = (await f.request('/api/workspace')).body;
   assert.equal(workspace.projects.length, 2);
 });
+
+test('编辑版本配对：用户与回复双入口切换同步镜像两行', async (t) => {
+  const f = await fixture(t);
+  await f.boot();
+  const store = f.app.chatStore;
+  await store.appendUserMessage(ROOT_CONVERSATION_ID, { id: 'u-pair', text: '原问题' });
+  const first = await store.appendAssistantMessage(ROOT_CONVERSATION_ID, {
+    text: '原回复',
+    status: 'completed',
+    anchorUserMessageId: 'u-pair',
+  });
+  const assistantId = first.conversation.messages.at(-1).id;
+  // Edit rewrites the anchor; the regenerated reply pairs with the
+  // edited text, the old reply with the pre-edit text.
+  const edited = await store.editUserMessage(ROOT_CONVERSATION_ID, 'u-pair', {
+    text: '改后问题',
+    attachments: [],
+  });
+  assert.equal(edited.assistantMessageId, assistantId);
+  const second = await store.addAssistantVersion(ROOT_CONVERSATION_ID, assistantId, {
+    text: '改后回复',
+    status: 'completed',
+  });
+  let [user, assistant] = second.conversation.messages;
+  assert.deepEqual([user.text, assistant.text], ['改后问题', '改后回复']);
+  assert.deepEqual([user.versionIndex, user.versionCount], [1, 2], '用户侧带版本位置');
+  assert.deepEqual([assistant.versionIndex, assistant.versionCount], [1, 2]);
+  // Switch from the user-message entry point: both rows move.
+  const back = await store.selectAssistantVersion(ROOT_CONVERSATION_ID, 'u-pair', 0);
+  [user, assistant] = back.conversation.messages;
+  assert.deepEqual([user.text, assistant.text], ['原问题', '原回复']);
+  assert.deepEqual([user.versionIndex, assistant.versionIndex], [0, 0]);
+  // Switch back from the assistant entry point: both rows move again.
+  const forth = await store.selectAssistantVersion(ROOT_CONVERSATION_ID, assistantId, 1);
+  [user, assistant] = forth.conversation.messages;
+  assert.deepEqual([user.text, assistant.text], ['改后问题', '改后回复']);
+  assert.deepEqual([user.versionIndex, assistant.versionIndex], [1, 1]);
+});

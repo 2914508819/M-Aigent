@@ -801,7 +801,7 @@ export function ChatPage({
   const [regenViewOld, setRegenViewOld] = useState(false);
   useEffect(() => {
     setRegenViewOld(false);
-  }, [streaming?.regeneratingMessageId]);
+  }, [streaming?.regeneratingMessageId, streaming?.editingMessageId]);
   const [messageActionBusy, setMessageActionBusy] = useState(false);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -986,19 +986,28 @@ export function ChatPage({
       if (sendLock.current || sending || !writable || (!draft.trim() && attachments.length === 0))
         return;
       sendLock.current = true;
+      const editingId = editingMessageId;
+      const editingDraft = draft;
+      const editingFiles = attachments;
+      // Cover in place immediately: banner/composer clear now, the
+      // edited text + generating reply take over the original rows.
+      setEditingMessageId(null);
+      setDraft('');
+      setAttachments([]);
       try {
         const ok = await editMessage(
-          editingMessageId,
-          draft.trim(),
-          attachments.map((item) => item.ref),
+          editingId,
+          editingDraft.trim(),
+          editingFiles.map((item) => item.ref),
           selectedModel || undefined,
           permissionMode,
         );
         if (ok) {
-          setEditingMessageId(null);
-          setDraft('');
-          setAttachments([]);
           textarea.current?.focus();
+        } else {
+          setEditingMessageId(editingId);
+          setDraft(editingDraft);
+          setAttachments(editingFiles);
         }
       } finally {
         sendLock.current = false;
@@ -1251,7 +1260,24 @@ export function ChatPage({
                 {hints && <span>消息会保存在这个项目里，下面输入就能聊。</span>}
               </div>
             )}
-            {conversation.messages.map((message) => {
+            {conversation.messages.map((message, messageIndex) => {
+              // Edit in flight covers in place: everything after the
+              // anchor's reply is being truncated server-side, so hide
+              // it now instead of leaving it under the generating row.
+              const editAnchorIndex = streaming?.editingMessageId
+                ? conversation.messages.findIndex(
+                    (entry) => entry.id === streaming.editingMessageId,
+                  )
+                : -1;
+              if (editAnchorIndex >= 0) {
+                const next = conversation.messages[editAnchorIndex + 1];
+                const keepThrough =
+                  next && next.role === 'assistant' && next.kind !== 'receipt'
+                    ? editAnchorIndex + 1
+                    : editAnchorIndex;
+                if (messageIndex > keepThrough) return null;
+              }
+              const isEditingAnchor = sending && streaming?.editingMessageId === message.id;
               const failedAssistant = message.role === 'assistant' && message.status === 'failed';
               const receipt = message.role === 'assistant' && message.kind === 'receipt';
               // Rewrite in place: the old reply is covered immediately
@@ -1259,30 +1285,45 @@ export function ChatPage({
               // to the old one (<1/2>) while generation continues.
               const isRegenerating = sending && streaming?.regeneratingMessageId === message.id;
               const regenCover = isRegenerating && !regenViewOld;
-              const regenTotal = (message.versionCount ?? 1) + 1;
-              const regenSwitcher = isRegenerating ? (
-                <span className="version-switcher" aria-label="回复版本">
-                  <button
-                    type="button"
-                    aria-label="上一个版本"
-                    disabled={regenViewOld}
-                    onClick={() => setRegenViewOld(true)}
-                  >
-                    <ChevronLeft size={13} />
-                  </button>
-                  <span className="version-position">
-                    {regenViewOld ? (message.versionIndex ?? 0) + 1 : regenTotal}/{regenTotal}
+              // Edit generation shares the rewrite switcher: the same
+              // <2/2> under the user message and under its reply, one
+              // regenViewOld state, so peeking moves both together.
+              const editReply =
+                isEditingAnchor ||
+                (message.role === 'user' &&
+                  sending &&
+                  conversation.messages[messageIndex + 1]?.id === streaming?.regeneratingMessageId)
+                  ? conversation.messages[messageIndex + 1]
+                  : undefined;
+              const isRegenAnchor = !!editReply && !isEditingAnchor;
+              const regenTotal = (message.versionCount ?? editReply?.versionCount ?? 1) + 1;
+              const regenSwitcher =
+                isRegenerating || isEditingAnchor || isRegenAnchor ? (
+                  <span className="version-switcher" aria-label="回复版本">
+                    <button
+                      type="button"
+                      aria-label="上一个版本"
+                      disabled={regenViewOld}
+                      onClick={() => setRegenViewOld(true)}
+                    >
+                      <ChevronLeft size={13} />
+                    </button>
+                    <span className="version-position">
+                      {regenViewOld
+                        ? (message.versionIndex ?? editReply?.versionIndex ?? 0) + 1
+                        : regenTotal}
+                      /{regenTotal}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="下一个版本"
+                      disabled={!regenViewOld}
+                      onClick={() => setRegenViewOld(false)}
+                    >
+                      <ChevronRight size={13} />
+                    </button>
                   </span>
-                  <button
-                    type="button"
-                    aria-label="下一个版本"
-                    disabled={!regenViewOld}
-                    onClick={() => setRegenViewOld(false)}
-                  >
-                    <ChevronRight size={13} />
-                  </button>
-                </span>
-              ) : null;
+                ) : null;
               return (
                 <article
                   key={message.id}
@@ -1381,10 +1422,19 @@ export function ChatPage({
                         </Suspense>
                       )
                     ) : (
-                      message.text && <p className="user-message-text">{message.text}</p>
+                      (isEditingAnchor && !regenViewOld
+                        ? streaming?.editingText
+                        : message.text) && (
+                        <p className="user-message-text">
+                          {isEditingAnchor && !regenViewOld ? streaming?.editingText : message.text}
+                        </p>
+                      )
                     )}
                     {!regenCover &&
-                      message.attachments?.map((entry, attachmentIndex) =>
+                      (isEditingAnchor && !regenViewOld
+                        ? streaming?.editingAttachments
+                        : message.attachments
+                      )?.map((entry, attachmentIndex) =>
                         typeof entry === 'string' ? (
                           <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
                             <Paperclip size={13} />
@@ -1525,7 +1575,46 @@ export function ChatPage({
                             <Check size={11} />
                           </span>
                         )}
-                        <CopyMessageButton text={message.text} label="复制我的消息" />
+                        <CopyMessageButton
+                          text={
+                            isEditingAnchor && !regenViewOld
+                              ? (streaming?.editingText ?? message.text)
+                              : message.text
+                          }
+                          label="复制我的消息"
+                        />
+                        {isEditingAnchor || isRegenAnchor ? (
+                          regenSwitcher
+                        ) : (message.versionCount ?? 1) > 1 && conversation.storage === 'server' ? (
+                          <span className="version-switcher" aria-label="消息版本">
+                            <button
+                              type="button"
+                              aria-label="上一个版本"
+                              disabled={sending || (message.versionIndex ?? 0) <= 0}
+                              onClick={() =>
+                                selectMessageVersion?.(message.id, (message.versionIndex ?? 0) - 1)
+                              }
+                            >
+                              <ChevronLeft size={13} />
+                            </button>
+                            <span className="version-position">
+                              {(message.versionIndex ?? 0) + 1}/{message.versionCount}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="下一个版本"
+                              disabled={
+                                sending ||
+                                (message.versionIndex ?? 0) >= (message.versionCount ?? 1) - 1
+                              }
+                              onClick={() =>
+                                selectMessageVersion?.(message.id, (message.versionIndex ?? 0) + 1)
+                              }
+                            >
+                              <ChevronRight size={13} />
+                            </button>
+                          </span>
+                        ) : null}
                         {messageMenuEnabled(message) && (
                           <button
                             type="button"

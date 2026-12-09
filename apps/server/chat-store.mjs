@@ -642,9 +642,13 @@ export class ChatStore {
   // databases keep working without a schema bump:
   //   reply_versions:<userMessageId> =
   //     { assistantMessageId, currentIndex,
-  //       versions: [{ id, text, status, toolSteps?, note?, createdAt }] }
-  // The assistant row itself always mirrors the current version, so
-  // ordering, search and model history only ever see the selected one.
+  //       versions: [{ id, text, status, userText?, userAttachments?,
+  //                    toolSteps?, note?, createdAt }] }
+  // Each version pairs the user text that produced it with its reply
+  // (an edit creates a new pair), so the <1/2> switcher under the user
+  // message and the one under the reply are the same group: switching
+  // either mirrors BOTH rows. Ordering, search and model history only
+  // ever see the selected pair.
   _replyGroup(anchorUserMessageId) {
     const row = this.db
       .prepare('SELECT value FROM chat_metadata WHERE key = ?')
@@ -688,6 +692,14 @@ export class ChatStore {
           ...(this._cleanMessageStats(version.stats)
             ? { stats: this._cleanMessageStats(version.stats) }
             : {}),
+          ...(typeof version.userText === 'string'
+            ? {
+                userText: version.userText,
+                userAttachments: Array.isArray(version.userAttachments)
+                  ? version.userAttachments
+                  : [],
+              }
+            : {}),
           createdAt:
             typeof version.createdAt === 'string' ? version.createdAt : new Date(0).toISOString(),
         })),
@@ -711,11 +723,27 @@ export class ChatStore {
       .run(`reply_versions:${anchorUserMessageId}`, JSON.stringify(group));
   }
 
-  _mirrorReplyVersion(group, timestamp) {
+  _mirrorReplyVersion(group, timestamp, anchorUserMessageId) {
     const current = group.versions[group.currentIndex];
     this.db
       .prepare('UPDATE messages SET text = ?, status = ?, updated_at = ? WHERE id = ?')
       .run(current.text, current.status, timestamp, group.assistantMessageId);
+    // Paired user text: switching versions rewrites the anchor user
+    // row too, so both <1/2> switchers move together.
+    if (anchorUserMessageId && typeof current.userText === 'string') {
+      const userAttachments = Array.isArray(current.userAttachments) ? current.userAttachments : [];
+      this.db
+        .prepare(
+          'UPDATE messages SET text = ?, attachments_json = ?, payload_hash = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(
+          current.userText,
+          JSON.stringify(userAttachments),
+          hash({ id: anchorUserMessageId, text: current.userText, attachments: userAttachments }),
+          timestamp,
+          anchorUserMessageId,
+        );
+    }
     this._persistToolSteps(group.assistantMessageId, current.toolSteps);
     this._persistSegments(group.assistantMessageId, current.segments);
     this._persistMessageNote(group.assistantMessageId, current.note);
@@ -734,11 +762,15 @@ export class ChatStore {
     for (const row of rows) {
       if (row.role !== 'user') continue;
       const group = this._replyGroup(row.id);
-      if (group)
-        versionByAssistant.set(group.assistantMessageId, {
+      if (group) {
+        const position = {
           versionIndex: group.currentIndex,
           versionCount: group.versions.length,
-        });
+        };
+        versionByAssistant.set(group.assistantMessageId, position);
+        // Same group, second entry point under the user message.
+        versionByAssistant.set(row.id, position);
+      }
     }
     const messages = rows.map((entry) => {
       const attachments = JSON.parse(entry.attachments_json);
@@ -1033,7 +1065,7 @@ export class ChatStore {
         // group exists yet (the first reply for that turn).
         if (typeof anchorUserMessageId === 'string' && anchorUserMessageId) {
           const anchor = this.db
-            .prepare('SELECT id FROM messages WHERE id = ? AND conversation_id = ? AND role = ?')
+            .prepare('SELECT * FROM messages WHERE id = ? AND conversation_id = ? AND role = ?')
             .get(anchorUserMessageId, conversationId, 'user');
           if (anchor && !this._replyGroup(anchorUserMessageId)) {
             this._persistReplyGroup(anchorUserMessageId, {
@@ -1048,6 +1080,8 @@ export class ChatStore {
                   ...(cleanSegments ? { segments: cleanSegments } : {}),
                   ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
                   ...(cleanStats ? { stats: cleanStats } : {}),
+                  userText: anchor.text,
+                  userAttachments: JSON.parse(anchor.attachments_json),
                   createdAt: timestamp,
                 },
               ],
@@ -1073,7 +1107,7 @@ export class ChatStore {
       throw new AppError(404, 'MESSAGE_NOT_FOUND', '未找到该助手消息。');
     const anchor = this.db
       .prepare(
-        "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' AND ordinal < ? ORDER BY ordinal DESC LIMIT 1",
+        "SELECT * FROM messages WHERE conversation_id = ? AND role = 'user' AND ordinal < ? ORDER BY ordinal DESC LIMIT 1",
       )
       .get(conversationId, row.ordinal);
     if (!anchor) throw new AppError(400, 'MESSAGE_NOT_REGENERABLE', '该消息没有对应的用户消息。');
@@ -1095,6 +1129,8 @@ export class ChatStore {
             ...(segments ? { segments } : {}),
             ...(note ? { note } : {}),
             ...(stats ? { stats } : {}),
+            userText: anchor.text,
+            userAttachments: JSON.parse(anchor.attachments_json),
             createdAt: row.created_at,
           },
         ],
@@ -1137,10 +1173,21 @@ export class ChatStore {
         );
         const cleanSegments = this._cleanSegments(segments);
         const cleanStats = this._cleanMessageStats(stats);
+        const anchorRow = this.db
+          .prepare('SELECT * FROM messages WHERE id = ?')
+          .get(anchorUserMessageId);
         group.versions.push({
           id: `version-${randomUUID()}`,
           text,
           status,
+          // Pair with the anchor text as it stands now: unchanged for
+          // a rewrite, the edited text after a long-press edit.
+          ...(anchorRow
+            ? {
+                userText: anchorRow.text,
+                userAttachments: JSON.parse(anchorRow.attachments_json),
+              }
+            : {}),
           ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
           ...(cleanSegments ? { segments: cleanSegments } : {}),
           ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
@@ -1149,7 +1196,7 @@ export class ChatStore {
         });
         group.currentIndex = group.versions.length - 1;
         this._persistReplyGroup(anchorUserMessageId, group);
-        this._mirrorReplyVersion(group, timestamp);
+        this._mirrorReplyVersion(group, timestamp, anchorUserMessageId);
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
@@ -1169,16 +1216,30 @@ export class ChatStore {
       const conversation = this._conversation(conversationId);
       await this._requireProjects([conversation.projectId]);
       return this._transaction(() => {
-        const { anchorUserMessageId, group } = this._replyGroupForAssistant(
-          conversationId,
-          assistantMessageId,
-        );
+        // Either entry point works: the assistant row id (switcher
+        // under the reply) or the anchor user id (switcher under the
+        // user message) — same group, both rows mirror.
+        const target = this.db
+          .prepare('SELECT * FROM messages WHERE id = ? AND conversation_id = ?')
+          .get(assistantMessageId, conversationId);
+        let anchorUserMessageId;
+        let group;
+        if (target?.role === 'user') {
+          anchorUserMessageId = target.id;
+          group = this._replyGroup(anchorUserMessageId);
+          if (!group) throw new AppError(404, 'MESSAGE_NOT_FOUND', '该消息没有版本组。');
+        } else {
+          ({ anchorUserMessageId, group } = this._replyGroupForAssistant(
+            conversationId,
+            assistantMessageId,
+          ));
+        }
         if (index >= group.versions.length)
           throw new AppError(400, 'INVALID_VERSION_INDEX', '版本序号超出范围。');
         group.currentIndex = index;
         const timestamp = new Date().toISOString();
         this._persistReplyGroup(anchorUserMessageId, group);
-        this._mirrorReplyVersion(group, timestamp);
+        this._mirrorReplyVersion(group, timestamp, anchorUserMessageId);
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
@@ -1442,6 +1503,14 @@ export class ChatStore {
         // changes, so the pre-edit reply remains switchable.
         if (keptReply) {
           const { anchorUserMessageId, group } = this._replyGroupForAssistant(id, keptReply.id);
+          // Legacy versions predate pairing: they were all produced
+          // by the pre-edit user text, so pair them with it before
+          // the anchor row is rewritten below.
+          for (const version of group.versions)
+            if (typeof version.userText !== 'string') {
+              version.userText = anchor.text;
+              version.userAttachments = anchor.attachments ?? [];
+            }
           this._persistReplyGroup(anchorUserMessageId, group);
         }
         this._deleteMessageRows(subsequent.map((message) => message.id));
@@ -1459,6 +1528,14 @@ export class ChatStore {
         this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(timestamp, id);
         const conversation = this._conversation(id);
         const keptAttachmentIds = this._attachmentIds(conversation.messages);
+        // Attachments paired with older versions stay switchable, so
+        // their files are not orphans either.
+        const group = this._replyGroup(messageId);
+        for (const version of group?.versions ?? [])
+          for (const attachmentId of this._attachmentIds([
+            { attachments: version.userAttachments ?? [] },
+          ]))
+            keptAttachmentIds.add(attachmentId);
         const orphaned = new Set([
           ...this._attachmentIds(subsequent),
           ...this._attachmentIds([anchor]),

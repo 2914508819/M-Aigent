@@ -826,13 +826,23 @@ export async function createApp(options = {}) {
           } else {
             requireMutationHeaders(request);
             const payload = await readJson(request, 256 * 1024);
-            fields(payload, ['scope', 'kind', 'projectId', 'content'], '人设记忆保存请求');
-            const file = await capabilities.personaMemory.write(
-              payload.scope,
-              payload.kind,
-              payload.projectId ?? ROOT_PROJECT_ID,
-              payload.content,
+            fields(
+              payload,
+              ['scope', 'kind', 'projectId', 'content', 'restoreDefault'],
+              '人设记忆保存请求',
             );
+            const file = payload.restoreDefault
+              ? await capabilities.personaMemory.restoreDefault(
+                  payload.scope,
+                  payload.kind,
+                  payload.projectId ?? ROOT_PROJECT_ID,
+                )
+              : await capabilities.personaMemory.write(
+                  payload.scope,
+                  payload.kind,
+                  payload.projectId ?? ROOT_PROJECT_ID,
+                  payload.content,
+                );
             sendJson(response, 200, { file });
           }
         } else if (pathname === '/api/capabilities') {

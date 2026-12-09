@@ -4,14 +4,11 @@ import {
   Brain,
   CheckCircle2,
   Clock3,
-  FileText,
   KeyRound,
   Laptop,
   ListTodo,
   Monitor,
-  RefreshCw,
   Save,
-  Search,
   Server,
   ShieldCheck,
   Smartphone,
@@ -45,6 +42,8 @@ interface PersonaFile {
   bytes: number;
   updatedAt: string;
   injectable: boolean;
+  hasDefault?: boolean;
+  isDefault?: boolean;
 }
 interface StatusData {
   tasks: {
@@ -98,14 +97,12 @@ export function StatusPage({
   activeTab: tab,
   onTabChange: setTab,
   projectId,
-  projectName,
   onOpenSettings,
 }: {
   notify: (text: string) => void;
   activeTab: StatusTab;
   onTabChange: (tab: StatusTab) => void;
   projectId: string;
-  projectName: string;
   onOpenSettings: () => void;
 }) {
   const [data, setData] = useState<StatusData | null>(null);
@@ -115,10 +112,7 @@ export function StatusPage({
   const [draft, setDraft] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<
-    { label: string; filename: string; line: number; text: string }[]
-  >([]);
+  const [confirmRestore, setConfirmRestore] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -174,18 +168,37 @@ export function StatusPage({
     }
   }
 
-  async function search() {
-    if (!query.trim()) {
-      setResults([]);
+  async function restoreDefault() {
+    if (!current || saving) return;
+    if (!confirmRestore) {
+      setConfirmRestore(true);
       return;
     }
+    setConfirmRestore(false);
+    setSaving(true);
     try {
-      const result = await request<{ results: typeof results }>(
-        `/api/persona-memory?projectId=${encodeURIComponent(projectId)}&q=${encodeURIComponent(query.trim())}`,
+      const result = await request<{ file: PersonaFile }>('/api/persona-memory', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+        body: JSON.stringify({
+          scope: current.scope,
+          kind: current.kind,
+          projectId,
+          restoreDefault: true,
+        }),
+      });
+      setFiles((list) =>
+        list.map((file) =>
+          file.scope === result.file.scope && file.kind === result.file.kind ? result.file : file,
+        ),
       );
-      setResults(result.results);
-    } catch {
-      setResults([]);
+      setDraft(result.file.content);
+      setDirty(false);
+      notify(`${result.file.label}已恢复默认，下次发送生效。`);
+    } catch (restoreError) {
+      notify(restoreError instanceof Error ? restoreError.message : '恢复默认失败。');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -201,10 +214,6 @@ export function StatusPage({
       <h1 className="sr-only">状态</h1>
       <div className="page-toolbar">
         <Tabs items={tabs} active={tab} onChange={setTab} label="状态分类" />
-        <button type="button" className="button button-secondary button-small" onClick={load}>
-          <RefreshCw size={14} />
-          刷新
-        </button>
       </div>
       {error && (
         <div className="notice-card">
@@ -495,56 +504,17 @@ export function StatusPage({
           )}
           {tab === 'memory' && (
             <>
-              <div className="subtle-notice">
-                <FileText size={14} />
-                真实文件，发送时按「系统提示词 → 人设 → 记忆 → 历史」注入（全局在前、项目在后）。
-                当前项目：{projectName}。只有注释的文件不注入，默认不预设性格。
-              </div>
-              <div className="list-toolbar memory-toolbar">
-                <label className="search-input memory-search">
-                  <Search size={16} />
-                  <input
-                    aria-label="搜索记忆"
-                    placeholder="搜索人设与记忆文件…"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') void search();
-                    }}
-                  />
-                </label>
-                <button
-                  type="button"
-                  className="button button-secondary button-small"
-                  onClick={() => void search()}
-                >
-                  搜索
-                </button>
-              </div>
-              {results.length > 0 && (
-                <div className="task-list">
-                  {results.map((result, index) => (
-                    <article className="task-card" key={index}>
-                      <div className="task-content">
-                        <div className="task-title">
-                          <h3>
-                            {result.label} · {result.filename}:{result.line}
-                          </h3>
-                        </div>
-                        <p>{result.text}</p>
-                      </div>
-                    </article>
-                  ))}
-                </div>
-              )}
-              <div className="filter-pills" aria-label="人设记忆文件">
+              <div className="persona-file-tabs" role="tablist" aria-label="人设记忆文件">
                 {files.map((file) => (
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={selected === `${file.scope}:${file.kind}`}
                     key={`${file.scope}:${file.kind}`}
                     className={selected === `${file.scope}:${file.kind}` ? 'active' : ''}
                     onClick={() => {
                       setSelected(`${file.scope}:${file.kind}`);
+                      setConfirmRestore(false);
                       setDirty(false);
                       setDraft(file.content);
                     }}
@@ -579,6 +549,16 @@ export function StatusPage({
                     rows={14}
                   />
                   <div className="modal-actions">
+                    {current.hasDefault && !current.isDefault && (
+                      <button
+                        type="button"
+                        className="button button-secondary"
+                        disabled={saving}
+                        onClick={() => void restoreDefault()}
+                      >
+                        {confirmRestore ? '确认恢复默认？覆盖当前编辑' : '恢复默认'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button button-primary"

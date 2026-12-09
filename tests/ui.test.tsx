@@ -220,10 +220,17 @@ function resetPersonaFiles() {
     filename,
     label,
     path: `/root/${filename}`,
-    content: '<!-- 模板注释 -->\n',
+    content:
+      scope === 'global' && kind === 'soul'
+        ? '你是宝宝，称用户「主人」。'
+        : scope === 'global' && kind === 'system'
+          ? '# 你是谁\n你是 M-Aigent。'
+          : '<!-- 模板注释 -->\n',
     bytes: 20,
     updatedAt: new Date().toISOString(),
-    injectable: false,
+    injectable: scope === 'global' && (kind === 'soul' || kind === 'system'),
+    hasDefault: scope === 'global' && (kind === 'soul' || kind === 'system'),
+    isDefault: scope === 'global' && (kind === 'soul' || kind === 'system'),
   }));
 }
 resetPersonaFiles();
@@ -374,7 +381,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.1.9.0',
+        version: '0.1.9.1',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -410,9 +417,14 @@ globalThis.fetch = async (input, options) => {
     const file = personaFilesState.find(
       (item: any) => item.scope === body.scope && item.kind === body.kind,
     );
-    file.content = body.content;
-    file.bytes = body.content.length;
-    file.injectable = body.content.replace(/<!--[\s\S]*?-->/g, '').trim().length > 0;
+    file.content = body.restoreDefault
+      ? file.kind === 'soul'
+        ? '你是宝宝，称用户「主人」。'
+        : '# 你是谁\n你是 M-Aigent。'
+      : body.content;
+    file.bytes = file.content.length;
+    file.injectable = file.content.replace(/<!--[\s\S]*?-->/g, '').trim().length > 0;
+    file.isDefault = Boolean(body.restoreDefault);
     return json({ file: structuredClone(file) });
   }
   if (path.startsWith('/api/tools/logs') && method === 'GET')
@@ -457,7 +469,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.9.0' },
+      app: { name: 'M-Aigent', version: '0.1.9.1' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -510,7 +522,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.9.0', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.9.1', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2164,9 +2176,30 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
     ),
   );
   assert.ok(await screen.findByText(/全局人设已保存/));
-  await user.type(screen.getByRole('textbox', { name: '搜索记忆' }), '小满');
-  await user.click(screen.getByRole('button', { name: '搜索', exact: true }));
-  assert.ok(await screen.findByText(/全局人设 · SOUL\.md:1/));
+  // Restore-default is a two-step confirm and brings the bundled persona back.
+  await user.click(screen.getByRole('button', { name: '恢复默认', exact: true }));
+  await user.click(screen.getByRole('button', { name: /确认恢复默认/ }));
+  await waitFor(() =>
+    assert.equal(
+      personaFilesState.find((file: any) => file.scope === 'global' && file.kind === 'soul')
+        .content,
+      '你是宝宝，称用户「主人」。',
+    ),
+  );
+  assert.ok(await screen.findByText(/全局人设已恢复默认/));
+  // Search box / refresh / explainer row removed per feedback; six files
+  // switch via the top-bar style tab strip instead.
+  assert.equal(screen.queryByRole('textbox', { name: '搜索记忆' }), null);
+  assert.equal(screen.queryByRole('button', { name: '刷新', exact: true }), null);
+  for (const label of [
+    '全局系统提示词',
+    '项目系统提示词',
+    '全局人设',
+    '项目人设',
+    '全局记忆',
+    '项目记忆',
+  ])
+    assert.ok(screen.getByRole('tab', { name: new RegExp(label) }), label);
 });
 
 test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化与失败回滚、详情 schema', async () => {

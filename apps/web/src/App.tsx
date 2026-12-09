@@ -1144,7 +1144,6 @@ export function App() {
               activeTab={statusTab}
               onTabChange={setStatusTab}
               projectId={activeProject.id}
-              projectName={activeProject.name}
               onOpenSettings={() => navigate('settings')}
             />
           )}

@@ -6956,3 +6956,41 @@ select {
   font-size: 13px;
   line-height: 1.6;
 }
+
+/* Persona/memory file switch: top-bar style horizontal tab strip.
+   Six files stay one row, scroll sideways on narrow screens instead
+   of squeezing labels. */
+.persona-file-tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--border, rgba(120, 120, 140, 0.25));
+  margin-bottom: 12px;
+  padding: 0 2px;
+}
+.persona-file-tabs::-webkit-scrollbar {
+  display: none;
+}
+.persona-file-tabs button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  font: inherit;
+  font-size: 14px;
+  padding: 10px 12px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.persona-file-tabs button:hover {
+  opacity: 0.9;
+}
+.persona-file-tabs button.active {
+  opacity: 1;
+  font-weight: 600;
+  border-bottom-color: var(--accent, #7c5cff);
+}

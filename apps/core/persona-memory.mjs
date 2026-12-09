@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -8,12 +8,19 @@ import { AppError } from '../server/errors.mjs';
 // Global files live in the data directory; project files live in the
 // project directory (root project = workspace root). Injection order on
 // every send: system prompt -> persona (SOUL) -> memory -> history,
-// global before project within each layer. Templates are comment-only,
-// so a fresh install injects nothing and presets no personality.
+// global before project within each layer. Global SYSTEM.md/SOUL.md are
+// seeded on first creation from the bundled defaults in ./defaults/
+// (adapted from the owner's assistant prompt + clean persona); project
+// files and MEMORY.md start as comment-only templates so nothing is
+// injected twice. Existing user files are never overwritten; a global
+// file still holding the exact pre-default comment template is upgraded
+// once, since it contains no user content.
 
-export const PERSONA_FILE_MAX_BYTES = 64 * 1024;
-export const INJECT_SECTION_MAX_CHARS = 8_000;
-export const INJECT_TOTAL_MAX_CHARS = 24_000;
+export const PERSONA_FILE_MAX_BYTES = 128 * 1024;
+// Per-kind injection caps: the bundled default system prompt is long,
+// so `system` gets room to inject whole; soul/memory stay tighter.
+export const INJECT_SECTION_MAX_CHARS = { system: 24_000, soul: 8_000, memory: 12_000 };
+export const INJECT_TOTAL_MAX_CHARS = 40_000;
 
 export const PERSONA_FILES = [
   { scope: 'global', kind: 'system', filename: 'SYSTEM.md', label: '全局系统提示词' },
@@ -24,6 +31,8 @@ export const PERSONA_FILES = [
   { scope: 'project', kind: 'memory', filename: 'MEMORY.md', label: '项目记忆' },
 ];
 
+// Comment-only templates: project files, MEMORY.md, and the pre-default
+// global files (kept verbatim so untouched installs can be upgraded).
 const TEMPLATES = {
   system: `<!-- 系统提示词：写在这里的内容会在每次发送时作为 system 注入，
      排在人设与记忆之前。留空（只有注释）则不注入。 -->
@@ -37,6 +46,25 @@ const TEMPLATES = {
      助手可用 memory_append 工具往这里追加（写入需按授权档位审批）。 -->
 `,
 };
+
+// Bundled defaults for the global SYSTEM.md / SOUL.md, shipped in
+// ./defaults/ and seeded on first creation / restore-default.
+function loadDefault(kind) {
+  try {
+    return readFileSync(
+      new URL(`./defaults/${kind === 'system' ? 'SYSTEM' : 'SOUL'}.md`, import.meta.url),
+      'utf8',
+    );
+  } catch {
+    return TEMPLATES[kind];
+  }
+}
+export const DEFAULT_PERSONA_CONTENT = { system: loadDefault('system'), soul: loadDefault('soul') };
+
+const seedContent = (scope, kind) =>
+  scope === 'global' && DEFAULT_PERSONA_CONTENT[kind]
+    ? DEFAULT_PERSONA_CONTENT[kind]
+    : TEMPLATES[kind];
 
 const failure = (status, code, message) =>
   new AppError(status, code, message, { knownFailure: true });
@@ -72,16 +100,38 @@ export class PersonaMemoryStore {
     return { spec, directory, file: path.join(directory, spec.filename) };
   }
 
-  // Create the comment-only template when absent; never overwrite.
+  // Seed when absent (global system/soul get the bundled defaults);
+  // never overwrite user content. A global system/soul file still
+  // holding the exact pre-default comment template has no user content,
+  // so it is upgraded to the default once.
   async #ensure(scope, kind, projectId) {
     const { spec, directory, file } = await this.#pathFor(scope, kind, projectId);
     await mkdir(directory, { recursive: true });
     try {
-      await writeFile(file, TEMPLATES[kind], { flag: 'wx', mode: 0o600 });
+      await writeFile(file, seedContent(scope, kind), { flag: 'wx', mode: 0o600 });
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      if (scope === 'global' && DEFAULT_PERSONA_CONTENT[kind]) {
+        const stat = await lstat(file).catch(() => null);
+        if (stat?.isFile() && !stat.isSymbolicLink() && stat.size <= PERSONA_FILE_MAX_BYTES) {
+          const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+          try {
+            const existing = await handle.readFile({ encoding: 'utf8' });
+            if (existing === TEMPLATES[kind])
+              await writeFile(file, DEFAULT_PERSONA_CONTENT[kind], { mode: 0o600 });
+          } finally {
+            await handle.close();
+          }
+        }
+      }
     }
     return { spec, file };
+  }
+
+  // Restore one file to its bundled default (global system/soul) or
+  // comment template (everything else). Explicit user action only.
+  async restoreDefault(scope, kind, projectId) {
+    return this.write(scope, kind, projectId, seedContent(scope, kind));
   }
 
   async read(scope, kind, projectId) {
@@ -90,7 +140,7 @@ export class PersonaMemoryStore {
     if (!stat.isFile() || stat.isSymbolicLink())
       throw failure(400, 'PERSONA_FILE_INVALID', `${spec.filename} 不是普通文件。`);
     if (stat.size > PERSONA_FILE_MAX_BYTES)
-      throw failure(413, 'PERSONA_FILE_TOO_LARGE', `${spec.filename} 超过 64KB 上限。`);
+      throw failure(413, 'PERSONA_FILE_TOO_LARGE', `${spec.filename} 超过 128KB 上限。`);
     const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const content = await handle.readFile({ encoding: 'utf8' });
@@ -104,6 +154,8 @@ export class PersonaMemoryStore {
         bytes: stat.size,
         updatedAt: stat.mtime.toISOString(),
         injectable: stripComments(content).length > 0,
+        hasDefault: Boolean(scope === 'global' && DEFAULT_PERSONA_CONTENT[kind]),
+        isDefault: content === seedContent(scope, kind),
       };
     } finally {
       await handle.close();
@@ -120,7 +172,7 @@ export class PersonaMemoryStore {
     if (typeof content !== 'string')
       throw failure(400, 'INVALID_PERSONA_CONTENT', 'content 应为字符串。');
     if (Buffer.byteLength(content, 'utf8') > PERSONA_FILE_MAX_BYTES)
-      throw failure(413, 'PERSONA_FILE_TOO_LARGE', '人设记忆文件上限 64KB。');
+      throw failure(413, 'PERSONA_FILE_TOO_LARGE', '人设记忆文件上限 128KB。');
     const { file } = await this.#ensure(scope, kind, projectId);
     // Refuse to write through a symlink swapped in after ensure().
     const stat = await lstat(file);
@@ -166,8 +218,9 @@ export class PersonaMemoryStore {
   /**
    * System messages to prepend to history, in contract order:
    * system prompt -> persona -> memory (global before project).
-   * Comment-only templates inject nothing. Length-capped per section
-   * and in total so a huge file cannot blow up the request.
+   * Comment-only templates inject nothing. Length-capped per kind
+   * (system gets room for the bundled default) and in total so a huge
+   * file cannot blow up the request.
    */
   async contextMessages(projectId) {
     const messages = [];
@@ -181,8 +234,9 @@ export class PersonaMemoryStore {
       }
       let body = stripComments(file.content);
       if (!body) continue;
-      if (body.length > INJECT_SECTION_MAX_CHARS)
-        body = `${body.slice(0, INJECT_SECTION_MAX_CHARS)}\n[${spec.label}过长，注入已截断]`;
+      const sectionCap = INJECT_SECTION_MAX_CHARS[spec.kind] ?? 8_000;
+      if (body.length > sectionCap)
+        body = `${body.slice(0, sectionCap)}\n[${spec.label}过长，注入已截断]`;
       if (total + body.length > INJECT_TOTAL_MAX_CHARS) {
         const room = INJECT_TOTAL_MAX_CHARS - total;
         if (room <= 0) break;

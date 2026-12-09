@@ -74,8 +74,15 @@ test('最小对话：假网关回复保存为助手消息，历史传给模型',
   );
   const second = await f.send('msg-two', '第二句');
   assert.equal(second.status, 201);
+  // Bundled default system prompt + persona inject ahead of history.
   assert.deepEqual(
-    calls[1].map((m) => m.content),
+    calls[1].map((m) => m.role),
+    ['system', 'system', 'user', 'assistant', 'user'],
+  );
+  assert.match(calls[1][0].content, /你是 M-Aigent/);
+  assert.match(calls[1][1].content, /你是宝宝/);
+  assert.deepEqual(
+    calls[1].slice(2).map((m) => m.content),
     ['你好', '回复：你好', '第二句'],
   );
   // 重放同一消息不重复调用模型

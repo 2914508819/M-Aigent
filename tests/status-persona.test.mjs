@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createApp } from '../apps/server/app.mjs';
 import { ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../apps/shared/chat-contract.mjs';
 import { PersonaMemoryStore } from '../apps/core/persona-memory.mjs';
@@ -59,26 +59,37 @@ test('状态页真实数据：任务/授权/设备来自后端，定时任务如
   assert.ok(status.permissions.toolsByKind.dsha.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '0.1.9.0');
+  assert.equal(status.device.version, '0.1.9.1');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.dsha.configured, 'boolean');
   assert.equal(status.personaFiles.length, 6);
 });
 
-test('人设记忆：模板自动建、空白不注入，写入后按系统→人设→记忆→历史注入', async (t) => {
+test('人设记忆：全局默认提示词与人设首次写入并注入，写入后按系统→人设→记忆→历史注入', async (t) => {
   const calls = [];
   const f = await fixture(t, async ({ messages }) => {
     calls.push(messages);
     return { model: 'fake/m', content: '回复' };
   });
-  // Fresh install: templates exist, comment-only, nothing injected.
+  // Fresh install: global SYSTEM/SOUL seeded from bundled defaults and
+  // injected; project files + memory stay comment-only.
   const listed = await (
     await fetch(`${f.url}/api/persona-memory?projectId=${ROOT_PROJECT_ID}`)
   ).json();
   assert.equal(listed.files.length, 6);
-  assert.ok(listed.files.every((file) => file.injectable === false));
-  assert.match(await readFile(path.join(f.dataDirectory, 'SOUL.md'), 'utf8'), /人设/);
+  const byKey = Object.fromEntries(
+    listed.files.map((file) => [`${file.scope}:${file.kind}`, file]),
+  );
+  assert.equal(byKey['global:system'].injectable, true);
+  assert.equal(byKey['global:system'].isDefault, true);
+  assert.match(byKey['global:system'].content, /你是 M-Aigent/);
+  assert.doesNotMatch(byKey['global:system'].content, /Muse|Meta/);
+  assert.equal(byKey['global:soul'].injectable, true);
+  assert.match(byKey['global:soul'].content, /你是宝宝/);
+  assert.match(byKey['global:soul'].content, /主人/);
+  for (const key of ['project:system', 'project:soul', 'global:memory', 'project:memory'])
+    assert.equal(byKey[key].injectable, false, key);
   await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages`, {
     method: 'POST',
     headers,
@@ -86,8 +97,12 @@ test('人设记忆：模板自动建、空白不注入，写入后按系统→�
   });
   assert.deepEqual(
     calls[0].map((m) => m.role),
-    ['user'],
+    ['system', 'system', 'user'],
   );
+  assert.match(calls[0][0].content, /M-Aigent/);
+  assert.match(calls[0][1].content, /宝宝/);
+  // Default system prompt injects whole, not truncated at the old cap.
+  assert.doesNotMatch(calls[0][0].content, /注入已截断/);
 
   await put(f.url, {
     scope: 'global',
@@ -167,8 +182,42 @@ test('注入长度上限：超长人设被截断且总量有界', async () => {
     await store.write('global', 'memory', ROOT_PROJECT_ID, '忆'.repeat(20_000));
     const messages = await store.contextMessages(ROOT_PROJECT_ID);
     const total = messages.reduce((sum, m) => sum + m.content.length, 0);
-    assert.ok(total < 26_000, `total ${total}`);
-    assert.match(messages[0].content, /截断/);
+    assert.ok(total <= 42_000, `total ${total}`);
+    assert.ok(messages.some((m) => /截断/.test(m.content)));
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+});
+
+test('默认不覆盖用户文件、旧注释模板升级、恢复默认', async () => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-defaults-'));
+  const projectDirectory = path.join(temporary, 'project');
+  await mkdir(projectDirectory);
+  try {
+    // Existing user content is never overwritten by seeding.
+    await writeFile(path.join(temporary, 'SOUL.md'), '我自己的人设');
+    // Untouched pre-default comment template upgrades to the default.
+    await writeFile(
+      path.join(temporary, 'SYSTEM.md'),
+      '<!-- 系统提示词：写在这里的内容会在每次发送时作为 system 注入，\n     排在人设与记忆之前。留空（只有注释）则不注入。 -->\n',
+    );
+    const store = new PersonaMemoryStore({
+      dataDirectory: temporary,
+      resolveProjectDirectory: async () => projectDirectory,
+    });
+    const soul = await store.read('global', 'soul', ROOT_PROJECT_ID);
+    assert.equal(soul.content, '我自己的人设');
+    assert.equal(soul.isDefault, false);
+    const system = await store.read('global', 'system', ROOT_PROJECT_ID);
+    assert.match(system.content, /你是 M-Aigent/);
+    assert.equal(system.isDefault, true);
+    // Restore-default brings the bundled persona back explicitly.
+    const restored = await store.restoreDefault('global', 'soul', ROOT_PROJECT_ID);
+    assert.match(restored.content, /你是宝宝/);
+    assert.equal(restored.isDefault, true);
+    // Project soul stays a comment template (no double injection).
+    const projectSoul = await store.read('project', 'soul', ROOT_PROJECT_ID);
+    assert.equal(projectSoul.injectable, false);
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }

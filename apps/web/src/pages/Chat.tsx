@@ -8,6 +8,8 @@ import {
   Folder,
   FolderPlus,
   MessageCirclePlus,
+  MoreHorizontal,
+  Square,
   Paperclip,
   Plus,
   RotateCcw,
@@ -41,6 +43,8 @@ export function ChatPage({
   connected,
   chatReady,
   sending,
+  streaming,
+  stopStreaming,
   sendMessage,
   retryMessage,
   openMigration,
@@ -60,6 +64,8 @@ export function ChatPage({
   connected: boolean;
   chatReady: boolean;
   sending: boolean;
+  streaming?: { text: string; reasoning: string };
+  stopStreaming?: () => void;
   sendMessage: (
     project: Project,
     conversation: Conversation,
@@ -77,6 +83,7 @@ export function ChatPage({
   openStatus: () => void;
 }) {
   const [draft, setDraft] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
   const [attachments, setAttachments] = useState<string[]>([]);
   // Model selection comes straight from Magpie's service interface
   // (/v1/models via the gateway client); the choice persists locally.
@@ -123,7 +130,7 @@ export function ChatPage({
   }, [conversation.id]);
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [conversation.messages.length]);
+  }, [conversation.messages.length, streaming?.text]);
 
   const realProjects = projects.filter((item) => item.kind === 'project');
   const isRoot = project.kind === 'root';
@@ -170,84 +177,120 @@ export function ChatPage({
         <div className="conversation-header">
           <div className="conversation-header-main">
             <span className={`project-icon folder-${project.color}`}>
-              <Folder size={18} />
+              <Folder size={16} />
             </span>
             <div className="conversation-header-titles">
-              <h2>{project.name}</h2>
-              <span className="conversation-directory" title={project.directory}>
-                {`${conversation.title} · ${project.directory}`}
-              </span>
+              <h2>
+                {isRoot ? '默认对话' : project.name}
+                <span className="conversation-header-sep">·</span>
+                <span className="conversation-header-chat">{conversation.title}</span>
+              </h2>
             </div>
           </div>
           <div className="conversation-header-actions">
-            <label className="project-switcher" title="切换项目">
-              <Folder size={13} />
-              <select
-                aria-label="切换项目"
-                value={project.id}
-                onChange={(event) => {
-                  const next = projects.find((item) => item.id === event.target.value);
-                  if (next) selectProject(next);
-                }}
-              >
-                {projects
-                  .filter((item) => item.kind === 'root')
-                  .map((item) => (
-                    <option key={item.id} value={item.id}>
-                      默认对话
-                    </option>
-                  ))}
-                {realProjects.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                  </option>
-                ))}
-                {!isRoot && !realProjects.some((item) => item.id === project.id) && (
-                  <option value={project.id}>{project.name}</option>
-                )}
-              </select>
-              <ChevronDown size={12} />
-            </label>
-            {project.conversations.length > 1 && (
-              <label className="project-switcher" title="切换对话">
-                <select
-                  aria-label="切换对话"
-                  value={conversation.id}
-                  onChange={(event) => selectConversation(event.target.value)}
-                >
-                  {project.conversations.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.title}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown size={12} />
-              </label>
-            )}
             {(isProject || isRoot) && (
               <IconButton icon={MessageCirclePlus} label="新建会话" onClick={newConversation} />
             )}
-            {isRoot && realProjects.length > 0 && (
-              <button type="button" className="header-text-button" onClick={openContinue}>
-                选择已有项目
-              </button>
-            )}
-            <IconButton icon={FolderPlus} label="创建新项目" onClick={openNewProject} />
-            {isProject && (
+            <div className="chat-menu-wrap">
               <IconButton
-                icon={Star}
-                className={project.favorite ? 'is-favorite' : ''}
-                label={project.favorite ? '取消收藏项目' : '收藏项目'}
-                onClick={() =>
-                  update((current) => ({
-                    ...current,
-                    projects: current.projects.map((item) =>
-                      item.id === project.id ? { ...item, favorite: !item.favorite } : item,
-                    ),
-                  }))
-                }
+                icon={MoreHorizontal}
+                label="对话菜单"
+                onClick={() => setMenuOpen((open) => !open)}
               />
-            )}
+              {menuOpen && (
+                <div className="chat-menu" role="menu" aria-label="对话菜单">
+                  <label className="chat-menu-row">
+                    <span>项目</span>
+                    <select
+                      aria-label="切换项目"
+                      value={project.id}
+                      onChange={(event) => {
+                        const next = projects.find((item) => item.id === event.target.value);
+                        if (next) selectProject(next);
+                        setMenuOpen(false);
+                      }}
+                    >
+                      {projects
+                        .filter((item) => item.kind === 'root')
+                        .map((item) => (
+                          <option key={item.id} value={item.id}>
+                            默认对话
+                          </option>
+                        ))}
+                      {realProjects.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                      {!isRoot && !realProjects.some((item) => item.id === project.id) && (
+                        <option value={project.id}>{project.name}</option>
+                      )}
+                    </select>
+                  </label>
+                  {project.conversations.length > 1 && (
+                    <label className="chat-menu-row">
+                      <span>对话</span>
+                      <select
+                        aria-label="切换对话"
+                        value={conversation.id}
+                        onChange={(event) => {
+                          selectConversation(event.target.value);
+                          setMenuOpen(false);
+                        }}
+                      >
+                        {project.conversations.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.title}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  {isRoot && realProjects.length > 0 && (
+                    <button
+                      type="button"
+                      className="chat-menu-item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        openContinue();
+                      }}
+                    >
+                      选择已有项目
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="chat-menu-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      openNewProject();
+                    }}
+                  >
+                    <FolderPlus size={14} /> 创建新项目
+                  </button>
+                  {isProject && (
+                    <button
+                      type="button"
+                      className="chat-menu-item"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        update((current) => ({
+                          ...current,
+                          projects: current.projects.map((item) =>
+                            item.id === project.id ? { ...item, favorite: !item.favorite } : item,
+                          ),
+                        }));
+                      }}
+                    >
+                      <Star size={14} /> {project.favorite ? '取消收藏项目' : '收藏项目'}
+                    </button>
+                  )}
+                  <div className="chat-menu-note" title={project.directory}>
+                    {project.directory}
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
         <div className="conversation-body has-messages">
@@ -365,6 +408,26 @@ export function ChatPage({
                 </article>
               );
             })}
+            {sending && (
+              <article className="message message-assistant message-streaming" aria-live="polite">
+                <span className="message-avatar assistant-avatar" aria-hidden="true">
+                  <Sparkles size={15} />
+                </span>
+                <div className="message-content">
+                  <div className="message-author">
+                    M·Aigent
+                    <span className="streaming-status">
+                      正在回复
+                      <span className="streaming-dots" aria-hidden="true" />
+                    </span>
+                  </div>
+                  {streaming?.reasoning ? (
+                    <p className="streaming-reasoning">{streaming.reasoning}</p>
+                  ) : null}
+                  {streaming?.text ? <p>{streaming.text}</p> : null}
+                </div>
+              </article>
+            )}
             <div ref={messageEnd} />
           </div>
         </div>
@@ -461,14 +524,25 @@ export function ChatPage({
                   </label>
                 )}
               </div>
-              <button
-                type="submit"
-                className="send-button"
-                disabled={!writable || sending || (!draft.trim() && attachments.length === 0)}
-                aria-label="发送消息"
-              >
-                <ArrowUp size={19} strokeWidth={2} />
-              </button>
+              {sending ? (
+                <button
+                  type="button"
+                  className="send-button stop-button"
+                  aria-label="停止生成"
+                  onClick={() => stopStreaming?.()}
+                >
+                  <Square size={15} strokeWidth={2} />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="send-button"
+                  disabled={!writable || (!draft.trim() && attachments.length === 0)}
+                  aria-label="发送消息"
+                >
+                  <ArrowUp size={19} strokeWidth={2} />
+                </button>
+              )}
             </div>
           </form>
           <div className="composer-footnote">

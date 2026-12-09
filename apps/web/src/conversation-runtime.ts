@@ -254,3 +254,124 @@ export function mergeConversations(
       )?.id ?? activeProject.conversations[0].id);
   return { ...state, projects, activeProjectId: activeProject.id, activeConversationId };
 }
+
+export interface StreamHandlers {
+  onDelta?: (text: string) => void;
+  onReasoning?: (text: string) => void;
+  signal?: AbortSignal;
+}
+
+/** SSE streaming send. Idle timeout resets on every event/heartbeat, so
+ * a reply that keeps streaming never looks like "no response". */
+export async function appendMessageStream(
+  conversationId: string,
+  input: MessageInput,
+  handlers: StreamHandlers = {},
+): Promise<{ conversation: ServerConversation; modelError?: ModelError; stopped?: boolean }> {
+  const controller = new AbortController();
+  const idleMs = 90_000;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const onAbort = () => controller.abort();
+  if (handlers.signal?.aborted) controller.abort();
+  else handlers.signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    armIdle();
+    let response: Response;
+    try {
+      response = await fetch(
+        `/api/conversations/${encodeURIComponent(conversationId)}/messages/stream`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(input),
+          signal: controller.signal,
+          cache: 'no-store',
+        },
+      );
+    } catch (error) {
+      if (timedOut)
+        throw new ApiError(
+          `模型流式请求超时：${idleMs / 1000} 秒无增量，请重试。`,
+          504,
+          'STREAM_IDLE_TIMEOUT',
+        );
+      if (handlers.signal?.aborted) throw new ApiError('已停止生成。', 499, 'MODEL_STREAM_STOPPED');
+      throw new ApiError(
+        'Node.js 服务连接中断，请重新连接并核对结果；本地缓存与待发送消息已保留。',
+      );
+    }
+    if (!response.ok || !response.body) {
+      let result: any = null;
+      try {
+        result = await response.json();
+      } catch {}
+      throw new ApiError(result?.error || '消息发送失败。', response.status, result?.code ?? '');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let final: any = null;
+    const handle = (raw: string) => {
+      const event = /^event:\s*(.+)$/m.exec(raw)?.[1]?.trim();
+      const data = raw
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n');
+      if (!event || !data) return;
+      let parsed: any;
+      try {
+        parsed = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
+      else if (event === 'reasoning') handlers.onReasoning?.(parsed.text ?? '');
+      else if (event === 'done' || event === 'error') final = parsed;
+    };
+    for (;;) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        if (timedOut)
+          throw new ApiError(
+            `模型流式请求超时：${idleMs / 1000} 秒无增量，请重试。`,
+            504,
+            'STREAM_IDLE_TIMEOUT',
+          );
+        if (handlers.signal?.aborted)
+          throw new ApiError('已停止生成。', 499, 'MODEL_STREAM_STOPPED');
+        throw new ApiError('流式响应中断，请核对并重试。', 502, 'STREAM_INTERRUPTED');
+      }
+      if (chunk.done) break;
+      armIdle();
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let boundary: number;
+      while ((boundary = buffer.search(/\r?\n\r?\n/)) >= 0) {
+        const raw = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary).replace(/^\r?\n\r?\n/, '');
+        handle(raw);
+      }
+    }
+    if (buffer.trim()) handle(buffer);
+    if (!final?.conversation)
+      throw new ApiError('流式响应中断，未收到最终结果，请核对并重试。', 502, 'STREAM_INTERRUPTED');
+    return {
+      conversation: conversationResult(final),
+      modelError: final.modelError,
+      stopped: final.stopped,
+    };
+  } finally {
+    clearTimeout(idleTimer);
+    handlers.signal?.removeEventListener('abort', onAbort);
+  }
+}

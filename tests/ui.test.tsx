@@ -340,7 +340,7 @@ globalThis.fetch = async (input, options) => {
     serverConversations.set(conversation.id, conversation);
     return json({ conversation, replayed: false }, 201);
   }
-  const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages$/);
+  const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages(?:\/stream)?$/);
   if (messagePath && method === 'POST') {
     const conversationId = decodeURIComponent(messagePath[1]);
     const body = JSON.parse(String(options?.body));
@@ -400,21 +400,33 @@ globalThis.fetch = async (input, options) => {
       throw new TypeError('message response lost');
     }
     if (deferredMessageResponse) await deferredMessageResponse.promise;
-    return json(
-      {
-        conversation,
-        replayed,
-        ...(failModelReply && !replayed
-          ? {
-              modelError: {
-                code: 'DIRECT_UPSTREAM_FAILED',
-                message: '直连模型请求失败（HTTP 400）：Upstream request failed',
-              },
-            }
-          : {}),
-      },
-      replayed ? 200 : 201,
-    );
+    const finalPayload = {
+      conversation,
+      replayed,
+      ...(failModelReply && !replayed
+        ? {
+            modelError: {
+              code: 'DIRECT_UPSTREAM_FAILED',
+              message: '直连模型请求失败（HTTP 400）：Upstream request failed',
+            },
+          }
+        : {}),
+    };
+    if (path.endsWith('/messages/stream')) {
+      const assistant = conversation.messages.at(-1);
+      const events = [
+        `event: saved\ndata: ${JSON.stringify({ conversation, replayed })}\n\n`,
+        ...(assistant?.role === 'assistant' && assistant.kind !== 'receipt' && !failModelReply
+          ? [`event: delta\ndata: ${JSON.stringify({ text: assistant.text })}\n\n`]
+          : []),
+        `event: ${failModelReply && !replayed ? 'error' : 'done'}\ndata: ${JSON.stringify(finalPayload)}\n\n`,
+      ];
+      return new Response(events.join(''), {
+        status: replayed ? 200 : 201,
+        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      });
+    }
+    return json(finalPayload, replayed ? 200 : 201);
   }
   const conversationPath = path.match(/^\/api\/conversations\/([^/]+)$/);
   if (conversationPath && method === 'GET') {
@@ -809,11 +821,13 @@ test('继续推进弹窗展示目录，选择项目恢复已有对话而不另�
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '接上这段记录');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitForSaved('接上这段记录');
+  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
   await user.selectOptions(
     screen.getByRole('combobox', { name: '切换项目', exact: true }),
     ROOT_PROJECT,
   );
   await waitFor(() => assert.equal(state().activeProjectId, ROOT_PROJECT));
+  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
   await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
   const dialog = screen.getByRole('dialog');
   assert.ok(within(dialog).getByText('当前项目目录'));
@@ -840,6 +854,7 @@ test('目录缺失会在继续前核对并阻止切换，不悄悄重建目录',
     directoryStatus: 'ready',
   });
   const user = await start();
+  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
   await user.click(screen.getByRole('button', { name: '选择已有项目', exact: true }));
   await user.click(screen.getByRole('radio', { name: /待检查目录/ }));
   serverProjects[0].directoryStatus = 'missing';
@@ -1126,6 +1141,7 @@ test('旧对话仅在明确确认后迁移，示例与未登记项目映射 root
   assert.equal(JSON.parse(localStorage.getItem(LEGACY_KEY)!).original, original);
   await navigate(user, /^对话/);
   await user.click(screen.getByRole('button', { name: '默认对话', exact: true }));
+  await user.click(screen.getByRole('button', { name: '对话菜单', exact: true }));
   await user.selectOptions(
     screen.getByRole('combobox', { name: '切换对话', exact: true }),
     sample.id,
@@ -1471,6 +1487,24 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   await start();
   const restored = await screen.findByRole('combobox', { name: '选择模型', exact: true });
   assert.equal((restored as HTMLSelectElement).value, 'fake/fake-model-2');
+});
+
+test('切模型后发送不丢会话，流式回复落库', async () => {
+  const user = await start();
+  const picker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第一句');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('第一句');
+  const conversationId = state().activeConversationId;
+  await user.selectOptions(picker, 'fake/fake-model-2');
+  assert.equal(state().activeConversationId, conversationId);
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '切模型后第二句');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitForSaved('切模型后第二句');
+  assert.equal(state().activeConversationId, conversationId);
+  assert.equal(screen.queryByText(/未找到该会话/), null);
+  assert.equal(messagePosts.at(-1).model, 'fake/fake-model-2');
+  assert.equal(messagePosts.at(-1).conversationId, conversationId);
 });
 
 test('设置关于区显示版本，检查更新给出非 git 提示', async () => {

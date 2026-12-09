@@ -546,6 +546,125 @@ export async function createApp(options = {}) {
             );
             sendJson(response, result.replayed ? 200 : 201, result);
           }
+        } else if (/^\/api\/conversations\/[^/]+\/messages\/stream$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const id = pathname.split('/')[3];
+          const payload = await readJson(request, bodyLimit);
+          request.setTimeout(0);
+          response.setTimeout(0);
+          const saved = await chatStore.appendUserMessage(id, payload);
+          const messages = saved.conversation.messages;
+          const userIndex = messages.findIndex((message) => message.id === payload.id);
+          const alreadyAnswered =
+            userIndex >= 0 &&
+            messages.slice(userIndex + 1).some((message) => message.role === 'assistant');
+          response.writeHead(saved.replayed || alreadyAnswered ? 200 : 201, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          const sendEvent = (event, data) => {
+            if (!response.destroyed && !response.writableEnded)
+              response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          };
+          sendEvent('saved', { conversation: saved.conversation, replayed: saved.replayed });
+          if (alreadyAnswered || typeof modelGateway.chat !== 'function') {
+            sendEvent('done', { conversation: saved.conversation, replayed: true });
+            response.end();
+          } else {
+            const history = messages
+              .filter(
+                (message) =>
+                  message.kind !== 'receipt' &&
+                  message.status !== 'failed' &&
+                  typeof message.text === 'string' &&
+                  message.text.trim(),
+              )
+              .slice(-20)
+              .map((message) => ({
+                role: message.role,
+                content:
+                  message.attachments?.length && message.role === 'user'
+                    ? `${message.text}\n[附件名称：${message.attachments.join('、')}]`
+                    : message.text,
+              }));
+            const controller = new AbortController();
+            let partial = '';
+            let finished = false;
+            const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 10_000);
+            response.on('close', () => {
+              if (!finished) controller.abort();
+            });
+            try {
+              const selectedModel =
+                typeof payload.model === 'string' && payload.model
+                  ? payload.model
+                  : process.env.MAIGENT_MODEL;
+              const chatInput = {
+                ...(selectedModel ? { model: selectedModel } : {}),
+                messages: history,
+              };
+              const reply =
+                typeof modelGateway.chatStream === 'function'
+                  ? await modelGateway.chatStream(chatInput, {
+                      signal: controller.signal,
+                      onDelta: (text) => {
+                        partial += text;
+                        sendEvent('delta', { text });
+                      },
+                      onReasoning: (text) => sendEvent('reasoning', { text }),
+                    })
+                  : await modelGateway.chat(chatInput).then((result) => {
+                      partial = result.content;
+                      sendEvent('delta', { text: result.content });
+                      return result;
+                    });
+              finished = true;
+              const result = await chatStore.appendAssistantMessage(id, { text: reply.content });
+              sendEvent('done', {
+                conversation: result.conversation,
+                replayed: saved.replayed,
+                model: reply.model,
+              });
+            } catch (error) {
+              finished = true;
+              const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
+              const modelError = {
+                code: stopped
+                  ? 'MODEL_STREAM_STOPPED'
+                  : typeof error?.code === 'string'
+                    ? error.code
+                    : 'MODEL_CALL_FAILED',
+                message: stopped
+                  ? '已停止生成。'
+                  : typeof error?.message === 'string' && error.message
+                    ? error.message.slice(0, 500)
+                    : '模型调用失败。',
+              };
+              try {
+                const result = await chatStore.appendAssistantMessage(id, {
+                  text:
+                    stopped && partial.trim()
+                      ? `${partial}\n\n[已停止生成]`
+                      : `模型调用失败（${modelError.code}）：${modelError.message}`,
+                  status: stopped && partial.trim() ? 'completed' : 'failed',
+                });
+                sendEvent(stopped && partial.trim() ? 'done' : 'error', {
+                  conversation: result.conversation,
+                  replayed: saved.replayed,
+                  modelError,
+                  stopped,
+                });
+              } catch {
+                sendEvent('error', { modelError, stopped });
+              }
+            } finally {
+              clearInterval(heartbeat);
+              if (!response.destroyed && !response.writableEnded) response.end();
+            }
+          }
         } else if (/^\/api\/conversations\/[^/]+\/messages$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);

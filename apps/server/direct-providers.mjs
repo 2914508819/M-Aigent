@@ -17,6 +17,9 @@ import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
 const FILE_NAME = 'direct-providers.json';
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const TIMEOUT_MS = 120_000;
+// Streaming: no total cap while deltas keep arriving; only a long
+// silence (no chunk at all) is a timeout.
+export const STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 const failure = (status, code, message) => new AppError(status, code, message);
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -171,11 +174,7 @@ function upstreamError(status, parsed, key) {
   );
 }
 
-/**
- * Direct chat against one stored provider entry.
- * Returns { model, content, usage } like the gateway chat path.
- */
-export async function directChat(entry, modelName, messages, env = process.env) {
+function directRequest(entry, modelName, messages, stream) {
   const useResponses = typeof entry.responses === 'string' && entry.responses;
   const base = useResponses ? entry.responses : entry.chat;
   if (!base || !entry.key) {
@@ -193,24 +192,12 @@ export async function directChat(entry, modelName, messages, env = process.env) 
   }
   headers.Authorization = `Bearer ${entry.key}`;
   const payload = useResponses
-    ? { model: modelName, input: mergedInput(messages) }
-    : { model: modelName, messages: mergedInput(messages), stream: false };
-  let result;
-  try {
-    result = await postJson(url, headers, payload, env);
-  } catch (error) {
-    if (error instanceof AppError) throw error;
-    const detail = sanitizeUpstreamMessage(error?.message ?? String(error));
-    throw failure(502, 'DIRECT_UPSTREAM_FAILED', `直连模型请求失败${detail ? `：${detail}` : ''}`);
-  }
-  let parsed = null;
-  try {
-    parsed = JSON.parse(result.text);
-  } catch {
-    // handled below as invalid/empty
-  }
-  if (result.status < 200 || result.status >= 300)
-    throw upstreamError(result.status, parsed, entry.key);
+    ? { model: modelName, input: mergedInput(messages), ...(stream ? { stream: true } : {}) }
+    : { model: modelName, messages: mergedInput(messages), stream: !!stream };
+  return { useResponses, url, headers, payload };
+}
+
+function parsedReply(parsed, useResponses, modelName) {
   if (!record(parsed)) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
   let content = null;
   if (useResponses) {
@@ -232,6 +219,197 @@ export async function directChat(entry, modelName, messages, env = process.env) 
   const number = (value) => (Number.isFinite(value) ? value : null);
   return {
     model: typeof parsed.model === 'string' ? parsed.model : modelName,
+    content: content.slice(0, 100_000),
+    usage: usage
+      ? {
+          promptTokens: number(usage.input_tokens ?? usage.prompt_tokens),
+          completionTokens: number(usage.output_tokens ?? usage.completion_tokens),
+          totalTokens: number(usage.total_tokens),
+        }
+      : null,
+  };
+}
+
+/**
+ * Direct chat against one stored provider entry.
+ * Returns { model, content, usage } like the gateway chat path.
+ */
+export async function directChat(entry, modelName, messages, env = process.env) {
+  const { useResponses, url, headers, payload } = directRequest(entry, modelName, messages, false);
+  let result;
+  try {
+    result = await postJson(url, headers, payload, env);
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    const detail = sanitizeUpstreamMessage(error?.message ?? String(error));
+    throw failure(502, 'DIRECT_UPSTREAM_FAILED', `直连模型请求失败${detail ? `：${detail}` : ''}`);
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(result.text);
+  } catch {
+    // handled below as invalid/empty
+  }
+  if (result.status < 200 || result.status >= 300)
+    throw upstreamError(result.status, parsed, entry.key);
+  return parsedReply(parsed, useResponses, modelName);
+}
+
+/**
+ * Streaming direct chat. onDelta(text) / onReasoning(text) fire per
+ * increment; reasoning is kept apart from the answer text. Idle timeout
+ * resets on every upstream chunk, so a long reply that keeps streaming
+ * never times out. Providers that answer plain JSON instead of SSE fall
+ * back to a single delta. Abort via options.signal (stop generation).
+ */
+export async function directChatStream(entry, modelName, messages, options = {}) {
+  const { onDelta = () => {}, onReasoning = () => {}, signal, idleTimeoutMs } = options;
+  const idleMs = idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+  const { useResponses, url, headers, payload } = directRequest(entry, modelName, messages, true);
+  const controller = new AbortController();
+  let idleTimer = null;
+  let timedOut = false;
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, idleMs);
+  };
+  const onAbort = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+  let content = '';
+  let model = modelName;
+  let usage = null;
+  const emit = (text) => {
+    if (typeof text !== 'string' || !text) return;
+    content += text;
+    onDelta(text);
+  };
+  try {
+    armIdle();
+    let response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (timedOut)
+        throw failure(
+          504,
+          'DIRECT_UPSTREAM_TIMEOUT',
+          `直连模型流式请求超时：${Math.round(idleMs / 1000)} 秒无增量。`,
+        );
+      if (signal?.aborted || error?.name === 'AbortError')
+        throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+      const detail = sanitizeUpstreamMessage(error?.message ?? String(error));
+      throw failure(
+        502,
+        'DIRECT_UPSTREAM_FAILED',
+        `直连模型请求失败${detail ? `：${detail}` : ''}`,
+      );
+    }
+    armIdle();
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!response.ok || !contentType.includes('text/event-stream') || !response.body) {
+      const text = await response.text().catch(() => '');
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {}
+      if (!response.ok) throw upstreamError(response.status, parsed, entry.key);
+      // No streaming support upstream: plain JSON reply as one delta.
+      const reply = parsedReply(parsed, useResponses, modelName);
+      emit(reply.content);
+      return reply;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let size = 0;
+    const handleEvent = (raw) => {
+      const data = raw
+        .split(/\r?\n/u)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n');
+      if (!data || data === '[DONE]') return;
+      let event;
+      try {
+        event = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (useResponses) {
+        if (event.type === 'response.output_text.delta') emit(event.delta);
+        else if (
+          event.type === 'response.reasoning_summary_text.delta' ||
+          event.type === 'response.reasoning_text.delta'
+        )
+          onReasoning(event.delta ?? '');
+        else if (event.type === 'response.completed' && record(event.response)) {
+          if (typeof event.response.model === 'string') model = event.response.model;
+          if (record(event.response.usage)) usage = event.response.usage;
+          if (!content) {
+            try {
+              emit(parsedReply(event.response, true, modelName).content);
+            } catch {}
+          }
+        } else if (event.type === 'response.failed' || event.type === 'error') {
+          const err = event.response?.error ?? event.error ?? event;
+          throw upstreamError(502, { error: err }, entry.key);
+        }
+      } else {
+        const choice = event.choices?.[0];
+        if (typeof event.model === 'string') model = event.model;
+        if (record(event.usage)) usage = event.usage;
+        const delta = choice?.delta ?? choice?.message ?? {};
+        if (typeof delta.reasoning_content === 'string') onReasoning(delta.reasoning_content);
+        if (typeof delta.content === 'string') emit(delta.content);
+        if (event.error) throw upstreamError(502, event, entry.key);
+      }
+    };
+    for (;;) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (timedOut)
+          throw failure(
+            504,
+            'DIRECT_UPSTREAM_TIMEOUT',
+            `直连模型流式请求超时：${Math.round(idleMs / 1000)} 秒无增量。`,
+          );
+        if (signal?.aborted || error?.name === 'AbortError')
+          throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+        throw failure(502, 'DIRECT_STREAM_INTERRUPTED', '直连模型流式响应中断，请重试。');
+      }
+      if (chunk.done) break;
+      armIdle();
+      size += chunk.value.byteLength;
+      if (size > MAX_RESPONSE_BYTES)
+        throw failure(502, 'DIRECT_RESPONSE_TOO_LARGE', '直连模型响应过大。');
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.search(/\r?\n\r?\n/u)) >= 0) {
+        const raw = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary).replace(/^\r?\n\r?\n/u, '');
+        handleEvent(raw);
+      }
+    }
+    if (buffer.trim()) handleEvent(buffer);
+  } finally {
+    clearTimeout(idleTimer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+  if (!content.trim()) throw failure(502, 'MODEL_EMPTY_RESPONSE', '模型返回了空回复。');
+  const number = (value) => (Number.isFinite(value) ? value : null);
+  return {
+    model,
     content: content.slice(0, 100_000),
     usage: usage
       ? {

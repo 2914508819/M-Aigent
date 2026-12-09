@@ -504,6 +504,8 @@ export function App() {
                 (message) => message.conversationId === activeConversation.id,
               )}
               sendMessage={chats.send}
+              streaming={chats.streaming[activeConversation.id]}
+              stopStreaming={() => chats.stopStreaming(activeConversation.id)}
               retryMessage={chats.retry}
               openMigration={() => navigate('settings')}
               openNewProject={openNewProject}

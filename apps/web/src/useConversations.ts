@@ -4,7 +4,7 @@ import { ROOT_PROJECT_ID, uid } from './domain/project';
 import { ROOT_CONVERSATION_ID } from '../../shared/chat-contract.mjs';
 import { ApiError, type WorkspaceSnapshot } from './runtime';
 import {
-  appendMessage,
+  appendMessageStream,
   buildLegacyImport,
   createConversation,
   getConversation,
@@ -80,6 +80,10 @@ export function useConversations({
   const [createBusy, setCreateBusy] = useState(false);
   const [migrationBusy, setMigrationBusy] = useState(false);
   const inflight = useRef(new Set<string>());
+  const streamControllers = useRef(new Map<string, AbortController>());
+  const [streaming, setStreaming] = useState<Record<string, { text: string; reasoning: string }>>(
+    {},
+  );
   const creating = useRef(false);
   const migrating = useRef(false);
   const alive = useRef(true);
@@ -259,9 +263,25 @@ export function useConversations({
     async (pending: PendingMessage) => {
       if (inflight.current.has(pending.id)) return;
       inflight.current.add(pending.id);
+      const controller = new AbortController();
+      streamControllers.current.set(pending.id, controller);
+      if (alive.current)
+        setStreaming((current) => ({
+          ...current,
+          [pending.conversationId]: { text: '', reasoning: '' },
+        }));
       try {
         // A timeout/connection loss is not evidence of a failed write. Inspect first.
-        const observed = await getConversation(pending.conversationId);
+        // A stale local conversation id (e.g. after switching model/project
+        // against an older cache) is recreated in its project and retried
+        // once instead of surfacing 未找到该会话.
+        let observed;
+        try {
+          observed = await getConversation(pending.conversationId);
+        } catch (failure) {
+          if (!(failure instanceof ApiError) || failure.status !== 404) throw failure;
+          observed = await createConversation(pending.conversationId, pending.projectId);
+        }
         const found = observed.messages.find((message) => message.id === pending.id);
         if (found) {
           if (!pendingMatches(found, pending))
@@ -273,24 +293,66 @@ export function useConversations({
           apply([observed]);
           return;
         }
-        const result = await appendMessage(pending.conversationId, {
-          id: pending.id,
-          text: pending.text,
-          ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
-          ...(pending.model ? { model: pending.model } : {}),
-        });
+        const result = await appendMessageStream(
+          pending.conversationId,
+          {
+            id: pending.id,
+            text: pending.text,
+            ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
+            ...(pending.model ? { model: pending.model } : {}),
+          },
+          {
+            signal: controller.signal,
+            onDelta: (text) => {
+              if (!alive.current) return;
+              setStreaming((current) => ({
+                ...current,
+                [pending.conversationId]: {
+                  text: (current[pending.conversationId]?.text ?? '') + text,
+                  reasoning: current[pending.conversationId]?.reasoning ?? '',
+                },
+              }));
+            },
+            onReasoning: (text) => {
+              if (!alive.current) return;
+              setStreaming((current) => ({
+                ...current,
+                [pending.conversationId]: {
+                  text: current[pending.conversationId]?.text ?? '',
+                  reasoning: (current[pending.conversationId]?.reasoning ?? '') + text,
+                },
+              }));
+            },
+          },
+        );
         apply([result.conversation]);
-        if (result.modelError && alive.current)
+        if (result.modelError && !result.stopped && alive.current)
           context.current.notify(`模型调用失败：${result.modelError.message}`);
       } catch (failure) {
+        const stopped =
+          controller.signal.aborted ||
+          (failure instanceof ApiError && failure.code === 'MODEL_STREAM_STOPPED');
+        if (stopped) {
+          // The server saves the partial reply on disconnect; pull it in
+          // instead of leaving a failed outbox entry behind.
+          try {
+            const observed = await getConversation(pending.conversationId);
+            if (observed.messages.some((message) => message.role === 'assistant')) {
+              apply([observed]);
+              if (alive.current) context.current.notify('已停止生成。');
+              return;
+            }
+          } catch {}
+        }
         const unknown =
-          !(failure instanceof ApiError) || failure.status === 0 || failure.status >= 500;
+          !stopped &&
+          (!(failure instanceof ApiError) || failure.status === 0 || failure.status >= 500);
         const items = outboxRef.current.map((item) =>
           item.id === pending.id
             ? {
                 ...item,
                 status: 'failed' as const,
-                error: (failure as Error).message,
+                error: stopped ? '已停止生成。' : (failure as Error).message,
                 outcomeUnknown: unknown,
               }
             : item,
@@ -303,17 +365,32 @@ export function useConversations({
         if (alive.current) {
           update((current) => mergeConversations(current, [], items));
           context.current.notify(
-            unknown
-              ? '发送结果待核对，原消息已保留；请使用核对并重试。'
-              : '发送失败，原消息已保留，可核对并重试。',
+            stopped
+              ? '已停止生成。'
+              : unknown
+                ? '发送结果待核对，原消息已保留；请使用核对并重试。'
+                : '发送失败，原消息已保留，可核对并重试。',
           );
         }
       } finally {
         inflight.current.delete(pending.id);
+        streamControllers.current.delete(pending.id);
+        if (alive.current)
+          setStreaming((current) => {
+            const next = { ...current };
+            delete next[pending.conversationId];
+            return next;
+          });
       }
     },
     [apply, remember, update],
   );
+
+  const stopStreaming = useCallback((conversationId: string) => {
+    for (const pending of outboxRef.current)
+      if (pending.conversationId === conversationId)
+        streamControllers.current.get(pending.id)?.abort();
+  }, []);
 
   const send = useCallback(
     async (
@@ -436,6 +513,8 @@ export function useConversations({
     createInProject,
     send,
     retry,
+    streaming,
+    stopStreaming,
     migrate,
     legacyCount,
     migrationComplete: !!runtime && legacyArchive?.completedRoot === runtime.rootDirectory,

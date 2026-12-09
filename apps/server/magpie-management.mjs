@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { AppError } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
-import { DirectProviderStore, directChat } from './direct-providers.mjs';
+import { DirectProviderStore, directChat, directChatStream } from './direct-providers.mjs';
 
 const MAX_ITEMS = 5_000;
 const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/u;
@@ -914,7 +914,7 @@ export class EmbeddedMagpieManagement {
     return entry ? { entry, modelName: entry.models[0] } : null;
   }
 
-  async chat(value = {}) {
+  #chatInput(value) {
     inputObject(value, ['model', 'messages']);
     const messages = array(value.messages, { max: 50 }).map((message) => {
       inputObject(message, ['role', 'content']);
@@ -930,6 +930,33 @@ export class EmbeddedMagpieManagement {
       return { role, content };
     });
     if (!messages.length || messages.at(-1).role !== 'user') throw invalidInput();
+    const model = value.model === undefined || value.model === '' ? null : modelID(value.model);
+    return { messages, model };
+  }
+
+  async chatStream(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
+    const { messages, model } = this.#chatInput(value);
+    const direct = await this.#directTarget(model);
+    if (direct) {
+      if (direct.entry.off)
+        throw failure(409, 'MODEL_NOT_CONFIGURED', '该供应商已停用，请在路由页启用后重试。');
+      const reply = await directChatStream(direct.entry, direct.modelName, messages, {
+        onDelta,
+        onReasoning,
+        signal,
+      });
+      return { ...reply, model: `${direct.entry.id}/${direct.modelName}` };
+    }
+    // Gateway fallback has no increment channel here: one delta at the
+    // end, while the app layer heartbeats so the UI shows 正在回复.
+    const reply = await this.chat(value);
+    if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+    onDelta(reply.content);
+    return reply;
+  }
+
+  async chat(value = {}) {
+    const { messages } = this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
     // straight to it. Only providers saved since direct config existed

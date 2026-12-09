@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Copy,
   FileText,
   Folder,
   Gauge,
@@ -90,6 +91,53 @@ export function formatFileSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, '')} MB`;
 }
 const formatCount = (value: number) => Math.round(value).toLocaleString('en-US');
+
+/** Copy one message's text; clipboard API with a textarea fallback for
+ * non-secure contexts (plain http on the phone). */
+function CopyMessageButton({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  if (!text) return null;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  }
+  return (
+    <button type="button" className="message-copy" aria-label={label} onClick={() => void copy()}>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? '已复制' : '复制'}
+    </button>
+  );
+}
+
+/** One-line output data under an assistant reply: model, duration and
+ * token usage when the upstream reported them, tool steps, and a text
+ * estimate only when no usage was reported. */
+function messageStatsLine(message: ChatMessage, estimateTokens: (text: string) => number) {
+  const stats = message.stats;
+  const parts: string[] = [];
+  if (stats?.model) parts.push(stats.model);
+  if (stats?.durationMs != null) parts.push(`耗时 ${formatDurationMs(stats.durationMs)}`);
+  if (stats?.promptTokens != null || stats?.completionTokens != null)
+    parts.push(
+      `输入 ${formatCount(stats.promptTokens ?? 0)} · 输出 ${formatCount(stats.completionTokens ?? 0)} tok`,
+    );
+  else if (stats?.totalTokens != null) parts.push(`${formatCount(stats.totalTokens)} tok`);
+  else if (message.text) parts.push(`约 ${formatCount(estimateTokens(message.text))} tok`);
+  if (stats?.cachedTokens) parts.push(`缓存 ${formatCount(stats.cachedTokens)} tok`);
+  const toolCount = message.toolSteps?.length ?? 0;
+  if (toolCount) parts.push(`工具 ${toolCount} 步`);
+  return parts.join(' · ');
+}
 
 export interface DisplayToolStep {
   name: string;
@@ -578,7 +626,6 @@ export function ChatPage({
     return () => media.removeEventListener?.('change', onChange);
   }, []);
   const enterSends = enterBehavior === 'send' || (enterBehavior === 'auto' && !coarsePointer);
-  const enterHint = enterSends ? '回车发送，Shift + 回车换行' : '回车换行，点发送按钮发送';
   const chooseModel = (id: string) => {
     setSelectedModel(id);
     if (id) localStorage.setItem(SELECTED_MODEL_KEY, id);
@@ -593,21 +640,77 @@ export function ChatPage({
   // a jump-to-bottom button instead of dragging the view back down.
   const pinnedToBottom = useRef(true);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  // Stop is destructive and easy to fat-finger next to send: one tap
+  // asks first, only the dialog's confirm actually stops generation.
+  const [confirmStop, setConfirmStop] = useState(false);
+  useEffect(() => {
+    if (!sending) setConfirmStop(false);
+  }, [sending]);
+  // Scroll bookkeeping that tells a real user scroll-up apart from the
+  // layout shifts that used to release the pin by accident: the soft
+  // keyboard opening shrinks clientHeight (distance to bottom grows
+  // without the user scrolling), and our own follow/jump scrolls fire
+  // scroll events too. Only a genuine scroll-up releases the pin; a
+  // keyboard resize while pinned re-glues to the latest line instead
+  // of showing the jump-to-bottom button.
+  const lastScrollTop = useRef(0);
+  const lastClientHeight = useRef<number | null>(null);
+  const suppressScrollUntil = useRef(0);
   const scrollToBottom = (behavior: ScrollBehavior = 'auto') => {
     const body = scrollBody.current;
     if (!body) return;
-    if (behavior === 'smooth' && typeof body.scrollTo === 'function')
+    if (behavior === 'smooth' && typeof body.scrollTo === 'function') {
+      // Intermediate positions of the animated jump must not be read
+      // as the user scrolling away.
+      suppressScrollUntil.current = Date.now() + 800;
       body.scrollTo({ top: body.scrollHeight, behavior });
-    else body.scrollTop = body.scrollHeight;
+    } else body.scrollTop = body.scrollHeight;
+    lastScrollTop.current = body.scrollTop;
   };
   const onScrollBody = () => {
     const body = scrollBody.current;
     if (!body) return;
     const distance = body.scrollHeight - body.scrollTop - body.clientHeight;
-    const pinned = distance <= 32;
-    pinnedToBottom.current = pinned;
-    setShowJumpToBottom(!pinned);
+    const clientHeightChanged =
+      lastClientHeight.current !== null &&
+      Math.abs(body.clientHeight - lastClientHeight.current) > 1;
+    const scrolledUp = body.scrollTop < lastScrollTop.current - 4;
+    lastScrollTop.current = body.scrollTop;
+    lastClientHeight.current = body.clientHeight;
+    if (distance <= 32) {
+      pinnedToBottom.current = true;
+      setShowJumpToBottom(false);
+      return;
+    }
+    if (Date.now() < suppressScrollUntil.current) return;
+    if (clientHeightChanged) {
+      // Keyboard opened/closed (or rotation): not a user scroll. Keep
+      // following the latest line while pinned; never pop the button.
+      if (pinnedToBottom.current) scrollToBottom();
+      return;
+    }
+    // Any remaining scroll event this far from the bottom is the user
+    // moving away (content growth fires no scroll event, keyboard and
+    // programmatic scrolls are handled above).
+    if (distance > 160) {
+      pinnedToBottom.current = false;
+      setShowJumpToBottom(true);
+    } else if (scrolledUp) pinnedToBottom.current = false;
   };
+  // Soft-keyboard / viewport resizes: while pinned, stay glued to the
+  // latest line once the keyboard settles; never treat it as scrolling.
+  useEffect(() => {
+    const onResize = () => {
+      if (pinnedToBottom.current) scrollToBottom();
+    };
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => {
     setDraft('');
     setAttachments([]);
@@ -625,15 +728,27 @@ export function ChatPage({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [openStat]);
-  // Follow new output only while pinned. Instant scrollTop (not smooth
-  // scrollIntoView) so per-frame character growth stays glued without
-  // animation lag, and the messages bottom padding stays visible as
-  // the constant gap above the composer.
+  // Follow new output only while pinned (untouched screen = glued to
+  // the latest line; the user scrolling up releases it for this reply).
+  // Instant scrollTop (not smooth scrollIntoView) so per-frame
+  // character growth stays glued without animation lag, and the
+  // messages bottom padding stays visible as the constant gap above
+  // the composer. While unpinned, surface the jump button once the
+  // output has grown clearly past the reading position.
   useEffect(() => {
-    if (pinnedToBottom.current) scrollToBottom();
+    if (pinnedToBottom.current) {
+      const frame = window.requestAnimationFrame(() => {
+        if (pinnedToBottom.current) scrollToBottom();
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    const body = scrollBody.current;
+    if (body && body.scrollHeight - body.scrollTop - body.clientHeight > 160)
+      setShowJumpToBottom(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     conversation.messages.length,
+    sending,
     streaming?.text,
     streaming?.reasoning,
     streaming?.toolSteps?.length,
@@ -905,61 +1020,68 @@ export function ChatPage({
                         {message.note}
                       </p>
                     )}
-                    {message.role === 'assistant' &&
-                      !receipt &&
-                      message.kind !== 'legacy' &&
-                      conversation.storage === 'server' && (
-                        <div className="message-actions">
-                          {(message.versionCount ?? 1) > 1 && (
-                            <span className="version-switcher" aria-label="回复版本">
-                              <button
-                                type="button"
-                                aria-label="上一个版本"
-                                disabled={sending || (message.versionIndex ?? 0) <= 0}
-                                onClick={() =>
-                                  selectMessageVersion?.(
-                                    message.id,
-                                    (message.versionIndex ?? 0) - 1,
-                                  )
-                                }
-                              >
-                                <ChevronLeft size={13} />
-                              </button>
-                              <span className="version-position">
-                                {(message.versionIndex ?? 0) + 1}/{message.versionCount}
+                    {message.role === 'assistant' && !receipt && message.text && (
+                      <div className="message-actions">
+                        {messageStatsLine(message, estimateTokens) && (
+                          <span className="message-stats">
+                            {messageStatsLine(message, estimateTokens)}
+                          </span>
+                        )}
+                        <CopyMessageButton text={message.text} label="复制回复" />
+                        {message.kind !== 'legacy' && conversation.storage === 'server' && (
+                          <>
+                            {(message.versionCount ?? 1) > 1 && (
+                              <span className="version-switcher" aria-label="回复版本">
+                                <button
+                                  type="button"
+                                  aria-label="上一个版本"
+                                  disabled={sending || (message.versionIndex ?? 0) <= 0}
+                                  onClick={() =>
+                                    selectMessageVersion?.(
+                                      message.id,
+                                      (message.versionIndex ?? 0) - 1,
+                                    )
+                                  }
+                                >
+                                  <ChevronLeft size={13} />
+                                </button>
+                                <span className="version-position">
+                                  {(message.versionIndex ?? 0) + 1}/{message.versionCount}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="下一个版本"
+                                  disabled={
+                                    sending ||
+                                    (message.versionIndex ?? 0) >= (message.versionCount ?? 1) - 1
+                                  }
+                                  onClick={() =>
+                                    selectMessageVersion?.(
+                                      message.id,
+                                      (message.versionIndex ?? 0) + 1,
+                                    )
+                                  }
+                                >
+                                  <ChevronRight size={13} />
+                                </button>
                               </span>
+                            )}
+                            {!failedAssistant && (isProject || isRoot) && (
                               <button
                                 type="button"
-                                aria-label="下一个版本"
-                                disabled={
-                                  sending ||
-                                  (message.versionIndex ?? 0) >= (message.versionCount ?? 1) - 1
-                                }
-                                onClick={() =>
-                                  selectMessageVersion?.(
-                                    message.id,
-                                    (message.versionIndex ?? 0) + 1,
-                                  )
-                                }
+                                className="message-regenerate"
+                                aria-label="重新生成这条回复"
+                                disabled={sending || !writable}
+                                onClick={() => regenerate(message)}
                               >
-                                <ChevronRight size={13} />
+                                <RotateCcw size={12} />
+                                重新生成
                               </button>
-                            </span>
-                          )}
-                          {!failedAssistant && (isProject || isRoot) && (
-                            <button
-                              type="button"
-                              className="message-regenerate"
-                              aria-label="重新生成这条回复"
-                              disabled={sending || !writable}
-                              onClick={() => regenerate(message)}
-                            >
-                              <RotateCcw size={12} />
-                              重新生成
-                            </button>
-                          )}
-                        </div>
-                      )}
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                     {message.role === 'user' && (
                       <div className="message-meta">
                         {messageTime(message) && (
@@ -971,6 +1093,7 @@ export function ChatPage({
                             <Check size={11} />
                           </span>
                         )}
+                        <CopyMessageButton text={message.text} label="复制我的消息" />
                       </div>
                     )}
                     {message.role === 'user' && message.status === 'failed' && (
@@ -1094,22 +1217,22 @@ export function ChatPage({
             <div ref={messageEnd} />
           </div>
         </div>
-        {showJumpToBottom && (
-          <button
-            type="button"
-            className="jump-to-bottom"
-            aria-label="回到底部"
-            onClick={() => {
-              pinnedToBottom.current = true;
-              setShowJumpToBottom(false);
-              scrollToBottom('smooth');
-            }}
-          >
-            <ArrowDown size={14} aria-hidden="true" />
-            回到底部
-          </button>
-        )}
         <div className="composer-area">
+          {showJumpToBottom && (
+            <button
+              type="button"
+              className="jump-to-bottom"
+              aria-label="回到底部"
+              onClick={() => {
+                pinnedToBottom.current = true;
+                setShowJumpToBottom(false);
+                scrollToBottom('smooth');
+              }}
+            >
+              <ArrowDown size={14} aria-hidden="true" />
+              回到底部
+            </button>
+          )}
           <form
             className="composer"
             onSubmit={send}
@@ -1147,13 +1270,18 @@ export function ChatPage({
             <textarea
               ref={textarea}
               aria-label="消息内容"
-              placeholder={`${isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}（${enterHint}）`}
-              title={enterHint}
+              placeholder={isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}
               data-enter-sends={enterSends ? 'true' : 'false'}
               maxLength={4000}
               disabled={!writable}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              onFocus={() => {
+                if (pinnedToBottom.current)
+                  setTimeout(() => {
+                    if (pinnedToBottom.current) scrollToBottom();
+                  }, 300);
+              }}
               onPaste={(event) => {
                 const files = Array.from(event.clipboardData.files);
                 if (files.length) {
@@ -1303,7 +1431,10 @@ export function ChatPage({
                   type="button"
                   className="send-button stop-button"
                   aria-label="停止生成"
-                  onClick={() => stopStreaming?.()}
+                  // Keep the textarea focused: blurring closes the soft
+                  // keyboard, the composer jumps, and the tap can miss.
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => setConfirmStop(true)}
                 >
                   <Square size={15} strokeWidth={2} />
                 </button>
@@ -1313,6 +1444,11 @@ export function ChatPage({
                   className="send-button"
                   disabled={!writable || uploading || (!draft.trim() && attachments.length === 0)}
                   aria-label="发送消息"
+                  // One tap must send: without this, tapping send first
+                  // blurs the textarea, the keyboard closes and the
+                  // composer moves before the click lands, so the first
+                  // tap only dismisses the keyboard.
+                  onMouseDown={(event) => event.preventDefault()}
                 >
                   <ArrowUp size={19} strokeWidth={2} />
                 </button>
@@ -1455,6 +1591,33 @@ export function ChatPage({
             )}
           </div>
         </div>
+        {confirmStop && (
+          <div className="stop-confirm-backdrop">
+            <div className="stop-confirm" role="alertdialog" aria-label="是否暂停生成">
+              <strong>是否暂停生成？</strong>
+              <p>已生成的内容会保留。</p>
+              <div className="stop-confirm-actions">
+                <button
+                  type="button"
+                  className="stop-confirm-cancel"
+                  onClick={() => setConfirmStop(false)}
+                >
+                  继续生成
+                </button>
+                <button
+                  type="button"
+                  className="stop-confirm-ok"
+                  onClick={() => {
+                    setConfirmStop(false);
+                    stopStreaming?.();
+                  }}
+                >
+                  暂停
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
       <aside className="project-context" aria-label="项目概览">
         <div className="context-section">

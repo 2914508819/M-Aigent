@@ -40,6 +40,15 @@ export interface AttachmentRef {
   kind: 'image' | 'video' | 'audio' | 'file';
 }
 export type MessageAttachment = string | AttachmentRef;
+/** Per-reply output data reported by the upstream (absent on old replies). */
+export interface MessageStats {
+  model?: string;
+  durationMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  cachedTokens?: number;
+}
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -51,6 +60,8 @@ export interface ChatMessage {
   segments?: ReplySegment[];
   /** Small note under the reply (e.g. tools fallback). */
   note?: string;
+  /** Model / duration / token usage for this reply, when reported. */
+  stats?: MessageStats;
   /** Reply version position when regenerated/retried (>1 versions). */
   versionIndex?: number;
   versionCount?: number;

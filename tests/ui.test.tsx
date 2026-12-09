@@ -370,7 +370,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.7.2' },
+      app: { name: 'M-Aigent', version: '0.1.7.3' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -423,7 +423,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.7.2', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.7.3', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2194,7 +2194,7 @@ test('回车行为：电脑自动回车发送、Shift+回车换行；设置可�
   const user = await start();
   const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
   assert.equal(textbox.dataset.enterSends, 'true');
-  assert.match(textbox.placeholder, /回车发送，Shift \+ 回车换行/);
+  assert.equal(textbox.placeholder, '直接输入，开始对话…', '占位不带回车提示');
   await user.type(textbox, '第一行');
   await user.keyboard('{Shift>}{Enter}{/Shift}');
   await user.type(textbox, '第二行');
@@ -2217,7 +2217,7 @@ test('回车行为：电脑自动回车发送、Shift+回车换行；设置可�
   await navigate(user, '对话');
   const box2 = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
   assert.equal(box2.dataset.enterSends, 'false');
-  assert.match(box2.placeholder, /回车换行，点发送按钮发送/);
+  assert.equal(box2.placeholder, '直接输入，开始对话…');
   await user.type(box2, '手机式输入');
   await user.keyboard('{Enter}');
   await user.type(box2, '第二行');
@@ -2232,7 +2232,7 @@ test('回车行为：触屏自动回车只换行，发送靠按钮', async () =>
   const user = await start();
   const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
   assert.equal(textbox.dataset.enterSends, 'false');
-  assert.match(textbox.placeholder, /回车换行，点发送按钮发送/);
+  assert.equal(textbox.placeholder, '直接输入，开始对话…');
   await user.type(textbox, '触屏输入');
   await user.keyboard('{Enter}');
   await user.type(textbox, '换一行');
@@ -3553,5 +3553,231 @@ test('流式增量 Markdown：稳定块定稿渲染，尾部纯文本；上滚�
   // Constant bottom gap incl. safe area is in the stylesheet.
   const { readFileSync } = await import('node:fs');
   const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
-  assert.ok(styles.includes('padding-bottom: calc(16px + env(safe-area-inset-bottom))'));
+  assert.ok(styles.includes('padding-bottom: calc(40px + env(safe-area-inset-bottom))'));
+});
+
+test('键盘弹出不误触发回到底部；跟随最新行，上滚才停用跟随', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversation],
+  };
+  const props = {
+    project,
+    conversation,
+    notify: () => {},
+    hints: true,
+    connected: true,
+    chatReady: true,
+    sending: true,
+    stopStreaming: () => {},
+    sendMessage: async () => true,
+    retryMessage: () => {},
+    openMigration: () => {},
+    openStatus: () => {},
+  };
+  let view: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(
+      <ChatPage
+        {...props}
+        streaming={{ text: '第一行', reasoning: '', toolSteps: [], approvals: [] }}
+      />,
+    );
+  });
+  const body = document.querySelector('.conversation-body') as HTMLDivElement;
+  Object.defineProperty(body, 'scrollHeight', { value: 1000, configurable: true });
+  Object.defineProperty(body, 'clientHeight', { value: 400, configurable: true });
+  body.scrollTop = 600;
+  await act(async () => {
+    fireEvent.scroll(body);
+  });
+  // Untouched screen: new output glues to the latest line.
+  body.scrollTop = 600;
+  await act(async () => {
+    view!.rerender(
+      <ChatPage
+        {...props}
+        streaming={{ text: '第一行\n第二行', reasoning: '', toolSteps: [], approvals: [] }}
+      />,
+    );
+  });
+  await waitFor(() => assert.equal(body.scrollTop, 1000, '流式输出应自动上滚到最新行'));
+  // Soft keyboard opens: clientHeight shrinks, distance grows, but it
+  // is not a user scroll — no jump button, view re-glues to bottom.
+  Object.defineProperty(body, 'clientHeight', { value: 200, configurable: true });
+  body.scrollTop = 600;
+  await act(async () => {
+    fireEvent.scroll(body);
+  });
+  assert.equal(screen.queryByRole('button', { name: '回到底部' }), null, '键盘 resize 不误触发');
+  assert.equal(body.scrollTop, 1000, '键盘弹出后仍贴最新行');
+  // Genuine scroll-up releases the pin and shows the button.
+  body.scrollTop = 100;
+  await act(async () => {
+    fireEvent.scroll(body);
+  });
+  assert.ok(screen.getByRole('button', { name: '回到底部' }));
+});
+
+test('消息底部输出数据与复制按钮（AI 与用户）', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const copied: string[] = [];
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        text: '主人说的话',
+        status: 'completed',
+        kind: 'message',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        text: '回复正文',
+        status: 'completed',
+        kind: 'message',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        stats: {
+          model: 'example/model-x',
+          durationMs: 4200,
+          promptTokens: 100,
+          completionTokens: 50,
+          totalTokens: 150,
+        },
+        toolSteps: [{ name: 'file_read', status: 'succeeded', durationMs: 10, summary: 'ok' }],
+      },
+    ],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversation],
+  };
+  await act(async () => {
+    render(
+      <ChatPage
+        project={project}
+        conversation={conversation}
+        notify={() => {}}
+        hints={true}
+        connected={true}
+        chatReady={true}
+        sending={false}
+        stopStreaming={() => {}}
+        sendMessage={async () => true}
+        retryMessage={() => {}}
+        openMigration={() => {}}
+        openStatus={() => {}}
+      />,
+    );
+  });
+  const stats = document.querySelector('.message-stats');
+  assert.ok(stats, 'AI 输出底部应有输出数据');
+  assert.match(stats!.textContent ?? '', /example\/model-x/);
+  assert.match(stats!.textContent ?? '', /耗时/);
+  assert.match(stats!.textContent ?? '', /输入 100 · 输出 50 tok/);
+  assert.match(stats!.textContent ?? '', /工具 1 步/);
+  const user = userEvent.setup({ document: dom.window.document });
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { writeText: async (text: string) => copied.push(text) },
+    configurable: true,
+  });
+  await user.click(screen.getByRole('button', { name: '复制回复' }));
+  await user.click(screen.getByRole('button', { name: '复制我的消息' }));
+  assert.deepEqual(copied, ['回复正文', '主人说的话']);
+});
+
+test('发送一次就发（防失焦移位）；暂停先弹窗确认', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversation],
+  };
+  let sends = 0;
+  let stops = 0;
+  const base = {
+    project,
+    conversation,
+    notify: () => {},
+    hints: true,
+    connected: true,
+    chatReady: true,
+    stopStreaming: () => {
+      stops += 1;
+    },
+    sendMessage: async () => {
+      sends += 1;
+      return true;
+    },
+    retryMessage: () => {},
+    openMigration: () => {},
+    openStatus: () => {},
+  };
+  let view: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(<ChatPage {...base} sending={false} />);
+  });
+  const textbox = screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  assert.equal(textbox.placeholder, '直接输入，开始对话…');
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.type(textbox, '一次发送');
+  const sendButton = screen.getByRole('button', { name: '发送消息', exact: true });
+  // mousedown is prevented so the textarea keeps focus and the soft
+  // keyboard/composer cannot shift out from under the tap.
+  assert.equal(fireEvent.mouseDown(sendButton), false, '发送按钮 mousedown 应被阻止');
+  await user.click(sendButton);
+  await waitFor(() => assert.equal(sends, 1, '点一次就发送'));
+  // Stop asks first; cancel keeps generating, confirm stops.
+  await act(async () => {
+    view!.rerender(
+      <ChatPage
+        {...base}
+        sending={true}
+        streaming={{ text: '输出中', reasoning: '', toolSteps: [], approvals: [] }}
+      />,
+    );
+  });
+  await user.click(screen.getByRole('button', { name: '停止生成' }));
+  assert.ok(screen.getByRole('alertdialog', { name: '是否暂停生成' }));
+  assert.equal(stops, 0, '弹窗未确认不暂停');
+  await user.click(screen.getByRole('button', { name: '继续生成' }));
+  assert.equal(screen.queryByRole('alertdialog', { name: '是否暂停生成' }), null);
+  assert.equal(stops, 0);
+  await user.click(screen.getByRole('button', { name: '停止生成' }));
+  await user.click(screen.getByRole('button', { name: '暂停', exact: true }));
+  assert.equal(stops, 1, '确认后才暂停');
 });

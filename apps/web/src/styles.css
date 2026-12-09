@@ -6592,3 +6592,92 @@ select {
   box-shadow: 0 6px 20px #302b5830;
   cursor: pointer;
 }
+
+/* Chat page spacing / follow / footer data (0.1.7.3): the last output
+ * line must not stick to the composer, the jump button rides above
+ * the composer (and soft keyboard), and each reply carries its
+ * output data + copy action. */
+.messages {
+  padding-bottom: calc(40px + env(safe-area-inset-bottom));
+}
+.composer-area {
+  position: relative;
+}
+.jump-to-bottom {
+  bottom: calc(100% + 10px);
+}
+.message-actions {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.message-stats {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.message-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.message-copy:hover {
+  background: var(--surface-muted, var(--surface));
+  color: var(--text);
+}
+.message-meta .message-copy {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.stop-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 210;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgb(20 16 40 / 45%);
+  backdrop-filter: blur(4px);
+}
+.stop-confirm {
+  width: min(320px, 100%);
+  padding: 20px;
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 18px 50px rgb(20 16 40 / 35%);
+}
+.stop-confirm strong {
+  font-size: 16px;
+}
+.stop-confirm p {
+  margin: 8px 0 18px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.stop-confirm-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.stop-confirm-actions button {
+  padding: 10px 0;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.stop-confirm-actions .stop-confirm-ok {
+  border-color: transparent;
+  background: #d64545;
+  color: #fff;
+  font-weight: 600;
+}

@@ -57,6 +57,15 @@ export interface ConversationSource {
   legacyProjectId: string;
   legacyProjectName: string;
 }
+/** Per-reply output data reported by the upstream. */
+export interface MessageStats {
+  model?: string;
+  durationMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  cachedTokens?: number;
+}
 export interface ServerMessage {
   id: string;
   role: MessageRole;
@@ -67,6 +76,7 @@ export interface ServerMessage {
   segments?: ReplySegment[];
   /** Small note under the reply (e.g. tools fallback). */
   note?: string;
+  stats?: MessageStats;
   /** Reply version position when regenerated/retried (>1 versions). */
   versionIndex?: number;
   versionCount?: number;

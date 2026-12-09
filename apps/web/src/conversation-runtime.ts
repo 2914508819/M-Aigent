@@ -93,6 +93,20 @@ function validConversation(value: unknown): value is ServerConversation {
         (message.attachments === undefined ||
           (Array.isArray(message.attachments) && message.attachments.every(isMessageAttachment))) &&
         (message.note === undefined || typeof message.note === 'string') &&
+        (message.stats === undefined ||
+          (message.stats &&
+            typeof message.stats === 'object' &&
+            (message.stats.model === undefined || typeof message.stats.model === 'string') &&
+            (message.stats.durationMs === undefined ||
+              typeof message.stats.durationMs === 'number') &&
+            (message.stats.promptTokens === undefined ||
+              typeof message.stats.promptTokens === 'number') &&
+            (message.stats.completionTokens === undefined ||
+              typeof message.stats.completionTokens === 'number') &&
+            (message.stats.totalTokens === undefined ||
+              typeof message.stats.totalTokens === 'number') &&
+            (message.stats.cachedTokens === undefined ||
+              typeof message.stats.cachedTokens === 'number'))) &&
         (message.versionIndex === undefined || Number.isInteger(message.versionIndex)) &&
         (message.versionCount === undefined || Number.isInteger(message.versionCount)) &&
         (message.toolSteps === undefined ||

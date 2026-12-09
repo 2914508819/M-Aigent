@@ -504,6 +504,11 @@ export async function createApp(options = {}) {
           : reply.toolsFallback
             ? { note: '该模型不支持工具，已回退纯聊天' }
             : {}),
+        stats: {
+          model: reply.model ?? model,
+          durationMs: Date.now() - startedAt,
+          usage: reply.usage ?? null,
+        },
       });
       sendEvent('done', {
         conversation: result.conversation,
@@ -550,6 +555,7 @@ export async function createApp(options = {}) {
           toolSteps: error?.toolStepDetails ?? [],
           segments: error?.segments ?? [],
           ...(error?.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天仍失败' } : {}),
+          stats: { model, durationMs: Date.now() - startedAt, usage: error?.usage ?? null },
         });
         sendEvent(keepPartial ? 'done' : 'error', {
           conversation: result.conversation,
@@ -1115,6 +1121,7 @@ export async function createApp(options = {}) {
               sendJson(response, 200, { conversation: saved.conversation, replayed: true });
             } else {
               const history = await modelHistory(id, messages);
+              const startedAt = Date.now();
               try {
                 const selectedModel =
                   typeof payload.model === 'string' && payload.model
@@ -1131,6 +1138,11 @@ export async function createApp(options = {}) {
                 const result = await chatStore.appendAssistantMessage(id, {
                   text: reply.content,
                   anchorUserMessageId: payload.id,
+                  stats: {
+                    model: reply.model ?? selectedModel,
+                    durationMs: Date.now() - startedAt,
+                    usage: reply.usage ?? null,
+                  },
                 });
                 sendJson(response, saved.replayed ? 200 : 201, {
                   conversation: result.conversation,
@@ -1149,6 +1161,7 @@ export async function createApp(options = {}) {
                   text: `模型调用失败（${modelError.code}）：${modelError.message}`,
                   status: 'failed',
                   anchorUserMessageId: payload.id,
+                  stats: { durationMs: Date.now() - startedAt },
                 });
                 sendJson(response, saved.replayed ? 200 : 201, {
                   conversation: result.conversation,

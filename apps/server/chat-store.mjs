@@ -588,6 +588,54 @@ export class ChatStore {
     }
   }
 
+  // Per-reply output stats (model / duration / token usage as reported
+  // by the upstream), shown under the assistant message. Stored like
+  // the note so old databases keep working; absent on older replies.
+  _cleanMessageStats(stats) {
+    if (!stats || typeof stats !== 'object') return undefined;
+    const num = (value) => (Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined);
+    const usage = stats.usage && typeof stats.usage === 'object' ? stats.usage : stats;
+    const clean = {
+      ...(typeof stats.model === 'string' && stats.model
+        ? { model: stats.model.slice(0, 200) }
+        : {}),
+      ...(num(stats.durationMs) !== undefined ? { durationMs: num(stats.durationMs) } : {}),
+      ...(num(usage.promptTokens) !== undefined ? { promptTokens: num(usage.promptTokens) } : {}),
+      ...(num(usage.completionTokens) !== undefined
+        ? { completionTokens: num(usage.completionTokens) }
+        : {}),
+      ...(num(usage.totalTokens) !== undefined ? { totalTokens: num(usage.totalTokens) } : {}),
+      ...(num(usage.cachedTokens) !== undefined ? { cachedTokens: num(usage.cachedTokens) } : {}),
+    };
+    return Object.keys(clean).length ? clean : undefined;
+  }
+
+  _messageStats(messageId) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`message_stats:${messageId}`);
+    if (!row) return undefined;
+    try {
+      return this._cleanMessageStats(JSON.parse(row.value));
+    } catch {
+      return undefined;
+    }
+  }
+
+  _persistMessageStats(messageId, stats) {
+    const clean = this._cleanMessageStats(stats);
+    if (clean) {
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`message_stats:${messageId}`, JSON.stringify(clean));
+    } else {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${messageId}`);
+    }
+    return clean;
+  }
+
   // Reply version groups (regenerate/retry without a new user turn, and
   // the anchor a future conversation-rollback can build on). One group
   // per user message, stored in chat_metadata like tool steps so old
@@ -637,6 +685,9 @@ export class ChatStore {
           ...(typeof version.note === 'string' && version.note
             ? { note: version.note.slice(0, 300) }
             : {}),
+          ...(this._cleanMessageStats(version.stats)
+            ? { stats: this._cleanMessageStats(version.stats) }
+            : {}),
           createdAt:
             typeof version.createdAt === 'string' ? version.createdAt : new Date(0).toISOString(),
         })),
@@ -668,6 +719,7 @@ export class ChatStore {
     this._persistToolSteps(group.assistantMessageId, current.toolSteps);
     this._persistSegments(group.assistantMessageId, current.segments);
     this._persistMessageNote(group.assistantMessageId, current.note);
+    this._persistMessageStats(group.assistantMessageId, current.stats);
   }
 
   _conversation(id) {
@@ -695,6 +747,7 @@ export class ChatStore {
       const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
       const segments = entry.role === 'assistant' ? this._segments(entry.id) : undefined;
       const note = entry.role === 'assistant' ? this._messageNote(entry.id) : undefined;
+      const stats = entry.role === 'assistant' ? this._messageStats(entry.id) : undefined;
       const version = versionByAssistant.get(entry.id);
       return {
         id: entry.id,
@@ -704,6 +757,7 @@ export class ChatStore {
         ...(toolSteps ? { toolSteps } : {}),
         ...(segments ? { segments } : {}),
         ...(note ? { note } : {}),
+        ...(stats ? { stats } : {}),
         ...(version && version.versionCount > 1 ? version : {}),
         status: entry.status,
         kind: entry.kind,
@@ -928,7 +982,7 @@ export class ChatStore {
 
   appendAssistantMessage(
     conversationId,
-    { text, status = 'completed', toolSteps, segments, note, anchorUserMessageId } = {},
+    { text, status = 'completed', toolSteps, segments, note, stats, anchorUserMessageId } = {},
   ) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
@@ -972,6 +1026,7 @@ export class ChatStore {
         );
         const cleanSegments = this._persistSegments(id, segments);
         this._persistMessageNote(id, note);
+        const cleanStats = this._persistMessageStats(id, stats);
         // Anchor the reply in a version group under its user message so
         // retry/regenerate adds a version instead of a new turn. Only
         // when the anchor is a user message of this conversation and no
@@ -992,6 +1047,7 @@ export class ChatStore {
                   ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
                   ...(cleanSegments ? { segments: cleanSegments } : {}),
                   ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
+                  ...(cleanStats ? { stats: cleanStats } : {}),
                   createdAt: timestamp,
                 },
               ],
@@ -1026,6 +1082,7 @@ export class ChatStore {
       const toolSteps = this._toolSteps(assistantMessageId);
       const segments = this._segments(assistantMessageId);
       const note = this._messageNote(assistantMessageId);
+      const stats = this._messageStats(assistantMessageId);
       group = {
         assistantMessageId,
         currentIndex: 0,
@@ -1037,6 +1094,7 @@ export class ChatStore {
             ...(toolSteps ? { toolSteps } : {}),
             ...(segments ? { segments } : {}),
             ...(note ? { note } : {}),
+            ...(stats ? { stats } : {}),
             createdAt: row.created_at,
           },
         ],
@@ -1050,7 +1108,7 @@ export class ChatStore {
   addAssistantVersion(
     conversationId,
     assistantMessageId,
-    { text, status, toolSteps, segments, note } = {},
+    { text, status, toolSteps, segments, note, stats } = {},
   ) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
@@ -1078,6 +1136,7 @@ export class ChatStore {
             : undefined,
         );
         const cleanSegments = this._cleanSegments(segments);
+        const cleanStats = this._cleanMessageStats(stats);
         group.versions.push({
           id: `version-${randomUUID()}`,
           text,
@@ -1085,6 +1144,7 @@ export class ChatStore {
           ...(cleanSteps ? { toolSteps: cleanSteps } : {}),
           ...(cleanSegments ? { segments: cleanSegments } : {}),
           ...(typeof note === 'string' && note ? { note: note.slice(0, 300) } : {}),
+          ...(cleanStats ? { stats: cleanStats } : {}),
           createdAt: timestamp,
         });
         group.currentIndex = group.versions.length - 1;
@@ -1160,6 +1220,7 @@ export class ChatStore {
       if (message.toolSteps) this._persistToolSteps(newId, message.toolSteps);
       if (message.segments) this._persistSegments(newId, message.segments);
       if (message.note) this._persistMessageNote(newId, message.note);
+      if (message.stats) this._persistMessageStats(newId, message.stats);
     });
     // Carry reply version groups across the branch, remapped to the
     // copied anchor/assistant ids (variant ids are re-minted).
@@ -1186,6 +1247,7 @@ export class ChatStore {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`tool_steps:${row.id}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${row.id}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${row.id}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${row.id}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${row.id}`);
     }
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);

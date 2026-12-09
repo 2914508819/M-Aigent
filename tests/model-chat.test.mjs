@@ -236,3 +236,23 @@ test('推理通道设置即时生效：默认直连，切 Magpie 代理后 chat 
   });
   assert.equal(bad.status, 400);
 });
+
+test('回复输出数据落库：模型/耗时/tokens 随助手消息返回', async (t) => {
+  const f = await fixture(
+    t,
+    gateway(async () => ({
+      model: 'fake/fake-model-1',
+      content: '带数据的回复',
+      usage: { promptTokens: 11, completionTokens: 7, totalTokens: 18, cachedTokens: 3 },
+    })),
+  );
+  const sent = await f.send('msg-stats', 'hi');
+  assert.equal(sent.status, 201);
+  const assistant = sent.body.conversation.messages.find((m) => m.role === 'assistant');
+  assert.equal(assistant.stats.model, 'fake/fake-model-1');
+  assert.equal(typeof assistant.stats.durationMs, 'number');
+  assert.equal(assistant.stats.promptTokens, 11);
+  assert.equal(assistant.stats.completionTokens, 7);
+  assert.equal(assistant.stats.totalTokens, 18);
+  assert.equal(assistant.stats.cachedTokens, 3);
+});

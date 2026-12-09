@@ -79,7 +79,7 @@ test('最小对话：假网关回复保存为助手消息，历史传给模型',
     calls[1].map((m) => m.role),
     ['system', 'system', 'user', 'assistant', 'user'],
   );
-  assert.match(calls[1][0].content, /你是 M-Aigent/);
+  assert.match(calls[1][0].content, /You are M-Aigent/);
   assert.match(calls[1][1].content, /你是宝宝/);
   assert.deepEqual(
     calls[1].slice(2).map((m) => m.content),

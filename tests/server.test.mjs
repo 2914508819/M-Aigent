@@ -187,7 +187,7 @@ test('health、空 workspace、未知 API 与方法校验', async (t) => {
       service: 'm-aigent',
       bootId: '<boot>',
       rootDirectory: f.rootDirectory,
-      version: '0.1.9.1',
+      version: '0.1.9.2',
     },
   );
   const index = await f.request('/');

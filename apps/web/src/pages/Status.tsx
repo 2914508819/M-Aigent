@@ -79,6 +79,16 @@ interface StatusData {
   };
 }
 
+const PERSONA_KINDS = [
+  { kind: 'system', label: '系统提示词' },
+  { kind: 'soul', label: '人设' },
+  { kind: 'memory', label: '记忆' },
+] as const;
+const PERSONA_SCOPES = [
+  { scope: 'global', label: '全局' },
+  { scope: 'project', label: '项目' },
+] as const;
+
 const KIND_LABEL: Record<string, string> = {
   builtin: '内置工具',
   dsha: 'DSHA 设备工具',
@@ -135,6 +145,15 @@ export function StatusPage({
   }, [load]);
 
   const current = files.find((file) => `${file.scope}:${file.kind}` === selected);
+  const [selectedScope, selectedKind] = selected.split(':');
+  function selectPersonaFile(scope: string, kind: string) {
+    const file = files.find((item) => item.scope === scope && item.kind === kind);
+    if (!file) return;
+    setSelected(`${scope}:${kind}`);
+    setConfirmRestore(false);
+    setDirty(false);
+    setDraft(file.content);
+  }
   useEffect(() => {
     if (current && !dirty) setDraft(current.content);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -504,25 +523,61 @@ export function StatusPage({
           )}
           {tab === 'memory' && (
             <>
-              <div className="persona-file-tabs" role="tablist" aria-label="人设记忆文件">
-                {files.map((file) => (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={selected === `${file.scope}:${file.kind}`}
-                    key={`${file.scope}:${file.kind}`}
-                    className={selected === `${file.scope}:${file.kind}` ? 'active' : ''}
-                    onClick={() => {
-                      setSelected(`${file.scope}:${file.kind}`);
-                      setConfirmRestore(false);
-                      setDirty(false);
-                      setDraft(file.content);
-                    }}
-                  >
-                    {file.label}
-                    {file.injectable ? ' · 生效中' : ''}
-                  </button>
-                ))}
+              <div className="persona-switch">
+                <div
+                  className="persona-segmented persona-segmented-kind"
+                  role="tablist"
+                  aria-label="文件类型"
+                >
+                  {PERSONA_KINDS.map(({ kind, label }) => {
+                    const active = selectedKind === kind;
+                    const injectable = files.some(
+                      (file) =>
+                        file.kind === kind && file.scope === selectedScope && file.injectable,
+                    );
+                    return (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        aria-label={label}
+                        key={kind}
+                        className={active ? 'active' : ''}
+                        onClick={() => selectPersonaFile(selectedScope, kind)}
+                      >
+                        {label}
+                        {injectable && <span className="persona-dot" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  className="persona-segmented persona-segmented-scope"
+                  role="tablist"
+                  aria-label="文件范围"
+                >
+                  {PERSONA_SCOPES.map(({ scope, label }) => {
+                    const active = selectedScope === scope;
+                    const injectable = files.some(
+                      (file) =>
+                        file.scope === scope && file.kind === selectedKind && file.injectable,
+                    );
+                    return (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        aria-label={label}
+                        key={scope}
+                        className={active ? 'active' : ''}
+                        onClick={() => selectPersonaFile(scope, selectedKind)}
+                      >
+                        {label}
+                        {injectable && <span className="persona-dot" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
               {current && (
                 <div className="settings-card">

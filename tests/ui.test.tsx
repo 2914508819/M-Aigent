@@ -381,7 +381,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.1.9.1',
+        version: '0.1.9.2',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -469,7 +469,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.9.1' },
+      app: { name: 'M-Aigent', version: '0.1.9.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -522,7 +522,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.9.1', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.9.2', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -2188,18 +2188,27 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
   );
   assert.ok(await screen.findByText(/全局人设已恢复默认/));
   // Search box / refresh / explainer row removed per feedback; six files
-  // switch via the top-bar style tab strip instead.
+  // switch via a two-row segmented control (kind row + scope row).
   assert.equal(screen.queryByRole('textbox', { name: '搜索记忆' }), null);
   assert.equal(screen.queryByRole('button', { name: '刷新', exact: true }), null);
-  for (const label of [
-    '全局系统提示词',
-    '项目系统提示词',
-    '全局人设',
-    '项目人设',
-    '全局记忆',
-    '项目记忆',
-  ])
-    assert.ok(screen.getByRole('tab', { name: new RegExp(label) }), label);
+  const kindRow = within(screen.getByRole('tablist', { name: '文件类型' }));
+  const scopeRow = within(screen.getByRole('tablist', { name: '文件范围' }));
+  for (const label of ['系统提示词', '人设', '记忆'])
+    assert.ok(kindRow.getByRole('tab', { name: label, exact: true }), label);
+  for (const label of ['全局', '项目'])
+    assert.ok(scopeRow.getByRole('tab', { name: label, exact: true }), label);
+  // Kind + scope combine: 项目 + 记忆 opens the project memory editor,
+  // and switching back restores the global persona selection.
+  await user.click(scopeRow.getByRole('tab', { name: '项目', exact: true }));
+  await user.click(kindRow.getByRole('tab', { name: '记忆', exact: true }));
+  assert.ok(await screen.findByLabelText('编辑项目记忆', { exact: true }));
+  assert.equal(
+    kindRow.getByRole('tab', { name: '记忆', exact: true }).getAttribute('aria-selected'),
+    'true',
+  );
+  await user.click(scopeRow.getByRole('tab', { name: '全局', exact: true }));
+  await user.click(kindRow.getByRole('tab', { name: '人设', exact: true }));
+  assert.ok(await screen.findByLabelText('编辑全局人设', { exact: true }));
 });
 
 test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化与失败回滚、详情 schema', async () => {

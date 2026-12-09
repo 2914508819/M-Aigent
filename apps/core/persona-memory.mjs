@@ -1,7 +1,7 @@
 import { constants, readFileSync } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from '../server/errors.mjs';
 
 // Persona + memory files, Muse-style: plain Markdown the user owns.
@@ -10,17 +10,20 @@ import { AppError } from '../server/errors.mjs';
 // every send: system prompt -> persona (SOUL) -> memory -> history,
 // global before project within each layer. Global SYSTEM.md/SOUL.md are
 // seeded on first creation from the bundled defaults in ./defaults/
-// (adapted from the owner's assistant prompt + clean persona); project
+// (English system prompt adapted from the owner's assistant prompt,
+// identity M-Aigent, product-specific sections removed; clean Chinese
+// persona); project
 // files and MEMORY.md start as comment-only templates so nothing is
 // injected twice. Existing user files are never overwritten; a global
-// file still holding the exact pre-default comment template is upgraded
-// once, since it contains no user content.
+// file still holding the exact pre-default comment template, or the
+// previous bundled Chinese system default verbatim, is upgraded once,
+// since it contains no user content.
 
 export const PERSONA_FILE_MAX_BYTES = 128 * 1024;
 // Per-kind injection caps: the bundled default system prompt is long,
 // so `system` gets room to inject whole; soul/memory stay tighter.
-export const INJECT_SECTION_MAX_CHARS = { system: 24_000, soul: 8_000, memory: 12_000 };
-export const INJECT_TOTAL_MAX_CHARS = 40_000;
+export const INJECT_SECTION_MAX_CHARS = { system: 36_000, soul: 8_000, memory: 12_000 };
+export const INJECT_TOTAL_MAX_CHARS = 56_000;
 
 export const PERSONA_FILES = [
   { scope: 'global', kind: 'system', filename: 'SYSTEM.md', label: '全局系统提示词' },
@@ -60,6 +63,13 @@ function loadDefault(kind) {
   }
 }
 export const DEFAULT_PERSONA_CONTENT = { system: loadDefault('system'), soul: loadDefault('soul') };
+
+// SHA-256 of the previous bundled Chinese system default (0.1.9.1),
+// kept so untouched installs upgrade to the English default while any
+// user-edited SYSTEM.md is preserved.
+const LEGACY_DEFAULT_SHA256 = {
+  system: '3d669f220356351956d8b62a5bae85035b4d49353b5f01ffacc0dc6f22f614fa',
+};
 
 const seedContent = (scope, kind) =>
   scope === 'global' && DEFAULT_PERSONA_CONTENT[kind]
@@ -102,8 +112,9 @@ export class PersonaMemoryStore {
 
   // Seed when absent (global system/soul get the bundled defaults);
   // never overwrite user content. A global system/soul file still
-  // holding the exact pre-default comment template has no user content,
-  // so it is upgraded to the default once.
+  // holding the exact pre-default comment template, or the previous
+  // bundled default verbatim, has no user content, so it is upgraded
+  // to the current default once.
   async #ensure(scope, kind, projectId) {
     const { spec, directory, file } = await this.#pathFor(scope, kind, projectId);
     await mkdir(directory, { recursive: true });
@@ -117,7 +128,11 @@ export class PersonaMemoryStore {
           const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
           try {
             const existing = await handle.readFile({ encoding: 'utf8' });
-            if (existing === TEMPLATES[kind])
+            const legacyHash = LEGACY_DEFAULT_SHA256[kind];
+            const isLegacyDefault =
+              legacyHash &&
+              createHash('sha256').update(existing, 'utf8').digest('hex') === legacyHash;
+            if (existing === TEMPLATES[kind] || isLegacyDefault)
               await writeFile(file, DEFAULT_PERSONA_CONTENT[kind], { mode: 0o600 });
           } finally {
             await handle.close();

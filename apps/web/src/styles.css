@@ -6957,40 +6957,61 @@ select {
   line-height: 1.6;
 }
 
-/* Persona/memory file switch: top-bar style horizontal tab strip.
-   Six files stay one row, scroll sideways on narrow screens instead
-   of squeezing labels. */
-.persona-file-tabs {
+/* Persona/memory file switch: two-row segmented control.
+   Row 1 picks the file kind, row 2 the scope; equal-width segments
+   never squeeze or scroll sideways on mobile. */
+.persona-switch {
   display: flex;
-  gap: 4px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  border-bottom: 1px solid var(--border, rgba(120, 120, 140, 0.25));
+  flex-direction: column;
+  gap: 8px;
   margin-bottom: 12px;
-  padding: 0 2px;
 }
-.persona-file-tabs::-webkit-scrollbar {
-  display: none;
+.persona-segmented {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-radius: 12px;
 }
-.persona-file-tabs button {
-  flex: 0 0 auto;
+.persona-segmented button {
+  flex: 1 1 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   white-space: nowrap;
   border: 0;
+  border-radius: 9px;
   background: transparent;
-  color: inherit;
-  opacity: 0.65;
+  color: var(--secondary);
   font: inherit;
   font-size: 14px;
-  padding: 10px 12px;
+  padding: 9px 6px;
   cursor: pointer;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
 }
-.persona-file-tabs button:hover {
-  opacity: 0.9;
+.persona-segmented-scope button {
+  font-size: 13px;
+  padding: 7px 6px;
 }
-.persona-file-tabs button.active {
-  opacity: 1;
+.persona-segmented button:hover:not(.active) {
+  color: var(--text);
+}
+.persona-segmented button.active {
+  background: var(--surface);
+  color: var(--purple-text);
   font-weight: 600;
-  border-bottom-color: var(--accent, #7c5cff);
+  box-shadow: 0 1px 5px #302b5814;
+}
+.persona-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green);
 }

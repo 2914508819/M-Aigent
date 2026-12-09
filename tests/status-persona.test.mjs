@@ -59,7 +59,7 @@ test('状态页真实数据：任务/授权/设备来自后端，定时任务如
   assert.ok(status.permissions.toolsByKind.dsha.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '0.1.9.1');
+  assert.equal(status.device.version, '0.1.9.2');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.dsha.configured, 'boolean');
@@ -83,7 +83,9 @@ test('人设记忆：全局默认提示词与人设首次写入并注入，写�
   );
   assert.equal(byKey['global:system'].injectable, true);
   assert.equal(byKey['global:system'].isDefault, true);
-  assert.match(byKey['global:system'].content, /你是 M-Aigent/);
+  assert.match(byKey['global:system'].content, /You are M-Aigent/);
+  assert.match(byKey['global:system'].content, /## Who You Are/);
+  assert.match(byKey['global:system'].content, /## Your Environment/);
   assert.doesNotMatch(byKey['global:system'].content, /Muse|Meta/);
   assert.equal(byKey['global:soul'].injectable, true);
   assert.match(byKey['global:soul'].content, /你是宝宝/);
@@ -182,7 +184,7 @@ test('注入长度上限：超长人设被截断且总量有界', async () => {
     await store.write('global', 'memory', ROOT_PROJECT_ID, '忆'.repeat(20_000));
     const messages = await store.contextMessages(ROOT_PROJECT_ID);
     const total = messages.reduce((sum, m) => sum + m.content.length, 0);
-    assert.ok(total <= 42_000, `total ${total}`);
+    assert.ok(total <= 58_000, `total ${total}`);
     assert.ok(messages.some((m) => /截断/.test(m.content)));
   } finally {
     await rm(temporary, { recursive: true, force: true });
@@ -209,12 +211,30 @@ test('默认不覆盖用户文件、旧注释模板升级、恢复默认', async
     assert.equal(soul.content, '我自己的人设');
     assert.equal(soul.isDefault, false);
     const system = await store.read('global', 'system', ROOT_PROJECT_ID);
-    assert.match(system.content, /你是 M-Aigent/);
+    assert.match(system.content, /You are M-Aigent/);
     assert.equal(system.isDefault, true);
     // Restore-default brings the bundled persona back explicitly.
     const restored = await store.restoreDefault('global', 'soul', ROOT_PROJECT_ID);
     assert.match(restored.content, /你是宝宝/);
     assert.equal(restored.isDefault, true);
+    // Previous bundled Chinese default verbatim upgrades to English;
+    // a user-edited system prompt is preserved.
+    const legacy = await readFile(
+      new URL('./fixtures/legacy-system-default-0.1.9.1.md', import.meta.url),
+      'utf8',
+    );
+    await writeFile(path.join(temporary, 'SYSTEM.md'), legacy);
+    const upgraded = await store.read('global', 'system', ROOT_PROJECT_ID);
+    assert.match(upgraded.content, /You are M-Aigent/);
+    assert.equal(upgraded.isDefault, true);
+    await writeFile(path.join(temporary, 'SYSTEM.md'), 'my own system prompt');
+    const preserved = await store.read('global', 'system', ROOT_PROJECT_ID);
+    assert.equal(preserved.content, 'my own system prompt');
+    assert.equal(preserved.isDefault, false);
+    // Restore-default restores the English default.
+    const restoredSystem = await store.restoreDefault('global', 'system', ROOT_PROJECT_ID);
+    assert.match(restoredSystem.content, /You are M-Aigent/);
+    assert.doesNotMatch(restoredSystem.content, /Muse|Meta/);
     // Project soul stays a comment template (no double injection).
     const projectSoul = await store.read('project', 'soul', ROOT_PROJECT_ID);
     assert.equal(projectSoul.injectable, false);

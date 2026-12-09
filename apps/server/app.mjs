@@ -21,6 +21,7 @@ import { APP_VERSION } from '../core/version.mjs';
 import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
 import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
+import { Scheduler } from './scheduler.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -392,6 +393,88 @@ export async function createApp(options = {}) {
   const activeGenerations = new Map();
   const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
+  // Scheduled tasks: each run opens a fresh conversation in the task's
+  // project and runs the agent loop unattended (approval-needing tools
+  // are auto-denied and recorded, never left hanging).
+  const runScheduledTask = async (task, { signal }) => {
+    if (typeof modelGateway.chat !== 'function')
+      throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型，定时任务无法运行。');
+    const conversationId = `scheduled-${randomUUID()}`;
+    await chatStore.createConversation({
+      id: conversationId,
+      projectId: task.projectId,
+      title: `定时任务：${task.name}`.slice(0, 120),
+    });
+    const userMessageId = `scheduled-user-${randomUUID()}`;
+    const saved = await chatStore.appendUserMessage(conversationId, {
+      id: userMessageId,
+      text: task.prompt,
+    });
+    const generationId = randomUUID();
+    activeGenerations.set(generationId, {
+      id: generationId,
+      conversationId,
+      model: task.model ?? null,
+      startedAt: new Date().toISOString(),
+      scheduledTask: task.name,
+    });
+    const startedAt = Date.now();
+    try {
+      const reply = await runAgentLoop({
+        modelGateway,
+        capabilities,
+        approvals,
+        conversationId,
+        history: await withPersonaContext(
+          conversationId,
+          await modelHistory(conversationId, saved.conversation.messages),
+        ),
+        model: task.model ?? process.env.MAIGENT_MODEL,
+        permissionMode: task.permissionMode,
+        unattended: true,
+        signal,
+        sendEvent: () => {},
+        onDelta: () => {},
+        onReasoning: () => {},
+      });
+      await chatStore.appendAssistantMessage(conversationId, {
+        text: reply.content || '（模型没有返回文本）',
+        toolSteps: reply.toolStepDetails,
+        segments: reply.segments,
+        ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+        stats: {
+          model: reply.model ?? task.model,
+          durationMs: Date.now() - startedAt,
+          usage: reply.usage ?? null,
+        },
+        anchorUserMessageId: userMessageId,
+      });
+      return { conversationId };
+    } catch (error) {
+      const partial =
+        typeof error?.partialContent === 'string' && error.partialContent.trim()
+          ? error.partialContent
+          : null;
+      await chatStore
+        .appendAssistantMessage(conversationId, {
+          text: partial
+            ? `${partial}\n\n[定时任务生成中断：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
+            : `定时任务运行失败（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
+          status: partial ? 'completed' : 'failed',
+          toolSteps: error?.toolStepDetails ?? [],
+          segments: error?.segments ?? [],
+          stats: { model: task.model, durationMs: Date.now() - startedAt },
+          anchorUserMessageId: userMessageId,
+        })
+        .catch(() => {});
+      error.conversationId = conversationId;
+      throw error;
+    } finally {
+      activeGenerations.delete(generationId);
+    }
+  };
+  let scheduler = null;
+
   // Model history from stored messages: receipts and failed replies
   // never reach the model, and an assistant row mirrors its currently
   // selected version, so switched-away versions stay out too.
@@ -441,6 +524,17 @@ export async function createApp(options = {}) {
       return history;
     }
   };
+
+  scheduler =
+    options.disableScheduler === true
+      ? null
+      : new Scheduler({
+          dataDirectory: adapter.dataDirectory ?? dataDirectory,
+          runner: runScheduledTask,
+          onError: options.onError ?? console.error,
+          ...(options.schedulerOptions ?? {}),
+        });
+  if (scheduler) await scheduler.initialize();
 
   // Shared SSE model reply for a fresh send and for regenerate/retry
   // (which persists as a new version of the same assistant message).
@@ -784,8 +878,12 @@ export async function createApp(options = {}) {
             tasks: {
               active: [...activeGenerations.values()],
               logs: await capabilities.listToolLogs(50),
-              scheduled: [],
-              scheduledNote: '定时任务尚未接入：当前没有调度器，不会后台自动运行。',
+              scheduled: scheduler ? scheduler.list().tasks : [],
+              scheduledRuns: scheduler ? scheduler.list().runs : [],
+              timezone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'local',
+              scheduledNote: scheduler
+                ? '调度器运行中：到点自动开会话运行，结果在对应项目会话里查看。'
+                : '调度器已禁用。',
             },
             permissions: {
               permissionMode: settings.permissionMode,
@@ -810,6 +908,33 @@ export async function createApp(options = {}) {
               ({ content, ...meta }) => meta,
             ),
           });
+        } else if (pathname === '/api/scheduled-tasks') {
+          if (!scheduler) throw new AppError(503, 'SCHEDULER_DISABLED', '定时任务调度器已禁用。');
+          allowMethod(request, response, ['GET', 'POST']);
+          if (request.method === 'GET') sendJson(response, 200, scheduler.list());
+          else {
+            requireMutationHeaders(request);
+            const task = await scheduler.create(await readJson(request, bodyLimit));
+            sendJson(response, 201, { task });
+          }
+        } else if (/^\/api\/scheduled-tasks\/[^/]+\/run$/.test(pathname)) {
+          if (!scheduler) throw new AppError(503, 'SCHEDULER_DISABLED', '定时任务调度器已禁用。');
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          fields(await readJson(request, bodyLimit), [], '立即运行定时任务请求');
+          sendJson(response, 202, await scheduler.runNow(pathname.split('/')[3]));
+        } else if (/^\/api\/scheduled-tasks\/[^/]+$/.test(pathname)) {
+          if (!scheduler) throw new AppError(503, 'SCHEDULER_DISABLED', '定时任务调度器已禁用。');
+          allowMethod(request, response, ['PUT', 'DELETE']);
+          requireMutationHeaders(request);
+          const taskId = pathname.split('/')[3];
+          if (request.method === 'PUT') {
+            const task = await scheduler.update(taskId, await readJson(request, bodyLimit));
+            sendJson(response, 200, { task });
+          } else {
+            fields(await readJson(request, bodyLimit), [], '删除定时任务请求');
+            sendJson(response, 200, await scheduler.remove(taskId));
+          }
         } else if (pathname === '/api/persona-memory') {
           allowMethod(request, response, ['GET', 'PUT']);
           if (request.method === 'GET') {
@@ -1357,7 +1482,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {
@@ -1419,6 +1544,8 @@ export async function createApp(options = {}) {
   };
   const closeStores = () => {
     closingStores ??= (async () => {
+      // Stop the scheduler (aborting unattended runs) before stores close.
+      await scheduler?.close().catch(() => {});
       const results = await Promise.allSettled([
         Promise.resolve().then(() => capabilities.close()),
         closeGateway(),
@@ -1440,6 +1567,7 @@ export async function createApp(options = {}) {
     chatStore: { value: chatStore },
     capabilityService: { value: capabilities },
     modelGateway: { value: modelGateway },
+    scheduler: { value: scheduler },
     config: {
       value: Object.freeze({
         rootDirectory: adapter.rootDirectory,

@@ -236,6 +236,11 @@ export async function runAgentLoop({
   sendEvent,
   onDelta,
   onReasoning,
+  // Scheduled runs are unattended: tools that would need approval are
+  // denied immediately (and recorded) instead of hanging on a card
+  // nobody will see. Tiers that auto-run (workspace file_write, full)
+  // are unaffected.
+  unattended = false,
 }) {
   const settings = await capabilities.getToolSettings();
   // Permission tier: per-send override (conversation menu) wins, then the
@@ -564,6 +569,31 @@ export async function runAgentLoop({
           },
         }),
         '仅可查看模式，未执行',
+      );
+    }
+    if (
+      needsApproval &&
+      !workspaceAuto &&
+      unattended &&
+      (permission === 'auto-review' || permission === 'workspace')
+    ) {
+      announceTool('awaiting_approval');
+      segments.push({
+        type: 'approval',
+        name: displayName,
+        risk,
+        summary,
+        decision: 'deny',
+      });
+      return finish(
+        'denied',
+        toolOutputText({
+          error: {
+            code: 'TOOL_DENIED_UNATTENDED',
+            message: `定时任务无人值守：工具 ${displayName} 需要审批，已自动拒绝且未执行。不要重试该工具，请改用无需审批的方式或直接回答并说明。`,
+          },
+        }),
+        '无人值守，审批类工具已自动拒绝，未执行',
       );
     }
     if (

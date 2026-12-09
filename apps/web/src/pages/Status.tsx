@@ -8,14 +8,17 @@ import {
   Laptop,
   ListTodo,
   Monitor,
+  Pause,
+  Play,
+  Plus,
   Save,
   Server,
   ShieldCheck,
   Smartphone,
 } from 'lucide-react';
-import { Badge, Tabs } from '../components';
+import { Badge, Modal, Switch, Tabs } from '../components';
 import { request } from '../runtime';
-import { PERMISSION_LABEL, type PermissionMode } from '../tools-runtime';
+import { PERMISSION_LABEL, PERMISSION_OPTIONS, type PermissionMode } from '../tools-runtime';
 import type { StatusTab } from '../domain/types';
 
 // Real status page (no demo data): tasks = in-flight generations +
@@ -45,10 +48,50 @@ interface PersonaFile {
   hasDefault?: boolean;
   isDefault?: boolean;
 }
+type Schedule =
+  | { type: 'cron'; expression: string }
+  | { type: 'daily'; time: string }
+  | { type: 'interval'; minutes: number };
+interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  projectId: string;
+  model: string | null;
+  permissionMode: PermissionMode;
+  enabled: boolean;
+  schedule: Schedule;
+  scheduleLabel: string;
+  missedPolicy: 'skip' | 'run-once';
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  nextRunAt: string | null;
+  running: boolean;
+}
+interface ScheduledRun {
+  id: string;
+  taskId: string;
+  taskName: string;
+  trigger: string;
+  status: string;
+  startedAt: string;
+  endedAt: string | null;
+  conversationId: string | null;
+  error: string | null;
+}
 interface StatusData {
   tasks: {
-    active: { id: string; conversationId: string; model: string | null; startedAt: string }[];
+    active: {
+      id: string;
+      conversationId: string;
+      model: string | null;
+      startedAt: string;
+      scheduledTask?: string;
+    }[];
     logs: ToolLog[];
+    scheduled: ScheduledTask[];
+    scheduledRuns: ScheduledRun[];
+    timezone: string;
     scheduledNote: string;
   };
   permissions: {
@@ -102,18 +145,34 @@ function formatUptime(seconds: number) {
   return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分钟`;
 }
 
+const RUN_STATUS_LABEL: Record<string, string> = {
+  running: '运行中',
+  succeeded: '成功',
+  failed: '失败',
+  skipped: '已跳过',
+};
+const TRIGGER_LABEL: Record<string, string> = {
+  schedule: '定时',
+  manual: '手动',
+  missed: '错过补跑',
+};
+
 export function StatusPage({
   notify,
   activeTab: tab,
   onTabChange: setTab,
   projectId,
+  projects = [],
   onOpenSettings,
+  onOpenConversation,
 }: {
   notify: (text: string) => void;
   activeTab: StatusTab;
   onTabChange: (tab: StatusTab) => void;
   projectId: string;
+  projects?: { id: string; name: string }[];
   onOpenSettings: () => void;
+  onOpenConversation?: (projectId: string, conversationId: string) => void;
 }) {
   const [data, setData] = useState<StatusData | null>(null);
   const [error, setError] = useState('');
@@ -123,6 +182,22 @@ export function StatusPage({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState(false);
+  const [taskForm, setTaskForm] = useState<null | {
+    id: string | null;
+    name: string;
+    prompt: string;
+    projectId: string;
+    model: string;
+    permissionMode: PermissionMode;
+    enabled: boolean;
+    scheduleType: Schedule['type'];
+    time: string;
+    expression: string;
+    minutes: string;
+    missedPolicy: 'skip' | 'run-once';
+  }>(null);
+  const [taskBusy, setTaskBusy] = useState(false);
+  const [confirmDeleteTask, setConfirmDeleteTask] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -143,6 +218,13 @@ export function StatusPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Keep scheduled-task state (running / next run / records) fresh.
+  useEffect(() => {
+    if (tab !== 'tasks') return;
+    const timer = setInterval(() => void load(), 10_000);
+    return () => clearInterval(timer);
+  }, [tab, load]);
 
   const current = files.find((file) => `${file.scope}:${file.kind}` === selected);
   const [selectedScope, selectedKind] = selected.split(':');
@@ -221,6 +303,87 @@ export function StatusPage({
     }
   }
 
+  const scheduledTasks = data?.tasks.scheduled ?? [];
+  const scheduledRuns = data?.tasks.scheduledRuns ?? [];
+
+  function openTaskForm(task?: ScheduledTask) {
+    setTaskForm(
+      task
+        ? {
+            id: task.id,
+            name: task.name,
+            prompt: task.prompt,
+            projectId: task.projectId,
+            model: task.model ?? '',
+            permissionMode: task.permissionMode,
+            enabled: task.enabled,
+            scheduleType: task.schedule.type,
+            time: task.schedule.type === 'daily' ? task.schedule.time : '09:00',
+            expression: task.schedule.type === 'cron' ? task.schedule.expression : '0 9 * * *',
+            minutes: task.schedule.type === 'interval' ? String(task.schedule.minutes) : '60',
+            missedPolicy: task.missedPolicy,
+          }
+        : {
+            id: null,
+            name: '',
+            prompt: '',
+            projectId,
+            model: '',
+            permissionMode: 'workspace',
+            enabled: true,
+            scheduleType: 'daily',
+            time: '09:00',
+            expression: '0 9 * * *',
+            minutes: '60',
+            missedPolicy: 'skip',
+          },
+    );
+  }
+
+  async function taskRequest(path: string, method: string, body: unknown, done: string) {
+    if (taskBusy) return false;
+    setTaskBusy(true);
+    try {
+      await request(path, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+        body: JSON.stringify(body),
+      });
+      notify(done);
+      await load();
+      return true;
+    } catch (taskError) {
+      notify(taskError instanceof Error ? taskError.message : '定时任务操作失败。');
+      return false;
+    } finally {
+      setTaskBusy(false);
+    }
+  }
+
+  async function saveTask() {
+    if (!taskForm) return;
+    const schedule: Schedule =
+      taskForm.scheduleType === 'daily'
+        ? { type: 'daily', time: taskForm.time }
+        : taskForm.scheduleType === 'cron'
+          ? { type: 'cron', expression: taskForm.expression.trim() }
+          : { type: 'interval', minutes: Number(taskForm.minutes) };
+    const body = {
+      name: taskForm.name.trim(),
+      prompt: taskForm.prompt,
+      projectId: taskForm.projectId,
+      model: taskForm.model.trim() || null,
+      permissionMode: taskForm.permissionMode,
+      enabled: taskForm.enabled,
+      schedule,
+      missedPolicy: taskForm.missedPolicy,
+    };
+    const ok = taskForm.id
+      ? await taskRequest(`/api/scheduled-tasks/${taskForm.id}`, 'PUT', body, '定时任务已保存。')
+      : await taskRequest('/api/scheduled-tasks', 'POST', body, '定时任务已创建。');
+    if (ok) setTaskForm(null);
+  }
+
   const tabs = [
     { id: 'tasks' as const, label: '任务', icon: ListTodo, count: data?.tasks.active.length },
     { id: 'permissions' as const, label: '授权', icon: KeyRound },
@@ -255,21 +418,15 @@ export function StatusPage({
               <div className="stats-grid">
                 {[
                   { label: '进行中生成', value: data.tasks.active.length, icon: Activity },
+                  { label: '定时任务', value: scheduledTasks.length, icon: ListTodo },
                   {
-                    label: '工具调用记录',
-                    value: data.tasks.logs.length,
-                    icon: ListTodo,
-                  },
-                  {
-                    label: '调用成功',
-                    value: data.tasks.logs.filter((log) => log.status === 'succeeded').length,
+                    label: '已启用',
+                    value: scheduledTasks.filter((task) => task.enabled).length,
                     icon: CheckCircle2,
                   },
                   {
-                    label: '失败/拒绝',
-                    value: data.tasks.logs.filter((log) =>
-                      ['failed', 'denied', 'timeout'].includes(log.status ?? ''),
-                    ).length,
+                    label: '运行记录',
+                    value: scheduledRuns.length,
                     icon: Clock3,
                   },
                 ].map(({ label, value, icon: Icon }) => (
@@ -284,34 +441,227 @@ export function StatusPage({
                   </div>
                 ))}
               </div>
-              {data.tasks.active.length > 0 ? (
+
+              <div className="list-toolbar">
+                <h3 className="status-section-title">定时任务</h3>
+                <button
+                  type="button"
+                  className="button button-primary button-small"
+                  onClick={() => openTaskForm()}
+                >
+                  <Plus size={15} />
+                  新建定时任务
+                </button>
+              </div>
+              {scheduledTasks.length === 0 ? (
+                <div className="empty-list">
+                  <ListTodo size={28} />
+                  <h3>还没有定时任务</h3>
+                  <p>
+                    新建一个，例如每天 9
+                    点自动签到、整理文件。到点会自动开会话运行，结果落在对应项目会话里。
+                  </p>
+                </div>
+              ) : (
                 <div className="task-list">
-                  {data.tasks.active.map((task) => (
+                  {scheduledTasks.map((task) => (
                     <article className="task-card" key={task.id}>
                       <span className="task-symbol purple">
-                        <Activity size={21} />
+                        <Clock3 size={21} />
                       </span>
                       <div className="task-content">
                         <div className="task-title">
-                          <h3>正在生成回复</h3>
-                          <Badge tone="purple">进行中</Badge>
+                          <h3>{task.name}</h3>
+                          <Badge tone={task.running ? 'purple' : task.enabled ? 'green' : 'gray'}>
+                            {task.running ? '运行中' : task.enabled ? '已启用' : '已暂停'}
+                          </Badge>
+                          {task.permissionMode === 'full' && <Badge tone="red">完全权限</Badge>}
                         </div>
-                        <p>
-                          会话 {task.conversationId}
-                          {task.model ? ` · ${task.model}` : ''} · 开始于{' '}
-                          {new Date(task.startedAt).toLocaleTimeString()}
-                        </p>
+                        <p>{task.prompt}</p>
+                        <div className="task-meta">
+                          <span>{task.scheduleLabel}</span>
+                          <span>
+                            项目{' '}
+                            {projects.find((project) => project.id === task.projectId)?.name ??
+                              task.projectId}
+                          </span>
+                          <span>{PERMISSION_LABEL[task.permissionMode]}</span>
+                          <span>
+                            {task.enabled && task.nextRunAt
+                              ? `下次 ${new Date(task.nextRunAt).toLocaleString()}`
+                              : '无下次运行'}
+                          </span>
+                          {task.lastRunAt && (
+                            <span>
+                              上次 {new Date(task.lastRunAt).toLocaleString()}
+                              {task.lastStatus
+                                ? ` · ${RUN_STATUS_LABEL[task.lastStatus] ?? task.lastStatus}`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+                        <div className="scheduled-actions">
+                          <button
+                            type="button"
+                            className="button button-secondary button-small"
+                            disabled={taskBusy || task.running}
+                            onClick={() =>
+                              void taskRequest(
+                                `/api/scheduled-tasks/${task.id}/run`,
+                                'POST',
+                                {},
+                                `「${task.name}」已开始运行。`,
+                              )
+                            }
+                          >
+                            <Play size={14} />
+                            立即运行
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary button-small"
+                            disabled={taskBusy}
+                            onClick={() => openTaskForm(task)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary button-small"
+                            disabled={taskBusy}
+                            onClick={() =>
+                              void taskRequest(
+                                `/api/scheduled-tasks/${task.id}`,
+                                'PUT',
+                                { enabled: !task.enabled },
+                                task.enabled
+                                  ? `「${task.name}」已暂停。`
+                                  : `「${task.name}」已启用。`,
+                              )
+                            }
+                          >
+                            {task.enabled ? <Pause size={14} /> : <Play size={14} />}
+                            {task.enabled ? '暂停' : '启用'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-secondary button-small"
+                            disabled={taskBusy || task.running}
+                            onClick={() => {
+                              if (confirmDeleteTask !== task.id) {
+                                setConfirmDeleteTask(task.id);
+                                return;
+                              }
+                              setConfirmDeleteTask('');
+                              void taskRequest(
+                                `/api/scheduled-tasks/${task.id}`,
+                                'DELETE',
+                                {},
+                                `「${task.name}」已删除。`,
+                              );
+                            }}
+                          >
+                            {confirmDeleteTask === task.id ? '确认删除？' : '删除'}
+                          </button>
+                        </div>
                       </div>
                     </article>
                   ))}
                 </div>
+              )}
+              <div className="subtle-notice">
+                <Clock3 size={14} />
+                {data.tasks.scheduledNote} 时间按本机时区（{data.tasks.timezone}
+                ）；无人值守时需要审批的工具会自动拒绝并记录，不会挂起等待。
+              </div>
+
+              <h3 className="status-section-title">运行记录</h3>
+              {scheduledRuns.length === 0 ? (
+                <p className="subtle-notice">还没有定时任务运行记录。</p>
               ) : (
-                <div className="empty-list">
-                  <ListTodo size={28} />
-                  <h3>当前没有进行中的生成</h3>
-                  <p>在对话页发送消息后，这里会显示真实的进行中任务。</p>
+                <div className="task-list">
+                  {scheduledRuns.slice(0, 20).map((run) => {
+                    const owner = scheduledTasks.find((task) => task.id === run.taskId);
+                    return (
+                      <article className="task-card" key={run.id}>
+                        <div className="task-content">
+                          <div className="task-title">
+                            <h3>{run.taskName}</h3>
+                            <Badge
+                              tone={
+                                run.status === 'succeeded'
+                                  ? 'green'
+                                  : run.status === 'running'
+                                    ? 'purple'
+                                    : run.status === 'skipped'
+                                      ? 'gray'
+                                      : 'red'
+                              }
+                            >
+                              {RUN_STATUS_LABEL[run.status] ?? run.status}
+                            </Badge>
+                            <Badge>{TRIGGER_LABEL[run.trigger] ?? run.trigger}</Badge>
+                          </div>
+                          {run.error && <p>{run.error}</p>}
+                          <div className="task-meta">
+                            <span>开始 {new Date(run.startedAt).toLocaleString()}</span>
+                            {run.endedAt && (
+                              <span>结束 {new Date(run.endedAt).toLocaleString()}</span>
+                            )}
+                          </div>
+                          {run.conversationId && onOpenConversation && (
+                            <div className="scheduled-actions">
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                onClick={() =>
+                                  onOpenConversation(
+                                    owner?.projectId ?? projectId,
+                                    run.conversationId!,
+                                  )
+                                }
+                              >
+                                查看会话
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
                 </div>
               )}
+
+              {data.tasks.active.length > 0 && (
+                <>
+                  <h3 className="status-section-title">进行中生成</h3>
+                  <div className="task-list">
+                    {data.tasks.active.map((task) => (
+                      <article className="task-card" key={task.id}>
+                        <span className="task-symbol purple">
+                          <Activity size={21} />
+                        </span>
+                        <div className="task-content">
+                          <div className="task-title">
+                            <h3>
+                              {task.scheduledTask
+                                ? `定时任务：${task.scheduledTask}`
+                                : '正在生成回复'}
+                            </h3>
+                            <Badge tone="purple">进行中</Badge>
+                          </div>
+                          <p>
+                            会话 {task.conversationId}
+                            {task.model ? ` · ${task.model}` : ''} · 开始于{' '}
+                            {new Date(task.startedAt).toLocaleTimeString()}
+                          </p>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                </>
+              )}
+
               <h3 className="status-section-title">最近工具调用</h3>
               {data.tasks.logs.length === 0 ? (
                 <p className="subtle-notice">还没有工具调用记录。</p>
@@ -346,10 +696,6 @@ export function StatusPage({
                   ))}
                 </div>
               )}
-              <div className="subtle-notice">
-                <Clock3 size={14} />
-                {data.tasks.scheduledNote}
-              </div>
             </>
           )}
           {tab === 'permissions' && (
@@ -629,6 +975,207 @@ export function StatusPage({
             </>
           )}
         </div>
+      )}
+      {taskForm && (
+        <Modal
+          title={taskForm.id ? '编辑定时任务' : '新建定时任务'}
+          subtitle="到点自动开新会话运行，结果落在项目会话里。无人值守时需要审批的工具会自动拒绝。"
+          onClose={() => setTaskForm(null)}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveTask();
+            }}
+          >
+            <label className="field-label" htmlFor="scheduled-name">
+              任务名称
+            </label>
+            <input
+              id="scheduled-name"
+              className="text-input"
+              required
+              maxLength={80}
+              data-autofocus
+              value={taskForm.name}
+              onChange={(event) => setTaskForm({ ...taskForm, name: event.target.value })}
+              placeholder="例如 每日签到"
+            />
+            <label className="field-label" htmlFor="scheduled-prompt">
+              任务提示词
+            </label>
+            <textarea
+              id="scheduled-prompt"
+              className="text-input form-textarea"
+              required
+              maxLength={4000}
+              value={taskForm.prompt}
+              onChange={(event) => setTaskForm({ ...taskForm, prompt: event.target.value })}
+              placeholder="到点时发给 AI 的话，例如：去星驰API签到并汇报余额"
+            />
+            <label className="field-label" htmlFor="scheduled-type">
+              定时方式
+            </label>
+            <select
+              id="scheduled-type"
+              className="text-input"
+              value={taskForm.scheduleType}
+              onChange={(event) =>
+                setTaskForm({
+                  ...taskForm,
+                  scheduleType: event.target.value as Schedule['type'],
+                })
+              }
+            >
+              <option value="daily">每天几点</option>
+              <option value="interval">间隔分钟</option>
+              <option value="cron">cron 表达式</option>
+            </select>
+            {taskForm.scheduleType === 'daily' && (
+              <>
+                <label className="field-label" htmlFor="scheduled-time">
+                  每天时间（本机时区）
+                </label>
+                <input
+                  id="scheduled-time"
+                  className="text-input"
+                  type="time"
+                  required
+                  value={taskForm.time}
+                  onChange={(event) => setTaskForm({ ...taskForm, time: event.target.value })}
+                />
+              </>
+            )}
+            {taskForm.scheduleType === 'interval' && (
+              <>
+                <label className="field-label" htmlFor="scheduled-minutes">
+                  间隔（分钟）
+                </label>
+                <input
+                  id="scheduled-minutes"
+                  className="text-input"
+                  type="number"
+                  min={1}
+                  max={43200}
+                  required
+                  value={taskForm.minutes}
+                  onChange={(event) => setTaskForm({ ...taskForm, minutes: event.target.value })}
+                />
+              </>
+            )}
+            {taskForm.scheduleType === 'cron' && (
+              <>
+                <label className="field-label" htmlFor="scheduled-cron">
+                  cron 表达式（分钟 小时 日 月 星期）
+                </label>
+                <input
+                  id="scheduled-cron"
+                  className="text-input"
+                  required
+                  value={taskForm.expression}
+                  onChange={(event) => setTaskForm({ ...taskForm, expression: event.target.value })}
+                  placeholder="0 9 * * *"
+                />
+                <p className="field-hint">
+                  支持 *、*/n、a-b、逗号列表；星期 0 或 7 为周日。例如 0 9 * * 1-5 是工作日 9 点。
+                </p>
+              </>
+            )}
+            <label className="field-label" htmlFor="scheduled-project">
+              项目
+            </label>
+            <select
+              id="scheduled-project"
+              className="text-input"
+              value={taskForm.projectId}
+              onChange={(event) => setTaskForm({ ...taskForm, projectId: event.target.value })}
+            >
+              {(projects.length ? projects : [{ id: projectId, name: '当前项目' }]).map(
+                (project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ),
+              )}
+            </select>
+            <label className="field-label" htmlFor="scheduled-model">
+              模型（留空用默认）
+            </label>
+            <input
+              id="scheduled-model"
+              className="text-input"
+              value={taskForm.model}
+              onChange={(event) => setTaskForm({ ...taskForm, model: event.target.value })}
+              placeholder="例如 xingchi/gpt-6.1-sol"
+            />
+            <label className="field-label" htmlFor="scheduled-permission">
+              授权档位
+            </label>
+            <select
+              id="scheduled-permission"
+              className="text-input"
+              value={taskForm.permissionMode}
+              onChange={(event) =>
+                setTaskForm({
+                  ...taskForm,
+                  permissionMode: event.target.value as PermissionMode,
+                })
+              }
+            >
+              {PERMISSION_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            {taskForm.permissionMode === 'full' ? (
+              <p className="form-error">
+                警告：完全权限下写入与命令执行无人值守直接运行，不弹审批，命令不是沙箱。请确认提示词可信再选。
+              </p>
+            ) : (
+              <p className="field-hint">
+                默认工作区内修改：项目内写文件自动执行；命令执行等需要审批的工具无人值守时自动拒绝并记录。
+              </p>
+            )}
+            <label className="field-label" htmlFor="scheduled-missed">
+              错过执行（关机期间）
+            </label>
+            <select
+              id="scheduled-missed"
+              className="text-input"
+              value={taskForm.missedPolicy}
+              onChange={(event) =>
+                setTaskForm({
+                  ...taskForm,
+                  missedPolicy: event.target.value as 'skip' | 'run-once',
+                })
+              }
+            >
+              <option value="skip">跳过并记录（默认）</option>
+              <option value="run-once">重启后补跑一次</option>
+            </select>
+            <div className="scheduled-enabled-row">
+              <span>启用</span>
+              <Switch
+                checked={taskForm.enabled}
+                label="启用定时任务"
+                onChange={() => setTaskForm({ ...taskForm, enabled: !taskForm.enabled })}
+              />
+            </div>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => setTaskForm(null)}
+              >
+                取消
+              </button>
+              <button type="submit" className="button button-primary" disabled={taskBusy}>
+                {taskBusy ? '保存中…' : '保存'}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </div>
   );

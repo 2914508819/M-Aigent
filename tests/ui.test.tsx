@@ -206,6 +206,8 @@ let toolSettingsState: any;
 let toolSettingsPuts: any[] = [];
 let toolLogsState: any[] = [];
 let personaFilesState: any[] = [];
+let scheduledTasksState: any[] = [];
+let scheduledRunsState: any[] = [];
 function resetPersonaFiles() {
   personaFilesState = [
     ['global', 'system', 'SYSTEM.md', '全局系统提示词'],
@@ -365,8 +367,10 @@ globalThis.fetch = async (input, options) => {
       tasks: {
         active: [],
         logs: structuredClone(toolLogsState),
-        scheduled: [],
-        scheduledNote: '定时任务尚未接入：当前没有调度器，不会后台自动运行。',
+        scheduled: structuredClone(scheduledTasksState),
+        scheduledRuns: structuredClone(scheduledRunsState),
+        timezone: 'Asia/Shanghai',
+        scheduledNote: '调度器运行中：到点自动开会话运行，结果在对应项目会话里查看。',
       },
       permissions: {
         permissionMode: toolSettingsState.permissionMode,
@@ -381,7 +385,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.1.9.2',
+        version: '0.1.10.0',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -394,6 +398,51 @@ globalThis.fetch = async (input, options) => {
       },
       personaFiles: [],
     });
+  if (path === '/api/scheduled-tasks' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    const task = {
+      id: `task-${scheduledTasksState.length + 1}`,
+      ...body,
+      scheduleLabel:
+        body.schedule.type === 'daily'
+          ? `每天 ${body.schedule.time}`
+          : body.schedule.type === 'cron'
+            ? `cron ${body.schedule.expression}`
+            : `每 ${body.schedule.minutes} 分钟`,
+      lastRunAt: null,
+      lastStatus: null,
+      nextRunAt: body.enabled ? '2026-12-11T01:00:00.000Z' : null,
+      running: false,
+    };
+    scheduledTasksState.push(task);
+    return json({ task: structuredClone(task) }, 201);
+  }
+  if (/^\/api\/scheduled-tasks\/[^/]+\/run$/.test(path) && method === 'POST') {
+    const task = scheduledTasksState.find((item: any) => path.includes(item.id));
+    scheduledRunsState.unshift({
+      id: `run-${scheduledRunsState.length + 1}`,
+      taskId: task?.id,
+      taskName: task?.name,
+      trigger: 'manual',
+      status: 'succeeded',
+      startedAt: '2026-12-10T01:00:00.000Z',
+      endedAt: '2026-12-10T01:00:05.000Z',
+      conversationId: null,
+      error: null,
+    });
+    return json({ accepted: true, taskId: task?.id }, 202);
+  }
+  if (/^\/api\/scheduled-tasks\/[^/]+$/.test(path) && method === 'PUT') {
+    const body = JSON.parse(String(options?.body));
+    const task = scheduledTasksState.find((item: any) => path.endsWith(item.id));
+    Object.assign(task, body);
+    task.nextRunAt = task.enabled ? '2026-12-11T01:00:00.000Z' : null;
+    return json({ task: structuredClone(task) });
+  }
+  if (/^\/api\/scheduled-tasks\/[^/]+$/.test(path) && method === 'DELETE') {
+    scheduledTasksState = scheduledTasksState.filter((item: any) => !path.endsWith(item.id));
+    return json({ deleted: true });
+  }
   if (path.startsWith('/api/persona-memory') && method === 'GET') {
     const url = new URL(path, 'http://local');
     const q = url.searchParams.get('q');
@@ -469,7 +518,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.1.9.2' },
+      app: { name: 'M-Aigent', version: '0.1.10.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -522,7 +571,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.1.9.2', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.1.10.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -1134,6 +1183,8 @@ beforeEach(() => {
   };
   toolSettingsPuts = [];
   toolLogsState = [];
+  scheduledTasksState = [];
+  scheduledRunsState = [];
   resetPersonaFiles();
   approvalPosts = [];
   failCapabilities = false;
@@ -1393,7 +1444,7 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
       assert.equal(within(page).queryByRole('button', { name: /添加/ }), null);
     } else {
       // 状态页真实数据：任务页签来自后端，不再有演示数据徽章。
-      assert.ok(await within(page).findByText(/当前没有进行中的生成|正在生成回复/));
+      assert.ok(await within(page).findByRole('heading', { name: /还没有定时任务|正在生成回复/ }));
       assert.equal(within(page).queryByText('演示数据', { exact: true }), null);
     }
   }
@@ -2119,8 +2170,9 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
     within(screen.getByRole('tablist', { name: '状态分类' })).getAllByRole('tab').length,
     4,
   );
-  assert.ok(await screen.findByText('当前没有进行中的生成', { exact: true }));
-  assert.match(document.body.textContent ?? '', /定时任务尚未接入/);
+  assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
+  assert.match(document.body.textContent ?? '', /调度器运行中/);
+  assert.ok(screen.getByRole('button', { name: /新建定时任务/ }));
   assert.equal(screen.queryByRole('button', { name: /演示/ }), null);
   await user.click(screen.getByRole('tab', { name: '授权', exact: true }));
   assert.match(document.body.textContent ?? '', /当前授权档位：/);
@@ -2130,6 +2182,32 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
   assert.ok(screen.getByRole('heading', { name: '自有桥（待写）', exact: true }));
   assert.ok(screen.getByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
   assert.match(document.body.textContent ?? '', /过渡通道，后续移除/);
+});
+
+test('定时任务：新建、立即运行、暂停、删除都在状态页任务页签完成', async () => {
+  const user = await start();
+  await navigate(user, '状态');
+  await user.click(await screen.findByRole('button', { name: /新建定时任务/ }));
+  await user.type(screen.getByLabelText('任务名称', { exact: true }), '每日签到');
+  await user.type(screen.getByLabelText('任务提示词', { exact: true }), '签到并汇报余额');
+  // Default tier is workspace; choosing full must show the warning.
+  const permission = screen.getByLabelText('授权档位', { exact: true }) as HTMLSelectElement;
+  assert.equal(permission.value, 'workspace');
+  await user.selectOptions(permission, 'full');
+  assert.match(document.body.textContent ?? '', /警告：完全权限/);
+  await user.selectOptions(permission, 'workspace');
+  await user.click(screen.getByRole('button', { name: '保存', exact: true }));
+  assert.ok(await screen.findByRole('heading', { name: '每日签到', exact: true }));
+  assert.match(document.body.textContent ?? '', /每天 09:00/);
+  assert.match(document.body.textContent ?? '', /下次/);
+  await user.click(screen.getByRole('button', { name: /立即运行/ }));
+  assert.ok(await screen.findByRole('heading', { name: '运行记录', exact: true }));
+  await waitFor(() => assert.match(document.body.textContent ?? '', /成功/));
+  await user.click(screen.getByRole('button', { name: /暂停/ }));
+  await waitFor(() => assert.match(document.body.textContent ?? '', /已暂停/));
+  await user.click(screen.getByRole('button', { name: '删除', exact: true }));
+  await user.click(screen.getByRole('button', { name: '确认删除？', exact: true }));
+  assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
 });
 
 test('状态与工具分类在浅深主题切换时始终只有一个选中按钮', async () => {

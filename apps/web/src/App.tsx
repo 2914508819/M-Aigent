@@ -1144,7 +1144,20 @@ export function App() {
               activeTab={statusTab}
               onTabChange={setStatusTab}
               projectId={activeProject.id}
+              projects={state.projects
+                .filter((project) => project.kind === 'project' || project.kind === 'root')
+                .map((project) => ({ id: project.id, name: project.name }))}
               onOpenSettings={() => navigate('settings')}
+              onOpenConversation={(projectId, conversationId) => {
+                void chats.refresh().then(() => {
+                  update((current) => ({
+                    ...current,
+                    activeProjectId: projectId,
+                    activeConversationId: conversationId,
+                  }));
+                  navigate('chat');
+                });
+              }}
             />
           )}
           {page === 'tools' && <ToolsPage hints={state.settings.hints} notify={setToast} />}

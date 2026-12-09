@@ -7015,3 +7015,22 @@ select {
   border-radius: 50%;
   background: var(--green);
 }
+
+.scheduled-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.scheduled-enabled-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 18px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--secondary);
+}
+.list-toolbar .status-section-title {
+  margin: 0;
+}

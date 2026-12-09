@@ -46,20 +46,23 @@ const put = (url, body) =>
     body: JSON.stringify(body),
   }).then(async (r) => ({ status: r.status, body: await r.json() }));
 
-test('状态页真实数据：任务/授权/设备来自后端，定时任务如实标注未接入', async (t) => {
+test('状态页真实数据：任务/授权/设备来自后端，含定时任务调度器状态', async (t) => {
   const f = await fixture(t, async () => ({ model: 'fake/m', content: '好' }));
   const response = await fetch(`${f.url}/api/status?projectId=${ROOT_PROJECT_ID}`);
   assert.equal(response.status, 200);
   const status = await response.json();
   assert.deepEqual(status.tasks.active, []);
-  assert.match(status.tasks.scheduledNote, /尚未接入/);
+  assert.match(status.tasks.scheduledNote, /调度器运行中/);
+  assert.deepEqual(status.tasks.scheduled, []);
+  assert.deepEqual(status.tasks.scheduledRuns, []);
+  assert.ok(status.tasks.timezone);
   assert.ok(status.permissions.permissionMode);
   assert.ok(status.permissions.toolsTotal > 0);
   assert.ok(status.permissions.toolsByKind.builtin.total > 0);
   assert.ok(status.permissions.toolsByKind.dsha.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '0.1.9.2');
+  assert.equal(status.device.version, '0.1.10.0');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.dsha.configured, 'boolean');

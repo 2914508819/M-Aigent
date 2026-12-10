@@ -83,9 +83,27 @@ export async function createCapabilityService(options) {
   let dshaClient;
   let personaMemory;
   const failures = [];
-  const resolveContext = async (conversationId = ROOT_CONVERSATION_ID) => {
+  // Tool context is ALWAYS derived from the calling conversation's own
+  // projectId (a subagent child conversation carries the parent's
+  // project). A missing conversationId is a programming error: never
+  // silently fall back to the root conversation / workspace root,
+  // which made read-only subagents list the host root instead of
+  // their project directory (BUG-1, 0.2.1.1 report).
+  const resolveContext = async (conversationId) => {
+    if (typeof conversationId !== 'string' || !conversationId)
+      throw new AppError(
+        500,
+        'PROJECT_CONTEXT_MISSING',
+        '工具调用缺少会话上下文，无法确定项目目录，已拒绝执行。',
+      );
     identifier(conversationId, 'conversationId');
     const { conversation } = await chatStore.getConversation(conversationId);
+    if (!conversation?.projectId)
+      throw new AppError(
+        500,
+        'PROJECT_CONTEXT_MISSING',
+        '当前会话没有所属项目，无法确定项目目录，已拒绝执行。',
+      );
     return {
       sessionId: conversation.id,
       conversationId: conversation.id,
@@ -96,6 +114,12 @@ export async function createCapabilityService(options) {
   // Host-side project directory resolution for workspace tools. The model
   // only ever supplies paths relative to this directory.
   const resolveProjectDirectory = async (projectId) => {
+    if (typeof projectId !== 'string' || !projectId)
+      throw new AppError(
+        500,
+        'PROJECT_CONTEXT_MISSING',
+        '缺少 projectId，无法确定项目目录，已拒绝执行（不会回落到工作根）。',
+      );
     if (projectId === ROOT_PROJECT_ID) return adapter.rootDirectory;
     const result = await adapter.getProject(projectId);
     if (!result || result.missing || result.project?.directoryStatus === 'missing') return null;
@@ -337,6 +361,8 @@ export async function createCapabilityService(options) {
       return toolSettings.list(limit);
     },
     async catalog(conversationId = ROOT_CONVERSATION_ID) {
+      // Explicit default for the tools-page catalog only; tool
+      // execution always passes the real conversation id.
       const context = await resolveContext(conversationId);
       const settings = await toolSettings.get();
       return {

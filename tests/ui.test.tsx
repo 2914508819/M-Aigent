@@ -390,7 +390,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.2.1.1',
+        version: '0.2.1.2',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -530,7 +530,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.2.1.1' },
+      app: { name: 'M-Aigent', version: '0.2.1.2' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -583,7 +583,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.2.1.1', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.1.2', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -3852,7 +3852,7 @@ test('审批卡过期后显示默认拒绝且按钮不可点', async () => {
   assert.equal(decided, 0);
 });
 
-test('助手媒体：视频/音频播放器与下载卡片走项目媒体约定', async () => {
+test('助手媒体：视频/音频播放器与文件预览卡走项目媒体约定', async () => {
   const { MarkdownMessage, mediaUrl } = await import('../apps/web/src/Markdown');
   assert.equal(
     mediaUrl('out/clip.mp4', 'conv-1'),
@@ -3874,9 +3874,9 @@ test('助手媒体：视频/音频播放器与下载卡片走项目媒体约定'
   const audio = document.querySelector('audio.md-audio') as HTMLAudioElement;
   assert.ok(audio);
   assert.equal(audio.controls, true);
-  const card = document.querySelector('a.md-download-card') as HTMLAnchorElement;
-  assert.ok(card);
-  assert.ok(card.href.includes('download=1'));
+  // File card opens the read-only preview (download lives inside it).
+  const card = screen.getByRole('button', { name: '预览 report.pdf', exact: true });
+  assert.ok(card.className.includes('md-download-card'));
 });
 
 test('吐字队列：批式增量逐帧释放，单帧≤5字，间隔≤2帧，屏障保序', async () => {
@@ -4568,4 +4568,93 @@ test('对话搜索：抽屉顶部搜索，结果点击跳回会话并高亮命�
     assert.ok(hit, '命中消息高亮');
     assert.equal(hit.getAttribute('data-message-id'), 'search-ui-msg-2');
   });
+});
+
+test('对话追加 UI：干活中空输入只有暂停，有内容暂停与发送并排，点发送走追加', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversation],
+  };
+  const appended: string[] = [];
+  await act(async () => {
+    render(
+      <ChatPage
+        project={project}
+        conversation={conversation}
+        notify={() => {}}
+        hints
+        connected
+        chatReady
+        sending
+        streaming={{ text: '正在干活', reasoning: '', toolSteps: [], approvals: [] }}
+        stopStreaming={() => {}}
+        sendMessage={async () => true}
+        appendMessage={async (_conversation: any, text: string) => {
+          appended.push(text);
+          return true;
+        }}
+        retryMessage={() => {}}
+        openMigration={() => {}}
+        openStatus={() => {}}
+      />,
+    );
+  });
+  // Empty composer while working: only pause, no send.
+  assert.ok(screen.getByRole('button', { name: '停止生成', exact: true }));
+  assert.equal(screen.queryByRole('button', { name: '追加发送', exact: true }), null);
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '改成蓝色');
+  // Content present: pause shifts aside, send appears next to it.
+  assert.ok(screen.getByRole('button', { name: '停止生成', exact: true }));
+  const appendButton = screen.getByRole('button', { name: '追加发送', exact: true });
+  await user.click(appendButton);
+  await waitFor(() => assert.deepEqual(appended, ['改成蓝色']));
+  await waitFor(() => assert.ok(screen.getByText(/已追加：改成蓝色/)));
+  // Draft cleared after append: back to pause only.
+  assert.equal(screen.queryByRole('button', { name: '追加发送', exact: true }), null);
+});
+
+test('文件预览卡：点开只读预览，Markdown 渲染，可关闭', async () => {
+  const { FilePreviewCard } = await import('../apps/web/src/Markdown');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('# 报告标题\n\n正文内容', { status: 200 })) as typeof fetch;
+  try {
+    await act(async () => {
+      render(
+        <FilePreviewCard
+          target={{
+            name: 'report.md',
+            url: '/api/media?conversationId=x&path=report.md',
+            downloadUrl: '/api/media?conversationId=x&path=report.md&download=1',
+          }}
+          conversationId="x"
+        />,
+      );
+    });
+    const user = userEvent.setup({ document: dom.window.document });
+    await user.click(screen.getByRole('button', { name: '预览 report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 report.md' })));
+    await waitFor(() => assert.ok(screen.getByText('报告标题')));
+    assert.ok(screen.getByText('只读预览'));
+    assert.ok(screen.getByText('正文内容'));
+    await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 report.md' }), null),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

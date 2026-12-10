@@ -10,6 +10,7 @@ import { ROOT_PROJECT_ID, uid } from './domain/project';
 import { ROOT_CONVERSATION_ID } from '../../shared/chat-contract.mjs';
 import { ApiError, type WorkspaceSnapshot } from './runtime';
 import {
+  appendDuringGeneration,
   appendMessageStream,
   branchConversation as branchConversationRequest,
   branchConversationAtMessage as branchAtMessageRequest,
@@ -674,6 +675,22 @@ export function useConversations({
           });
         });
       },
+      onAppendNote: (message) =>
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            if (prior.timeline?.some((item) => item.kind === 'note' && item.text === message))
+              return current;
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                timeline: [...(prior.timeline ?? []), { kind: 'note' as const, text: message }],
+              },
+            };
+          });
+        }),
     };
     return { handlers, smoother };
   }, []);
@@ -954,6 +971,39 @@ export function useConversations({
       return true;
     },
     [deliver, remember, update],
+  );
+
+  // Mid-generation append (纠偏): saved + queued server-side into the
+  // live run; the model sees it next round, or it auto-runs as the
+  // next turn. Returns false (draft kept by caller) when generation
+  // already ended, so nothing is lost or duplicated.
+  const appendDuring = useCallback(
+    async (
+      conversation: Conversation,
+      text: string,
+      attachments: import('./domain/types').MessageAttachment[],
+      model?: string,
+      permissionMode?: PermissionMode,
+    ) => {
+      try {
+        const result = await appendDuringGeneration(conversation.id, {
+          id: uid('message'),
+          text,
+          ...(attachments.length ? { attachments } : {}),
+          ...(model ? { model } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
+        });
+        apply([result.conversation]);
+        context.current.notify(result.note ?? '已追加：模型会在下一轮看到你的纠偏。');
+        return true;
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.code === 'NO_ACTIVE_GENERATION')
+          context.current.notify('生成刚结束，追加未发送，内容还在输入框里，点发送即可。');
+        else context.current.notify(`追加失败，内容还在输入框里：${(failure as Error).message}`);
+        return false;
+      }
+    },
+    [apply],
   );
 
   const retry = useCallback(
@@ -1277,6 +1327,7 @@ export function useConversations({
     forgetProject,
     applyServerConversations: apply,
     send,
+    appendDuring,
     retry,
     regenerate,
     regenerating,

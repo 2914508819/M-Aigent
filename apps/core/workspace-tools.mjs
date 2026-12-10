@@ -23,6 +23,12 @@ const known = (status, code, message) =>
 const inside = (root, target) => target === root || target.startsWith(`${root}${path.sep}`);
 
 async function projectRoot(resolveProjectDirectory, context) {
+  if (!context?.projectId)
+    throw known(
+      500,
+      'PROJECT_CONTEXT_MISSING',
+      '工具上下文缺少 projectId，无法确定项目目录，已拒绝执行（不会回落到工作根）。',
+    );
   const directory = await resolveProjectDirectory(context.projectId);
   if (typeof directory !== 'string' || !directory)
     throw known(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前会话所属项目目录不存在。');
@@ -108,6 +114,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
             throw known(415, 'TOOL_BINARY_FILE', '该文件疑似二进制，file_read 仅读取文本。');
           return {
             path: display(root, target),
+            projectRoot: root,
             content: new TextDecoder('utf-8').decode(slice),
             size: opened.size,
             bytesRead,
@@ -165,7 +172,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
           entries.push({ name: entry.name, type, ...(size === null ? {} : { size }) });
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
-        return { path: display(root, target), entries, truncated };
+        return { path: display(root, target), projectRoot: root, entries, truncated };
       },
     },
     {
@@ -223,6 +230,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
           const stat = await handle.stat();
           return {
             path: display(root, finalTarget),
+            projectRoot: root,
             bytesWritten: bytes,
             size: stat.size,
             mode: args.mode ?? 'overwrite',
@@ -337,7 +345,8 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
             context.signal?.removeEventListener('abort', onAbort);
             resolve({
               command: args.command,
-              cwd: '.',
+              cwd: root,
+              projectRoot: root,
               exitCode,
               signal,
               stdout: stdout.toString('utf8'),

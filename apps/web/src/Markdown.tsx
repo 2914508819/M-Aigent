@@ -264,7 +264,8 @@ const HAS_MATH = /\$\$[\s\S]+?\$\$|\$[^$\n]+\$/;
 
 const VIDEO_EXT = /\.(mp4|webm|mov)(\?|#|$)/i;
 const AUDIO_EXT = /\.(mp3|wav|ogg|m4a)(\?|#|$)/i;
-const FILE_EXT = /\.(pdf|txt|md|json|csv|zip)(\?|#|$)/i;
+const FILE_EXT =
+  /\.(pdf|txt|md|markdown|json|csv|zip|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini|svg)(\?|#|$)/i;
 // Assistant media convention: ![说明](相对路径) for project media,
 // [文件名](相对路径) for a download card. Relative paths resolve
 // through /api/media (project directory only, server-enforced).
@@ -272,6 +273,204 @@ export function mediaUrl(src: string, conversationId?: string, download = false)
   if (/^(https?:|data:|blob:|#|\/)/i.test(src)) return src;
   if (!conversationId) return src;
   return `/api/media?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(src)}${download ? '&download=1' : ''}`;
+}
+
+export interface FilePreviewTarget {
+  name: string;
+  url: string;
+  downloadUrl: string;
+  size?: number;
+}
+
+const PREVIEW_TEXT_EXT =
+  /\.(txt|md|markdown|json|csv|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)$/i;
+const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
+const PREVIEW_MAX_CHARS = 200_000;
+
+function previewLanguage(name: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  return (
+    (
+      {
+        js: 'javascript',
+        mjs: 'javascript',
+        cjs: 'javascript',
+        ts: 'typescript',
+        tsx: 'tsx',
+        jsx: 'jsx',
+        py: 'python',
+        sh: 'bash',
+        yml: 'yaml',
+        h: 'c',
+        hpp: 'cpp',
+        rs: 'rust',
+        md: 'markdown',
+      } as Record<string, string>
+    )[ext] ?? ext
+  );
+}
+
+/** Read-only file preview overlay: Markdown rendered, text/code
+ * highlighted, image large, audio/video playable, PDF embedded when
+ * the browser can, everything else offers download. Fullscreen on
+ * mobile. Content comes only from /api/media or the attachment
+ * endpoint (server-confined); nothing here is editable. */
+export function FilePreview({
+  target,
+  conversationId,
+  onClose,
+}: {
+  target: FilePreviewTarget;
+  conversationId?: string;
+  onClose: () => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const name = target.name;
+  const isMarkdown = /\.(md|markdown)$/i.test(name);
+  const isText = PREVIEW_TEXT_EXT.test(name);
+  const isImage = PREVIEW_IMAGE_EXT.test(name);
+  const isVideo = VIDEO_EXT.test(name);
+  const isAudio = AUDIO_EXT.test(name);
+  const isPdf = /\.pdf$/i.test(name);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  useEffect(() => {
+    if (!isText) return;
+    let alive = true;
+    fetch(target.url)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`读取失败（${response.status}）`);
+        return response.text();
+      })
+      .then((body) => {
+        if (alive) setText(body);
+      })
+      .catch((failure: unknown) => {
+        if (alive) setError(failure instanceof Error ? failure.message : '读取失败。');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isText, target.url]);
+  const shown = text === null ? null : text.slice(0, PREVIEW_MAX_CHARS);
+  const truncated = text !== null && text.length > PREVIEW_MAX_CHARS;
+  let jsonPretty: string | null = null;
+  if (shown !== null && /\.json$/i.test(name)) {
+    try {
+      jsonPretty = JSON.stringify(JSON.parse(shown), null, 2);
+    } catch {
+      jsonPretty = null;
+    }
+  }
+  return (
+    <div className="file-preview-backdrop" onClick={onClose}>
+      <div
+        className="file-preview"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`预览 ${name}`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="file-preview-head">
+          <FileText size={16} aria-hidden="true" />
+          <span className="file-preview-name" title={name}>
+            {name}
+          </span>
+          <span className="file-preview-readonly">只读预览</span>
+          <a className="file-preview-download" href={target.downloadUrl} download>
+            <Download size={14} aria-hidden="true" />
+            下载
+          </a>
+          <button
+            type="button"
+            className="file-preview-close"
+            aria-label="关闭预览"
+            onClick={onClose}
+          >
+            <X size={17} />
+          </button>
+        </div>
+        <div className="file-preview-body">
+          {isImage ? (
+            <img className="file-preview-image" src={target.url} alt={name} />
+          ) : isVideo ? (
+            <video className="file-preview-video" src={target.url} controls preload="metadata" />
+          ) : isAudio ? (
+            <audio className="file-preview-audio" src={target.url} controls preload="metadata" />
+          ) : isPdf ? (
+            <>
+              <iframe className="file-preview-pdf" src={target.url} title={name} />
+              <p className="file-preview-note">
+                若 PDF 没有显示（浏览器不支持内嵌），请点右上角下载后查看。
+              </p>
+            </>
+          ) : isText ? (
+            error ? (
+              <p className="file-preview-note" role="alert">
+                {error} 可点右上角下载后查看。
+              </p>
+            ) : shown === null ? (
+              <p className="file-preview-note">读取中…</p>
+            ) : (
+              <>
+                {isMarkdown ? (
+                  <MarkdownMessage text={shown} conversationId={conversationId} />
+                ) : (
+                  <CodeBlock language={previewLanguage(name)} code={jsonPretty ?? shown} />
+                )}
+                {truncated && (
+                  <p className="file-preview-note">
+                    内容较长，仅预览前 {PREVIEW_MAX_CHARS.toLocaleString()} 字，完整内容请下载。
+                  </p>
+                )}
+              </>
+            )
+          ) : (
+            <p className="file-preview-note">该类型暂不支持预览，请点右上角下载后查看。</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** File card that opens the read-only preview instead of downloading. */
+export function FilePreviewCard({
+  target,
+  conversationId,
+  children,
+}: {
+  target: FilePreviewTarget;
+  conversationId?: string;
+  children?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        className="md-download-card file-preview-card"
+        aria-label={`预览 ${target.name}`}
+        onClick={() => setOpen(true)}
+      >
+        <FileText size={16} aria-hidden="true" />
+        <span>{children ?? target.name}</span>
+      </button>
+      {open && (
+        <FilePreview
+          target={target}
+          conversationId={conversationId}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
 }
 
 export function MarkdownMessage({
@@ -386,18 +585,22 @@ export function MarkdownMessage({
                 </a>
               );
             const external = /^https?:\/\//i.test(href);
-            if (!external && FILE_EXT.test(href))
+            if (!external && FILE_EXT.test(href)) {
+              const fileName = decodeURIComponent(href.split(/[?#]/)[0].split('/').pop() ?? href);
               return (
-                <a
-                  className="md-download-card"
-                  href={mediaUrl(href, conversationId, true)}
-                  download
+                <FilePreviewCard
+                  target={{
+                    name: fileName,
+                    url: mediaUrl(href, conversationId),
+                    downloadUrl: mediaUrl(href, conversationId, true),
+                  }}
+                  conversationId={conversationId}
                 >
-                  <FileText size={16} aria-hidden="true" />
-                  <span>{children}</span>
-                  <Download size={14} aria-hidden="true" />
-                </a>
+                  {children}
+                  <small>点开预览</small>
+                </FilePreviewCard>
               );
+            }
             return (
               <a href={mediaUrl(href, conversationId)} target="_blank" rel="noreferrer noopener">
                 {children}

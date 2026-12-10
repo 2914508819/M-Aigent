@@ -77,6 +77,9 @@ import { splitStreamingBlocks } from '../stream-smoother';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
+const FilePreviewCard = lazy(() =>
+  import('../Markdown').then((module) => ({ default: module.FilePreviewCard })),
+);
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 
@@ -623,6 +626,7 @@ export function ChatPage({
   stopStreaming,
   decideApproval,
   sendMessage,
+  appendMessage,
   retryMessage,
   regenerateMessage,
   selectMessageVersion,
@@ -653,6 +657,14 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
   ) => Promise<boolean>;
+  // Mid-generation append (纠偏) while the AI is working.
+  appendMessage?: (
+    conversation: Conversation,
+    text: string,
+    attachments: MessageAttachment[],
+    model?: string,
+    permissionMode?: PermissionMode,
+  ) => Promise<boolean>;
   retryMessage: (id: string) => void;
   regenerateMessage?: (messageId: string, model?: string, permissionMode?: PermissionMode) => void;
   selectMessageVersion?: (messageId: string, index: number) => void;
@@ -671,6 +683,10 @@ export function ChatPage({
   enterBehavior?: EnterBehavior;
 }) {
   const [draft, setDraft] = useState('');
+  const [appendedNotes, setAppendedNotes] = useState<string[]>([]);
+  useEffect(() => {
+    if (!sending) setAppendedNotes([]);
+  }, [sending]);
   const [openStat, setOpenStat] = useState<'session' | 'usage' | null>(null);
   const [attachments, setAttachments] = useState<Array<{ ref: AttachmentRef; preview?: string }>>(
     [],
@@ -1034,6 +1050,33 @@ export function ChatPage({
     event?.preventDefault();
     pinnedToBottom.current = true;
     setShowJumpToBottom(false);
+    // AI is working and the composer has content: this is an append
+    // (纠偏), not a new turn and not a stop. Queued into the live
+    // run; draft clears only once the server has it.
+    if (sending && appendMessage && !editingMessageId) {
+      if (sendLock.current || !writable || (!draft.trim() && attachments.length === 0)) return;
+      sendLock.current = true;
+      const appendText = draft.trim();
+      const appendFiles = attachments;
+      try {
+        const ok = await appendMessage(
+          conversation,
+          appendText,
+          appendFiles.map((item) => item.ref),
+          selectedModel || undefined,
+          permissionMode,
+        );
+        if (ok) {
+          setAppendedNotes((notes) => [...notes, appendText || '附件']);
+          setDraft('');
+          setAttachments([]);
+          textarea.current?.focus();
+        }
+      } finally {
+        sendLock.current = false;
+      }
+      return;
+    }
     // Editing a past user message: sending rewrites it, truncates
     // everything after its reply and regenerates from there.
     if (editingMessageId && editMessage) {
@@ -1497,20 +1540,26 @@ export function ChatPage({
                             <small>仅名称</small>
                           </div>
                         ) : entry.kind === 'image' ? (
-                          <a
-                            key={entry.id}
-                            className="message-attachment-image"
-                            href={attachmentUrl(conversation.id, entry.id)}
-                            target="_blank"
-                            rel="noreferrer"
-                            aria-label={`查看图片 ${entry.name}`}
-                          >
-                            <img
-                              src={attachmentUrl(conversation.id, entry.id)}
-                              alt={entry.name}
-                              loading="lazy"
-                            />
-                          </a>
+                          <Suspense key={entry.id} fallback={null}>
+                            <FilePreviewCard
+                              target={{
+                                name: entry.name,
+                                url: attachmentUrl(conversation.id, entry.id),
+                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
+                                size: entry.size,
+                              }}
+                              conversationId={conversation.id}
+                            >
+                              <img
+                                className="message-attachment-thumb"
+                                src={attachmentUrl(conversation.id, entry.id)}
+                                alt={entry.name}
+                                loading="lazy"
+                              />
+                              {entry.name}
+                              <small>点开预览</small>
+                            </FilePreviewCard>
+                          </Suspense>
                         ) : entry.kind === 'video' ? (
                           <video
                             key={entry.id}
@@ -1530,18 +1579,20 @@ export function ChatPage({
                             aria-label={entry.name}
                           />
                         ) : (
-                          <a
-                            key={entry.id}
-                            className="md-download-card"
-                            href={attachmentUrl(conversation.id, entry.id, true)}
-                            download
-                          >
-                            <FileText size={16} aria-hidden="true" />
-                            <span>
+                          <Suspense key={entry.id} fallback={null}>
+                            <FilePreviewCard
+                              target={{
+                                name: entry.name,
+                                url: attachmentUrl(conversation.id, entry.id),
+                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
+                                size: entry.size,
+                              }}
+                              conversationId={conversation.id}
+                            >
                               {entry.name}
-                              <small>{formatFileSize(entry.size)}</small>
-                            </span>
-                          </a>
+                              <small>{formatFileSize(entry.size)} · 点开预览</small>
+                            </FilePreviewCard>
+                          </Suspense>
                         ),
                       )}
                     {message.role === 'assistant' && !receipt && !regenCover && message.note && (
@@ -1757,6 +1808,16 @@ export function ChatPage({
               回到底部
             </button>
           )}
+          {appendedNotes.length > 0 && (
+            <div className="appended-notes" role="status">
+              {appendedNotes.map((note, index) => (
+                <span key={index} className="appended-note">
+                  <Check size={12} aria-hidden="true" />
+                  已追加：{note}
+                </span>
+              ))}
+            </div>
+          )}
           <form
             className="composer"
             onSubmit={send}
@@ -1813,7 +1874,13 @@ export function ChatPage({
             <textarea
               ref={textarea}
               aria-label="消息内容"
-              placeholder={isRoot ? '直接输入，开始对话…' : `在「${project.name}」里聊聊…`}
+              placeholder={
+                sending
+                  ? 'AI 干活中，可追加纠偏…'
+                  : isRoot
+                    ? '直接输入，开始对话…'
+                    : `在「${project.name}」里聊聊…`
+              }
               data-enter-sends={enterSends ? 'true' : 'false'}
               maxLength={4000}
               disabled={!writable}
@@ -1851,7 +1918,7 @@ export function ChatPage({
                 <IconButton
                   icon={Plus}
                   label="添加附件"
-                  disabled={!writable || sending}
+                  disabled={!writable}
                   onClick={() => fileInput.current?.click()}
                 />
                 <input
@@ -1860,7 +1927,7 @@ export function ChatPage({
                   multiple
                   hidden
                   aria-label="附件选择"
-                  accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip"
+                  accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.js,.ts,.tsx,.jsx,.py,.html,.css,.java,.c,.cpp,.go,.rs,.sh,.yml,.yaml,.toml,.xml,.sql,.log"
                   onChange={(event) => {
                     void addFiles(event.target.files ?? []);
                     event.target.value = '';
@@ -1970,17 +2037,31 @@ export function ChatPage({
                 )}
               </div>
               {sending ? (
-                <button
-                  type="button"
-                  className="send-button stop-button"
-                  aria-label="停止生成"
-                  // Keep the textarea focused: blurring closes the soft
-                  // keyboard, the composer jumps, and the tap can miss.
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => setConfirmStop(true)}
-                >
-                  <Square size={15} strokeWidth={2} />
-                </button>
+                <span className="composer-send-actions">
+                  <button
+                    type="button"
+                    className="send-button stop-button"
+                    aria-label="停止生成"
+                    // Keep the textarea focused: blurring closes the soft
+                    // keyboard, the composer jumps, and the tap can miss.
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => setConfirmStop(true)}
+                  >
+                    <Square size={15} strokeWidth={2} />
+                  </button>
+                  {(draft.trim() || attachments.length > 0) && (
+                    <button
+                      type="submit"
+                      className="send-button append-send-button"
+                      disabled={!writable || uploading}
+                      aria-label="追加发送"
+                      title="追加纠偏：模型下一轮看到，不用暂停"
+                      onMouseDown={(event) => event.preventDefault()}
+                    >
+                      <ArrowUp size={19} strokeWidth={2} />
+                    </button>
+                  )}
+                </span>
               ) : (
                 <button
                   type="submit"

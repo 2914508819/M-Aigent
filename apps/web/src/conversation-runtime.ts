@@ -193,6 +193,16 @@ export interface ModelError {
   code: string;
   message: string;
 }
+/** Mid-generation append (纠偏): queued into the live run server-side.
+ * 409 NO_ACTIVE_GENERATION means nothing was saved; send normally. */
+export async function appendDuringGeneration(conversationId: string, input: MessageInput) {
+  const result = await post<{ conversation: ServerConversation; queued: boolean; note?: string }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/messages/append`,
+    input,
+  );
+  return { conversation: conversationResult(result), queued: result.queued, note: result.note };
+}
+
 export async function appendMessage(
   conversationId: string,
   input: MessageInput,
@@ -471,6 +481,7 @@ export interface StreamHandlers {
   onApprovalRequest?: (event: ApprovalRequestEvent) => void;
   onToolResult?: (event: ToolResultEvent) => void;
   onToolsFallback?: (reason: string) => void;
+  onAppendNote?: (message: string) => void;
   signal?: AbortSignal;
 }
 
@@ -624,6 +635,12 @@ async function streamReply(
       else if (event === 'tool_result') handlers.onToolResult?.(parsed as ToolResultEvent);
       else if (event === 'tools_fallback')
         handlers.onToolsFallback?.(typeof parsed.reason === 'string' ? parsed.reason : '');
+      else if (
+        event === 'append_received' ||
+        event === 'append_injected' ||
+        event === 'append_next_turn'
+      )
+        handlers.onAppendNote?.(typeof parsed.message === 'string' ? parsed.message : '已追加。');
       else if (event === 'done' || event === 'error') final = parsed;
     };
     for (;;) {

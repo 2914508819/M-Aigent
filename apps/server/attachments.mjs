@@ -30,6 +30,40 @@ export const ATTACHMENT_TYPES = new Map([
   ['.json', { mime: 'application/json', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
   ['.csv', { mime: 'text/csv', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
   ['.zip', { mime: 'application/zip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  // Text/code files: previewable read-only in the chat file card.
+  // Served as text/plain (even .html/.svg-adjacent markup) so preview
+  // can never execute as a page.
+  ...[
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.ts',
+    '.tsx',
+    '.jsx',
+    '.py',
+    '.html',
+    '.htm',
+    '.css',
+    '.java',
+    '.c',
+    '.h',
+    '.cpp',
+    '.hpp',
+    '.go',
+    '.rs',
+    '.sh',
+    '.yml',
+    '.yaml',
+    '.toml',
+    '.xml',
+    '.sql',
+    '.log',
+    '.ini',
+  ].map((ext) => [
+    ext,
+    { mime: 'text/plain; charset=utf-8', kind: 'file', maxBytes: 10 * 1024 * 1024 },
+  ]),
+  ['.svg', { mime: 'image/svg+xml', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
 ]);
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -244,6 +278,8 @@ export function serveMediaFile(request, response, { file, size, mime, name, down
     'Content-Disposition': disposition,
     'Cache-Control': 'private, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
+    // SVG can carry script; sandbox it so inline preview is inert.
+    ...(mime === 'image/svg+xml' ? { 'Content-Security-Policy': 'sandbox' } : {}),
   };
   const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? '');
   if (range && (range[1] || range[2])) {

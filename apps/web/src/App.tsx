@@ -1240,6 +1240,7 @@ export function App() {
                 chats.regenerating.has(activeConversation.id)
               }
               sendMessage={chats.send}
+              appendMessage={chats.appendDuring}
               streaming={chats.streaming[activeConversation.id]}
               usageStats={chats.usageStats[activeConversation.id]}
               stopStreaming={() => chats.stopStreaming(activeConversation.id)}

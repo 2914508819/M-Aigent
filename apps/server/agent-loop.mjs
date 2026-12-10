@@ -258,6 +258,14 @@ export async function runAgentLoop({
   // subagent raised them, in the live stream, the pending list and
   // the persisted segments.
   approvalLabel = null,
+  // Mid-generation user appends (纠偏): drainAppend() returns queued
+  // user messages [{content, images?}]; they are injected before the
+  // next model round, and if the model was about to finish with pure
+  // text, the loop continues for another round instead of dropping
+  // them. The caller auto-runs a follow-up turn for appends that
+  // arrive after this loop's final drain.
+  drainAppend = null,
+  onAppendInjected = null,
 }) {
   const settings = await capabilities.getToolSettings();
   // Permission tier: per-send override (conversation menu) wins, then the
@@ -765,6 +773,18 @@ export async function runAgentLoop({
     // well before any numeric cap.
     for (let step = 1; ; step += 1) {
       if (signal?.aborted) throw stoppedError();
+      if (drainAppend && step > 1) {
+        const appends = await drainAppend();
+        if (appends?.length) {
+          for (const append of appends)
+            messages.push({
+              role: 'user',
+              content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
+              ...(append.images?.length ? { images: append.images } : {}),
+            });
+          onAppendInjected?.(appends);
+        }
+      }
       if (!wrapUpHinted && maxRounds !== null && maxRounds - (step - 1) <= 3 && step > 1) {
         wrapUpHinted = true;
         messages.push({
@@ -774,7 +794,25 @@ export async function runAgentLoop({
       }
       const reply = await callModel();
       const calls = Array.isArray(reply.toolCalls) ? reply.toolCalls : [];
-      if (!calls.length || toolsFallback) break;
+      if (!calls.length || toolsFallback) {
+        // Pure-text finish: appends queued during streaming still get
+        // seen — continue with another round rather than ending.
+        if (drainAppend && !signal?.aborted) {
+          const appends = await drainAppend();
+          if (appends?.length) {
+            messages.push({ role: 'assistant', content: reply.roundText ?? '' });
+            for (const append of appends)
+              messages.push({
+                role: 'user',
+                content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
+                ...(append.images?.length ? { images: append.images } : {}),
+              });
+            onAppendInjected?.(appends);
+            continue;
+          }
+        }
+        break;
+      }
       if (maxRounds !== null && step > maxRounds) {
         emitDelta(
           `${content && !content.endsWith('\n') ? '\n\n' : ''}[已达到工具调用轮次上限（${maxRounds} 轮），已停止继续调用工具。]`,

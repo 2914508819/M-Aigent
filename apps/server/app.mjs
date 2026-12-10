@@ -333,6 +333,12 @@ export async function createApp(options = {}) {
         parent?.permissionMode && parent.permissionMode in PERMISSION_RANK
           ? parent.permissionMode
           : settings.permissionMode;
+      if (!context.projectId)
+        throw new AppError(
+          500,
+          'PROJECT_CONTEXT_MISSING',
+          '父会话缺少 projectId，无法确定子代理项目目录，已拒绝派活。',
+        );
       const item = await subagentManager.spawn({
         task: args.task,
         label: args.label,
@@ -466,6 +472,12 @@ export async function createApp(options = {}) {
   const bootAt = Date.now();
   // In-flight generations for the status page 任务 tab (real data).
   const activeGenerations = new Map();
+  // Live streaming runs that accept mid-generation user appends
+  // (纠偏): queue + pending-append count per conversation. The agent
+  // loop drains the queue before its next model round; appends that
+  // arrive after its final drain auto-run as a follow-up turn in the
+  // same stream, so an append is never lost or duplicated.
+  const activeRuns = new Map();
   const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
   // Scheduled tasks: each run opens a fresh conversation in the task's
@@ -496,6 +508,7 @@ export async function createApp(options = {}) {
     const startedAt = Date.now();
     runContexts.set(conversationId, {
       depth: 0,
+      projectId: task.projectId,
       permissionMode: task.permissionMode,
       model: task.model ?? undefined,
       unattended: true,
@@ -551,6 +564,8 @@ export async function createApp(options = {}) {
       error.conversationId = conversationId;
       throw error;
     } finally {
+      run.accepting = false;
+      if (activeRuns.get(conversationId) === run) activeRuns.delete(conversationId);
       activeGenerations.delete(generationId);
       runContexts.delete(conversationId);
     }
@@ -644,6 +659,9 @@ export async function createApp(options = {}) {
       const parentStream = runContexts.get(item.parentConversationId)?.sendEvent;
       runContexts.set(conversationId, {
         depth: 1,
+        // Child root comes from the child's own conversation
+        // projectId; permission tier never affects root resolution.
+        projectId: item.projectId,
         permissionMode: item.permissionMode,
         model: item.model ?? undefined,
         unattended: item.unattended,
@@ -791,6 +809,7 @@ export async function createApp(options = {}) {
     const controller = new AbortController();
     runContexts.set(conversationId, {
       depth: subagentManager?.isSubagentConversation(conversationId) ? 1 : 0,
+      projectId: initialConversation?.projectId,
       permissionMode:
         permissionMode && permissionMode in PERMISSION_RANK
           ? permissionMode
@@ -810,58 +829,138 @@ export async function createApp(options = {}) {
     const markFirstDelta = () => {
       if (firstDeltaAt === null) firstDeltaAt = Date.now();
     };
+    const run = { queue: [], pending: 0, accepting: true, sendEvent };
+    activeRuns.set(conversationId, run);
+    const appendModelMessages = async (items) => {
+      const { conversation } = await chatStore.getConversation(conversationId);
+      const wanted = new Map(items.map((item, index) => [item.id, index]));
+      const stored = conversation.messages
+        .filter((message) => wanted.has(message.id))
+        .sort((a, b) => wanted.get(a.id) - wanted.get(b.id));
+      return modelHistory(conversationId, stored);
+    };
+    const drainAppend = async () => {
+      if (!run.queue.length) return [];
+      const items = run.queue.splice(0);
+      return appendModelMessages(items);
+    };
     try {
-      const reply = await runAgentLoop({
-        modelGateway,
-        capabilities,
-        approvals,
-        conversationId,
-        history: await withPersonaContext(conversationId, history),
-        model,
-        toolsEnabled,
-        permissionMode,
-        signal: controller.signal,
-        sendEvent,
-        onDelta: (text) => {
-          markFirstDelta();
-          partial += text;
-          sendEvent('delta', { text });
-        },
-        onReasoning: (text) => {
-          markFirstDelta();
-          sendEvent('reasoning', { text });
-        },
-      });
+      const runOnce = async (turnHistory) =>
+        runAgentLoop({
+          modelGateway,
+          capabilities,
+          approvals,
+          conversationId,
+          history: await withPersonaContext(conversationId, turnHistory),
+          model,
+          toolsEnabled,
+          permissionMode,
+          signal: controller.signal,
+          sendEvent,
+          drainAppend,
+          onAppendInjected: () =>
+            sendEvent('append_injected', {
+              message: '已追加，模型已在下一轮看到你的纠偏。',
+            }),
+          onDelta: (text) => {
+            markFirstDelta();
+            partial += text;
+            sendEvent('delta', { text });
+          },
+          onReasoning: (text) => {
+            markFirstDelta();
+            sendEvent('reasoning', { text });
+          },
+        });
+      let currentHistory = history;
+      let reply = await runOnce(currentHistory);
+      const replies = [{ reply, anchorUserMessageId: null }];
+      let result = null;
+      let persistedCount = 0;
+      // Follow-up turns for appends that arrived after the loop's
+      // final drain (pure-text finish / during persist). Each is a
+      // real next turn in the same stream, explicitly announced.
+      for (;;) {
+        while (run.pending > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        if (run.queue.length && !controller.signal.aborted) {
+          const items = run.queue.splice(0);
+          sendEvent('append_next_turn', {
+            message: '追加已排队，本轮结束后自动作为下一轮发送。',
+          });
+          const appends = await appendModelMessages(items);
+          currentHistory = [
+            ...currentHistory,
+            { role: 'assistant', content: reply.content },
+            ...appends.map((append) => ({
+              ...append,
+              content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
+            })),
+          ];
+          reply = await runOnce(currentHistory);
+          replies.push({ reply, anchorUserMessageId: items.at(-1)?.id ?? null });
+          continue;
+        }
+        if (persistedCount < replies.length) {
+          for (const [index, entry] of replies.entries()) {
+            if (index < persistedCount) continue;
+            const payload = {
+              text: entry.reply.content,
+              status: 'completed',
+              toolSteps: entry.reply.toolStepDetails,
+              segments: entry.reply.segments,
+              ...(entry.reply.mediaFallback
+                ? { note: '该模型可能不支持图片，已仅发送文本' }
+                : entry.reply.toolsFallback
+                  ? { note: '该模型不支持工具，已回退纯聊天' }
+                  : {}),
+              stats: {
+                model: entry.reply.model ?? model,
+                durationMs: Date.now() - startedAt,
+                usage: entry.reply.usage ?? null,
+              },
+            };
+            result =
+              index === 0
+                ? await persist(payload)
+                : await chatStore.appendAssistantMessage(conversationId, {
+                    ...payload,
+                    anchorUserMessageId: entry.anchorUserMessageId,
+                  });
+            persistedCount = index + 1;
+          }
+          continue;
+        }
+        break;
+      }
+      run.accepting = false;
       finished = true;
-      const result = await persist({
-        text: reply.content,
-        status: 'completed',
-        toolSteps: reply.toolStepDetails,
-        segments: reply.segments,
-        ...(reply.mediaFallback
-          ? { note: '该模型可能不支持图片，已仅发送文本' }
-          : reply.toolsFallback
-            ? { note: '该模型不支持工具，已回退纯聊天' }
-            : {}),
-        stats: {
-          model: reply.model ?? model,
-          durationMs: Date.now() - startedAt,
-          usage: reply.usage ?? null,
-        },
-      });
+      const sumUsage = (key) =>
+        replies.reduce(
+          (total, entry) =>
+            entry.reply.usage?.[key] == null ? total : (total ?? 0) + entry.reply.usage[key],
+          null,
+        );
       sendEvent('done', {
         conversation: result.conversation,
         replayed,
         model: reply.model,
-        usage: reply.usage ?? null,
+        usage: replies.some((entry) => entry.reply.usage)
+          ? {
+              promptTokens: sumUsage('promptTokens'),
+              completionTokens: sumUsage('completionTokens'),
+              totalTokens: sumUsage('totalTokens'),
+              cachedTokens: sumUsage('cachedTokens'),
+            }
+          : null,
         durationMs: Date.now() - startedAt,
         ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
-        toolSteps: reply.toolSteps,
-        toolMs: reply.toolMs,
-        toolStepDetails: reply.toolStepDetails,
-        segments: reply.segments,
-        toolsFallback: reply.toolsFallback,
-        mediaFallback: reply.mediaFallback,
+        toolSteps: replies.reduce((total, entry) => total + entry.reply.toolSteps, 0),
+        toolMs: replies.reduce((total, entry) => total + entry.reply.toolMs, 0),
+        toolStepDetails: replies.flatMap((entry) => entry.reply.toolStepDetails),
+        segments: replies.flatMap((entry) => entry.reply.segments),
+        toolsFallback: replies.some((entry) => entry.reply.toolsFallback),
+        mediaFallback: replies.some((entry) => entry.reply.mediaFallback),
+        appendedTurns: replies.length - 1,
         ...(doneExtras ? doneExtras() : {}),
       });
     } catch (error) {
@@ -916,6 +1015,8 @@ export async function createApp(options = {}) {
         sendEvent('error', { modelError, stopped });
       }
     } finally {
+      run.accepting = false;
+      if (activeRuns.get(conversationId) === run) activeRuns.delete(conversationId);
       activeGenerations.delete(generationId);
       runContexts.delete(conversationId);
       clearInterval(heartbeat);
@@ -1600,6 +1701,37 @@ export async function createApp(options = {}) {
             200,
             await chatStore.selectAssistantVersion(id, messageId, payload.index),
           );
+        } else if (/^\/api\/conversations\/[^/]+\/messages\/append$/.test(pathname)) {
+          // Mid-generation append (纠偏): saved immediately (idempotent
+          // by message id), queued into the live run. The agent loop
+          // injects it before its next model round; if the reply was
+          // already finishing, the stream auto-runs it as the next
+          // turn. No live run -> 409 and nothing is saved, so the
+          // client can send it as a normal message instead.
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const id = pathname.split('/')[3];
+          const payload = await readJson(request, bodyLimit);
+          const run = activeRuns.get(id);
+          if (!run?.accepting)
+            throw new AppError(409, 'NO_ACTIVE_GENERATION', '当前没有正在生成的回复，请直接发送。');
+          run.pending += 1;
+          try {
+            const saved = await chatStore.appendUserMessage(id, payload);
+            if (!saved.replayed) run.queue.push({ id: payload.id });
+            run.sendEvent('append_received', {
+              messageId: payload.id,
+              message: '已追加，模型会在下一轮看到；若本轮已结束将自动作为下一轮发送。',
+            });
+            sendJson(response, 202, {
+              conversation: saved.conversation,
+              queued: !saved.replayed,
+              replayed: saved.replayed,
+              note: '已追加：模型会在下一工具轮/下一段看到你的纠偏；若本轮已结束，将自动作为下一轮发送。',
+            });
+          } finally {
+            run.pending -= 1;
+          }
         } else if (/^\/api\/conversations\/[^/]+\/messages\/stream$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);

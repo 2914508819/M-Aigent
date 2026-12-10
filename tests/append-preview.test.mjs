@@ -1,0 +1,254 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createApp } from '../apps/server/app.mjs';
+import { AttachmentStore, resolveProjectMedia } from '../apps/server/attachments.mjs';
+import { workspaceToolDefinitions } from '../apps/core/workspace-tools.mjs';
+import { ROOT_CONVERSATION_ID } from '../apps/shared/chat-contract.mjs';
+
+const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+const waitFor = async (check, timeoutMs = 6000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.fail('waitFor timed out');
+};
+
+async function fixture(t, modelGateway) {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-append-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway,
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  return { app, url: `http://127.0.0.1:${app.address().port}`, rootDirectory };
+}
+const gateway = (chat, chatStream) => ({
+  status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+  initialize: async () => {},
+  close: async () => {},
+  chat,
+  ...(chatStream ? { chatStream } : {}),
+});
+const lastUser = (messages) =>
+  [...messages].reverse().find((message) => message.role === 'user')?.content ?? '';
+
+test('BUG-1 回归：只读子代理 file_list 落项目目录，不落宿主根', async (t) => {
+  const f = await fixture(
+    t,
+    gateway(async ({ messages }) => {
+      const tool = messages.find((message) => message.role === 'tool');
+      if (tool) return { model: 'fake/m', content: `工具结果：${tool.content}` };
+      const user = lastUser(messages);
+      if (user.includes('派只读'))
+        return {
+          model: 'fake/m',
+          content: '',
+          toolCalls: [
+            {
+              id: 'c1',
+              name: 'subagent_spawn',
+              arguments: JSON.stringify({
+                task: '只读列目录',
+                label: '只读娃',
+                permissionMode: 'read-only',
+              }),
+            },
+          ],
+        };
+      if (user.includes('只读列目录'))
+        return {
+          model: 'fake/m',
+          content: '',
+          toolCalls: [{ id: 'c2', name: 'file_list', arguments: JSON.stringify({ path: '.' }) }],
+        };
+      return { model: 'fake/m', content: '普通回复' };
+    }),
+  );
+  await writeFile(path.join(f.rootDirectory, 'root-only.txt'), 'root');
+  const created = await fetch(`${f.url}/api/projects`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ name: '测试项目', operationId: 'op-append-preview-1' }),
+  });
+  assert.ok([200, 201].includes(created.status), await created.clone().text());
+  const { project } = await created.json();
+  await writeFile(path.join(project.directory, 'inside.txt'), 'inside');
+  const conv = await fetch(`${f.url}/api/conversations`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'parent-conv-1', projectId: project.id, title: '父对话' }),
+  });
+  assert.ok([200, 201].includes(conv.status), await conv.clone().text());
+  const send = await fetch(`${f.url}/api/conversations/parent-conv-1/messages/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-parent-1', text: '派只读', permissionMode: 'full' }),
+  });
+  assert.equal(send.status, 201);
+  await send.text();
+  await waitFor(async () => {
+    const { subagents } = await (await fetch(`${f.url}/api/subagents`)).json();
+    return subagents[0]?.status === 'completed';
+  });
+  const { subagents } = await (await fetch(`${f.url}/api/subagents`)).json();
+  assert.equal(subagents[0].permissionMode, 'read-only');
+  assert.equal(subagents[0].projectId, project.id);
+  assert.match(subagents[0].result, /inside\.txt/);
+  assert.doesNotMatch(subagents[0].result, /root-only\.txt/);
+  assert.ok(
+    subagents[0].result.includes(project.directory),
+    `projectRoot 应为项目目录：${subagents[0].result}`,
+  );
+  // BUG-2: workspace_inspect distinguishes hostRoot/currentProject.
+  const inspect = await fetch(`${f.url}/api/tool-calls`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      callId: 'inspect-1',
+      conversationId: subagents[0].conversationId,
+      tool: { kind: 'builtin', toolId: 'workspace.inspect' },
+      arguments: {},
+    }),
+  });
+  const inspectBody = await inspect.json();
+  const value = inspectBody.result?.value?.value ?? inspectBody.result?.value ?? inspectBody.value;
+  assert.equal(value.hostRoot, f.rootDirectory);
+  assert.equal(value.currentProject.id, project.id);
+  assert.equal(value.currentProject.directory, project.directory);
+  assert.match(value.note, /不是项目根/);
+});
+
+test('BUG-1：context.projectId 缺失显式报错，不静默回落根', async (t) => {
+  const definitions = workspaceToolDefinitions(async () => '/tmp');
+  const fileList = definitions.find((entry) => entry.name === 'file_list');
+  await assert.rejects(
+    () => fileList.execute({ path: '.' }, {}),
+    (error) => error.code === 'PROJECT_CONTEXT_MISSING',
+  );
+  const f = await fixture(
+    t,
+    gateway(async () => ({ model: 'fake/m', content: '好' })),
+  );
+  await assert.rejects(
+    () => f.app.capabilityService.resolveProjectDirectory(undefined),
+    (error) => error.code === 'PROJECT_CONTEXT_MISSING',
+  );
+  await assert.rejects(
+    () => f.app.capabilityService.resolveContext(undefined),
+    (error) => error.code === 'PROJECT_CONTEXT_MISSING',
+  );
+});
+
+test('对话追加：纯文本生成中追加，模型本轮看到，不丢不重复', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let calls = 0;
+  const seen = [];
+  const f = await fixture(
+    t,
+    gateway(
+      async () => ({ model: 'fake/m', content: '好' }),
+      async ({ messages }, { onDelta }) => {
+        calls += 1;
+        seen.push(messages.map((message) => `${message.role}:${message.content}`).join('\n'));
+        if (calls === 1) {
+          onDelta('第一段');
+          await gate;
+          return { model: 'fake/m', content: '第一段' };
+        }
+        const text = lastUser(messages).includes('改成蓝色') ? '已按纠偏改成蓝色' : '没看到纠偏';
+        onDelta(text);
+        return { model: 'fake/m', content: text };
+      },
+    ),
+  );
+  const streamPromise = fetch(
+    `${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'm-append-1', text: '做个红色页面', toolsEnabled: false }),
+    },
+  );
+  // Wait until generation is live, then append twice with the same id.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const append = await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/append`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-append-2', text: '改成蓝色' }),
+  });
+  assert.equal(append.status, 202, await append.clone().text());
+  assert.equal((await append.json()).queued, true);
+  const duplicate = await fetch(
+    `${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/append`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'm-append-2', text: '改成蓝色' }),
+    },
+  );
+  assert.equal(duplicate.status, 202);
+  assert.equal((await duplicate.json()).queued, false, '同 id 追加不重复入队');
+  release();
+  const stream = await streamPromise;
+  const body = await stream.text();
+  assert.match(body, /append_received/);
+  assert.match(body, /append_injected|append_next_turn/);
+  assert.ok(
+    seen.some((entry) => entry.includes('改成蓝色')),
+    '模型应看到追加',
+  );
+  const { conversation } = await (
+    await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}`)
+  ).json();
+  const appends = conversation.messages.filter((message) => message.id === 'm-append-2');
+  assert.equal(appends.length, 1, '追加消息只存一条');
+  assert.ok(
+    conversation.messages.some(
+      (message) => message.role === 'assistant' && message.text.includes('已按纠偏改成蓝色'),
+    ),
+  );
+  // No live generation: append is refused and nothing is saved.
+  const late = await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/append`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-append-late', text: '太晚了' }),
+  });
+  assert.equal(late.status, 409);
+  assert.equal((await late.json()).code, 'NO_ACTIVE_GENERATION');
+  const after = await (await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}`)).json();
+  assert.ok(!after.conversation.messages.some((message) => message.id === 'm-append-late'));
+});
+
+test('文件预览类型：代码/HTML 按纯文本，穿越与可执行类型拒绝', async (t) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-preview-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  await writeFile(path.join(temporary, 'report.md'), '# 报告');
+  await writeFile(path.join(temporary, 'main.py'), 'print(1)');
+  await writeFile(path.join(temporary, 'page.html'), '<script>alert(1)</script>');
+  await writeFile(path.join(temporary, 'evil.exe'), 'MZ');
+  assert.equal((await resolveProjectMedia(temporary, 'report.md')).mime, 'text/markdown');
+  assert.match((await resolveProjectMedia(temporary, 'main.py')).mime, /text\/plain/);
+  assert.match((await resolveProjectMedia(temporary, 'page.html')).mime, /text\/plain/);
+  assert.equal(await resolveProjectMedia(temporary, '../secret.md'), null);
+  assert.equal(await resolveProjectMedia(temporary, 'evil.exe'), null);
+  const store = new AttachmentStore(temporary);
+  const ref = await store.save('conv-1', 'notes.md', Buffer.from('# hi'));
+  assert.equal(ref.kind, 'file');
+  const code = await store.save('conv-1', 'tool.js', Buffer.from('console.log(1)'));
+  assert.match(code.mime, /text\/plain/);
+});

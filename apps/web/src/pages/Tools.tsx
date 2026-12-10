@@ -25,32 +25,37 @@ import {
   formatToolDuration,
   loadCapabilities,
   loadDshaStatus,
+  loadOwnBridgeStatus,
   loadToolLogs,
   updateToolSettings,
   type Capabilities,
   type CatalogTool,
   type DshaStatus,
+  type OwnBridgeStatus,
   type ToolLogEntry,
 } from '../tools-runtime';
 
-type ToolTab = 'builtin' | 'dsha' | 'mcp' | 'skill' | 'logs';
+type ToolTab = 'builtin' | 'bridge' | 'dsha' | 'mcp' | 'skill' | 'logs';
 const tabs = [
   { id: 'builtin' as const, label: '内置', icon: Layers3 },
-  { id: 'dsha' as const, label: 'DSHA', icon: Smartphone },
+  { id: 'bridge' as const, label: '自有桥', icon: Smartphone },
+  { id: 'dsha' as const, label: 'DSHA（过渡）', icon: Smartphone },
   { id: 'mcp' as const, label: 'MCP', icon: Plug },
   { id: 'skill' as const, label: '技能', icon: Brain },
   { id: 'logs' as const, label: '调用日志', icon: History },
 ];
 const tabNames: Record<ToolTab, string> = {
   builtin: '内置工具',
-  dsha: 'DSHA 桥工具',
+  bridge: '自有桥工具',
+  dsha: 'DSHA 桥工具（过渡）',
   mcp: 'MCP 工具',
   skill: '技能',
   logs: '调用日志',
 };
 
 function toolIcon(name: string) {
-  if (name.startsWith('android_') || name.startsWith('app_')) return Smartphone;
+  if (name.startsWith('android_') || name.startsWith('app_') || name.startsWith('host_'))
+    return Smartphone;
   if (name.startsWith('file_') || name.includes('workspace')) return Folder;
   if (name.startsWith('shell') || name.includes('exec')) return Terminal;
   if (name.startsWith('skill')) return Brain;
@@ -84,6 +89,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [toggling, setToggling] = useState<Set<string>>(new Set());
   const [dshaStatus, setDshaStatus] = useState<DshaStatus | null>(null);
+  const [bridgeStatus, setBridgeStatus] = useState<OwnBridgeStatus | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -120,6 +126,10 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
       loadDshaStatus(true)
         .then(setDshaStatus)
         .catch(() => setDshaStatus(null));
+    if (tab === 'bridge')
+      loadOwnBridgeStatus(true)
+        .then(setBridgeStatus)
+        .catch(() => setBridgeStatus(null));
   }, [tab]);
 
   const tools = capabilities?.tools ?? [];
@@ -127,7 +137,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const detail = tools.find((tool) => tool.key === detailKey) ?? null;
   const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
   const selectedTools =
-    tab === 'builtin' || tab === 'dsha' || tab === 'mcp'
+    tab === 'builtin' || tab === 'bridge' || tab === 'dsha' || tab === 'mcp'
       ? tools.filter((tool) => tool.kind === tab && matches(`${tool.name}${tool.description}`))
       : [];
   // Skill-kind tools (skill.load / skill.resource.read) belong with the
@@ -136,6 +146,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const selectedSkills = skills.filter((skill) => matches(`${skill.name}${skill.description}`));
   const counts: Record<ToolTab, number | undefined> = {
     builtin: capabilities ? tools.filter((tool) => tool.kind === 'builtin').length : undefined,
+    bridge: capabilities ? tools.filter((tool) => tool.kind === 'bridge').length : undefined,
     dsha: capabilities ? tools.filter((tool) => tool.kind === 'dsha').length : undefined,
     mcp: capabilities ? tools.filter((tool) => tool.kind === 'mcp').length : undefined,
     skill: capabilities ? skills.length : undefined,
@@ -407,6 +418,27 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
                   {dshaStatus
                     ? `${dshaStatus.message}（${dshaStatus.baseUrl}${dshaStatus.protocol !== null ? ` · BRIDGE_PROTOCOL=${dshaStatus.protocol}` : ''}）在设置「工具与审批」填写桥地址与 token；只读工具默认开启，动作类需审批。`
                     : '通过 /app/version 做特性检测。'}
+                </p>
+              </div>
+            )}
+            {tab === 'bridge' && (
+              <div className="empty-list">
+                <Smartphone size={28} />
+                <h3>
+                  {!bridgeStatus
+                    ? '正在检测自有桥…'
+                    : bridgeStatus.reachable && bridgeStatus.compatible
+                      ? '自有桥宿主已连接'
+                      : '自有桥宿主待接入'}
+                </h3>
+                <p>
+                  {bridgeStatus
+                    ? `${bridgeStatus.message}（${bridgeStatus.baseUrl}）服务守护：${
+                        bridgeStatus.service?.guardian.running
+                          ? `运行中（进程 ${bridgeStatus.service.guardian.pid}），服务被杀会自动拉回`
+                          : '未运行，可在状态页设备页签开启'
+                      }。真机能力（截屏/点击等）待宿主 App 接入，接入前工具如实不可用；DSHA 为过渡通道。`
+                    : '通过 /bridge/v1/health 做特性检测。'}
                 </p>
               </div>
             )}

@@ -10,7 +10,7 @@ export type { PermissionMode };
 //   GET  /api/tools/logs?limit= -> { logs } newest first, summaries redacted
 //   POST /api/tool-approvals/:approvalId { decision: 'approve' | 'deny' }
 
-export type ToolKind = 'builtin' | 'dsha' | 'mcp' | 'skill';
+export type ToolKind = 'builtin' | 'dsha' | 'bridge' | 'mcp' | 'skill';
 export type ToolRisk = 'read' | 'write' | 'execute';
 export type ApprovalMode = 'auto' | 'ask' | 'deny';
 export type InferenceChannel = 'direct' | 'gateway';
@@ -57,6 +57,34 @@ export interface DshaSettings {
   tokenFile?: string;
   tokenSource?: string;
 }
+export type OwnBridgeSettings = DshaSettings;
+export interface OwnBridgeStatus extends OwnBridgeSettings {
+  reachable: boolean;
+  protocol: number | null;
+  compatible: boolean;
+  hostPending: boolean;
+  message: string;
+  host?: Record<string, unknown> | null;
+  capabilities?: string[];
+  fromEnv?: boolean;
+  service?: BridgeServiceStatus;
+}
+export interface BridgeServiceStatus {
+  running: boolean;
+  reachable: boolean;
+  version: string | null;
+  bootId: string | null;
+  host: string;
+  port: number;
+  url: string;
+  pid: number | null;
+  pidAlive: boolean;
+  guardian: { pid: number | null; running: boolean };
+  logFile: string;
+  bridgeLogFile: string;
+}
+export type BridgeServiceAction =
+  'health' | 'start' | 'stop' | 'restart' | 'guardian-start' | 'guardian-stop';
 export interface DshaStatus extends DshaSettings {
   reachable: boolean;
   protocol: number | null;
@@ -91,6 +119,7 @@ export interface Capabilities {
   subagentLimit: SubagentLimit;
   agentLoopConnected: boolean;
   dsha?: DshaSettings;
+  ownBridge?: OwnBridgeSettings;
 }
 export interface ToolSettings {
   permissionMode: PermissionMode;
@@ -101,6 +130,7 @@ export interface ToolSettings {
   subagentLimit: SubagentLimit;
   tools: Record<string, { enabled: boolean }>;
   dsha: DshaSettings;
+  ownBridge: OwnBridgeSettings;
 }
 export interface ToolLogEntry {
   id: string;
@@ -191,7 +221,10 @@ function catalogTool(value: unknown): CatalogTool | null {
     return null;
   return {
     kind:
-      value.kind === 'mcp' || value.kind === 'skill' || value.kind === 'dsha'
+      value.kind === 'mcp' ||
+      value.kind === 'skill' ||
+      value.kind === 'dsha' ||
+      value.kind === 'bridge'
         ? value.kind
         : 'builtin',
     key: value.key,
@@ -244,13 +277,14 @@ export async function loadCapabilities(): Promise<Capabilities> {
     subagentLimit: subagentLimit(result.subagentLimit),
     agentLoopConnected: result.agentLoopConnected === true,
     dsha: dshaSettings(result.dsha),
+    ownBridge: dshaSettings(result.ownBridge, 'http://127.0.0.1:3190'),
   };
 }
 
-function dshaSettings(value: unknown): DshaSettings {
+function dshaSettings(value: unknown, fallback = 'http://127.0.0.1:3090'): DshaSettings {
   const raw = record(value) ? value : {};
   return {
-    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : 'http://127.0.0.1:3090',
+    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : fallback,
     configured: raw.configured === true,
     tokenConfigured: raw.tokenConfigured === true,
     tokenFile: typeof raw.tokenFile === 'string' ? raw.tokenFile : '',
@@ -273,6 +307,7 @@ function toolSettings(result: unknown): ToolSettings {
     subagentLimit: subagentLimit(result.subagentLimit),
     tools,
     dsha: dshaSettings(result.dsha),
+    ownBridge: dshaSettings(result.ownBridge, 'http://127.0.0.1:3190'),
   };
 }
 
@@ -290,6 +325,7 @@ export async function updateToolSettings(
     subagentLimit: SubagentLimit;
     tools: Record<string, { enabled: boolean }>;
     dsha: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
+    ownBridge: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,
 ): Promise<ToolSettings> {
   return toolSettings(
@@ -315,6 +351,47 @@ export async function loadDshaStatus(force = false): Promise<DshaStatus> {
     fromEnv: result.fromEnv === true,
     tokenSource: typeof result.tokenSource === 'string' ? result.tokenSource : undefined,
     tokenFile: typeof result.tokenFile === 'string' ? result.tokenFile : '',
+  };
+}
+
+export async function loadOwnBridgeStatus(force = false): Promise<OwnBridgeStatus> {
+  const result = await request<Record<string, unknown>>(
+    `/api/tools/bridge/status${force ? '?force=1' : ''}`,
+  );
+  return {
+    ...dshaSettings(result, 'http://127.0.0.1:3190'),
+    reachable: result.reachable === true,
+    protocol: typeof result.protocol === 'number' ? result.protocol : null,
+    compatible: result.compatible === true,
+    hostPending: result.hostPending !== false,
+    message: typeof result.message === 'string' ? result.message : '',
+    host: record(result.host) ? result.host : null,
+    capabilities: Array.isArray(result.capabilities)
+      ? result.capabilities.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+    fromEnv: result.fromEnv === true,
+    tokenSource: typeof result.tokenSource === 'string' ? result.tokenSource : undefined,
+    tokenFile: typeof result.tokenFile === 'string' ? result.tokenFile : '',
+    service: record(result.service)
+      ? (result.service as unknown as BridgeServiceStatus)
+      : undefined,
+  };
+}
+
+export async function bridgeServiceAction(
+  action: BridgeServiceAction,
+): Promise<{ ok: boolean; message: string; service?: BridgeServiceStatus }> {
+  const result = await request<Record<string, unknown>>('/api/bridge/service', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ action }),
+  });
+  return {
+    ok: result.ok === true,
+    message: typeof result.message === 'string' ? result.message : '',
+    service: record(result.service)
+      ? (result.service as unknown as BridgeServiceStatus)
+      : undefined,
   };
 }
 

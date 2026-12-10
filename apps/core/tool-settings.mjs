@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AppError } from '../server/errors.mjs';
 import { DSHA_DEFAULT_BASE_URL, normalizeDshaBaseUrl } from './dsha-bridge.mjs';
+import { OWN_BRIDGE_DEFAULT_BASE_URL, normalizeOwnBridgeBaseUrl } from './own-bridge.mjs';
 
 // Tool settings + call logs, persisted as private files (0600) in the data
 // directory, beside direct-providers.json. Settings hold the global
@@ -143,7 +144,7 @@ async function loadPrivate(directory, file, code, message) {
 
 /** Settings DTO for APIs/UI: bridge token is write-only, never echoed. */
 export function publicToolSettings(settings) {
-  const { dsha, ...rest } = settings ?? {};
+  const { dsha, ownBridge, ...rest } = settings ?? {};
   return {
     ...rest,
     dsha: {
@@ -151,6 +152,13 @@ export function publicToolSettings(settings) {
       configured: dsha?.configured === true,
       tokenConfigured: Boolean(dsha?.token),
       tokenFile: typeof dsha?.tokenFile === 'string' ? dsha.tokenFile : '',
+    },
+    // Own bridge host config: same write-only token rule as DSHA.
+    ownBridge: {
+      baseUrl: ownBridge?.baseUrl ?? OWN_BRIDGE_DEFAULT_BASE_URL,
+      configured: ownBridge?.configured === true,
+      tokenConfigured: Boolean(ownBridge?.token),
+      tokenFile: typeof ownBridge?.tokenFile === 'string' ? ownBridge.tokenFile : '',
     },
   };
 }
@@ -205,6 +213,33 @@ export class ToolSettingsStore {
         dsha = { baseUrl: DSHA_DEFAULT_BASE_URL, token: '', tokenFile: '', configured: false };
       }
     }
+    let ownBridge = {
+      baseUrl: OWN_BRIDGE_DEFAULT_BASE_URL,
+      token: '',
+      tokenFile: '',
+      configured: false,
+    };
+    if (record(parsed?.ownBridge)) {
+      try {
+        ownBridge = {
+          baseUrl: normalizeOwnBridgeBaseUrl(parsed.ownBridge.baseUrl),
+          token:
+            typeof parsed.ownBridge.token === 'string' ? parsed.ownBridge.token.slice(0, 512) : '',
+          tokenFile:
+            typeof parsed.ownBridge.tokenFile === 'string'
+              ? parsed.ownBridge.tokenFile.slice(0, 1024)
+              : '',
+          configured: parsed.ownBridge.configured === true,
+        };
+      } catch {
+        ownBridge = {
+          baseUrl: OWN_BRIDGE_DEFAULT_BASE_URL,
+          token: '',
+          tokenFile: '',
+          configured: false,
+        };
+      }
+    }
     const legacyApproval = APPROVAL_MODES.includes(parsed?.approvalMode)
       ? parsed.approvalMode
       : 'ask';
@@ -229,6 +264,7 @@ export class ToolSettingsStore {
         : DEFAULT_SUBAGENT_LIMIT,
       tools,
       dsha,
+      ownBridge,
     };
     return this.#settings;
   }
@@ -255,6 +291,7 @@ export class ToolSettingsStore {
           'subagentLimit',
           'tools',
           'dsha',
+          'ownBridge',
         ].includes(key)
       )
         throw failure(400, 'INVALID_TOOL_SETTINGS', `工具设置不接受 ${key} 字段。`);
@@ -314,6 +351,27 @@ export class ToolSettingsStore {
       )
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'dsha tokenFile 应为文件路径字符串。');
     }
+    if (patch.ownBridge !== undefined) {
+      if (!record(patch.ownBridge))
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'ownBridge 应为对象。');
+      for (const key of Object.keys(patch.ownBridge)) {
+        if (!['baseUrl', 'token', 'tokenFile'].includes(key))
+          throw failure(400, 'INVALID_TOOL_SETTINGS', `ownBridge 不接受 ${key} 字段。`);
+      }
+      if (patch.ownBridge.baseUrl !== undefined) normalizeOwnBridgeBaseUrl(patch.ownBridge.baseUrl);
+      if (
+        patch.ownBridge.token !== undefined &&
+        patch.ownBridge.token !== null &&
+        (typeof patch.ownBridge.token !== 'string' || patch.ownBridge.token.length > 512)
+      )
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'ownBridge token 应为字符串。');
+      if (
+        patch.ownBridge.tokenFile !== undefined &&
+        patch.ownBridge.tokenFile !== null &&
+        (typeof patch.ownBridge.tokenFile !== 'string' || patch.ownBridge.tokenFile.length > 1024)
+      )
+        throw failure(400, 'INVALID_TOOL_SETTINGS', 'ownBridge tokenFile 应为文件路径字符串。');
+    }
     return this.#serialize(async () => {
       const settings = structuredClone(await this.#loadSettings());
       // permissionMode is authoritative; legacy fields project from it.
@@ -346,6 +404,17 @@ export class ToolSettingsStore {
           settings.dsha.tokenFile = patch.dsha.tokenFile.trim();
         if (patch.dsha.tokenFile === null) settings.dsha.tokenFile = '';
         settings.dsha.configured = true;
+      }
+      if (patch.ownBridge !== undefined) {
+        if (patch.ownBridge.baseUrl !== undefined)
+          settings.ownBridge.baseUrl = normalizeOwnBridgeBaseUrl(patch.ownBridge.baseUrl);
+        if (typeof patch.ownBridge.token === 'string' && patch.ownBridge.token)
+          settings.ownBridge.token = patch.ownBridge.token;
+        if (patch.ownBridge.token === null) settings.ownBridge.token = '';
+        if (typeof patch.ownBridge.tokenFile === 'string')
+          settings.ownBridge.tokenFile = patch.ownBridge.tokenFile.trim();
+        if (patch.ownBridge.tokenFile === null) settings.ownBridge.tokenFile = '';
+        settings.ownBridge.configured = true;
       }
       for (const [key, value] of Object.entries(patch.tools ?? {})) {
         settings.tools[key] = { enabled: typeof value === 'boolean' ? value : value.enabled };

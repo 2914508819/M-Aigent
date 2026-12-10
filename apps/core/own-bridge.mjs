@@ -1,0 +1,609 @@
+import { readFile } from 'node:fs/promises';
+import os from 'node:os';
+import { AppError } from '../server/errors.mjs';
+import { SYSTEM_BRIDGE_PROTOCOL_VERSION } from './validation.mjs';
+
+// M-Aigent own bridge (自有桥): the replacement for the transitional
+// DSHA adapter. Two halves:
+//
+// 1. Host channel (this file): a loopback-only HTTP protocol a future
+//    host app (Android shell / desktop shell) implements:
+//      GET  /bridge/v1/health  -> { protocol, host, capabilities }
+//      POST /bridge/v1/invoke  -> { ok, state, code, output, value? }
+//    Credentials travel only in the X-M-Aigent-Bridge-Token header or
+//    a local token file — never in the URL, argv or logs. Until a
+//    host app exists, every host capability is honestly unavailable:
+//    tools are registered (so the contract is visible and testable)
+//    but report 待宿主接入 instead of pretending to work.
+//
+// 2. Service guardian (service-supervisor.mjs + scripts/bridge.mjs):
+//    the bridge本体 is its own process that health-checks the
+//    M-Aigent service and pulls it back up when the phone OS kills
+//    it. That half works today, no host app needed.
+//
+// Tool naming is M-Aigent's own (host_*), approval follows the same
+// permission tiers as every other tool group. DSHA stays as an
+// isolated transitional adapter until the host app lands.
+
+export const OWN_BRIDGE_ID = 'm-aigent-bridge';
+export const OWN_BRIDGE_PROTOCOL = 1;
+export const OWN_BRIDGE_DEFAULT_BASE_URL = 'http://127.0.0.1:3190';
+export const OWN_BRIDGE_ENV_URL = 'MAIGENT_BRIDGE_URL';
+export const OWN_BRIDGE_ENV_TOKEN = 'MAIGENT_BRIDGE_TOKEN';
+export const OWN_BRIDGE_ENV_TOKEN_FILE = 'MAIGENT_BRIDGE_TOKEN_FILE';
+export const OWN_BRIDGE_TOKEN_HEADER = 'x-m-aigent-bridge-token';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/** Own-bridge host address: loopback only, no credentials in the URL. */
+export function normalizeOwnBridgeBaseUrl(value) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (!raw) return OWN_BRIDGE_DEFAULT_BASE_URL;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new AppError(400, 'INVALID_BRIDGE_URL', '自有桥地址应为 http(s) URL。');
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password)
+    throw new AppError(
+      400,
+      'INVALID_BRIDGE_URL',
+      '自有桥地址仅接受不带凭据的 http(s) URL，凭据请填 token 字段。',
+    );
+  if (url.search || url.hash)
+    throw new AppError(400, 'INVALID_BRIDGE_URL', '自有桥地址不要带 query 或片段。');
+  if (!LOOPBACK_HOSTS.has(url.hostname))
+    throw new AppError(
+      400,
+      'INVALID_BRIDGE_URL',
+      '自有桥只走本机直连：地址必须是 127.0.0.1 / localhost / ::1。',
+    );
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+}
+
+// Capability contract the host app will implement. sideEffects uses
+// the bridge three-state; requiresApproval marks privacy/action
+// capabilities that need a card even in read-leaning tiers (risk
+// still drives the tier decision, same as DSHA tools).
+export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
+  {
+    capability: 'host.device.describe',
+    tool: 'host_device',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.ui.dump',
+    tool: 'host_ui_dump',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.ui.screenshot',
+    tool: 'host_screenshot',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 30_000,
+  },
+  {
+    capability: 'host.ui.tap',
+    tool: 'host_click',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 20_000,
+  },
+  {
+    capability: 'host.ui.input',
+    tool: 'host_type',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 20_000,
+  },
+  {
+    capability: 'host.ui.key',
+    tool: 'host_key',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 20_000,
+  },
+  {
+    capability: 'host.ui.swipe',
+    tool: 'host_swipe',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 20_000,
+  },
+  {
+    capability: 'host.app.list',
+    tool: 'host_apps',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.app.launch',
+    tool: 'host_launch',
+    risk: 'execute',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 30_000,
+  },
+  {
+    capability: 'host.clipboard.read',
+    tool: 'host_clipboard_read',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: true,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.clipboard.write',
+    tool: 'host_clipboard_write',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.notify',
+    tool: 'host_notify',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: false,
+    timeoutMs: 15_000,
+  },
+  {
+    capability: 'host.ask',
+    tool: 'host_ask',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: null,
+  },
+  {
+    capability: 'host.location',
+    tool: 'host_location',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: true,
+    timeoutMs: 30_000,
+  },
+]);
+
+const CAPABILITY_BY_TOOL = new Map(OWN_BRIDGE_CAPABILITIES.map((entry) => [entry.tool, entry]));
+
+function failureEnvelope(state, code, output, hint) {
+  return { ok: false, state, code, output, hint, error: { code, message: output } };
+}
+
+const HOST_PENDING_HINT =
+  '自有桥宿主 App 尚未接入，这项真机能力还不能用；不要重试，也不要改走其他通道冒充。告诉用户等宿主接入，或先用 DSHA 过渡通道（若已配置）。';
+
+export class OwnBridgeClient {
+  #resolveConfig;
+  #fetch;
+  #env;
+  #statusCache = null;
+  #statusAt = 0;
+
+  constructor({ resolveConfig, fetchImpl, env = process.env } = {}) {
+    this.#resolveConfig = resolveConfig ?? (async () => ({}));
+    this.#fetch = fetchImpl ?? globalThis.fetch;
+    this.#env = env;
+  }
+
+  async #config() {
+    const stored = (await this.#resolveConfig()) ?? {};
+    const fromEnv = Boolean(
+      this.#env[OWN_BRIDGE_ENV_URL] ||
+      this.#env[OWN_BRIDGE_ENV_TOKEN] ||
+      this.#env[OWN_BRIDGE_ENV_TOKEN_FILE],
+    );
+    let baseUrl = OWN_BRIDGE_DEFAULT_BASE_URL;
+    try {
+      baseUrl = normalizeOwnBridgeBaseUrl(this.#env[OWN_BRIDGE_ENV_URL] ?? stored.baseUrl);
+    } catch {
+      baseUrl = OWN_BRIDGE_DEFAULT_BASE_URL;
+    }
+    let token = this.#env[OWN_BRIDGE_ENV_TOKEN] ?? stored.token ?? '';
+    let tokenSource = this.#env[OWN_BRIDGE_ENV_TOKEN] ? 'env' : stored.token ? 'settings' : 'none';
+    const tokenFile = this.#env[OWN_BRIDGE_ENV_TOKEN_FILE] ?? stored.tokenFile ?? '';
+    if (!token && tokenFile) {
+      try {
+        const raw = await readFile(tokenFile, 'utf8');
+        // Accept a bare token file or a curl-style header file.
+        const headerLine = raw
+          .split(/\r?\n/)
+          .find((line) => new RegExp(`^${OWN_BRIDGE_TOKEN_HEADER}\\s*:`, 'i').test(line.trim()));
+        token = headerLine
+          ? headerLine.slice(headerLine.indexOf(':') + 1).trim()
+          : (raw.trim().split(/\s+/)[0] ?? '');
+        if (token) tokenSource = 'file';
+      } catch {
+        token = '';
+      }
+    }
+    return {
+      baseUrl,
+      token: typeof token === 'string' ? token.slice(0, 512) : '',
+      tokenFile: typeof tokenFile === 'string' ? tokenFile : '',
+      tokenSource,
+      configured: stored.configured === true || fromEnv,
+      fromEnv,
+    };
+  }
+
+  async #request(pathname, { method = 'GET', body, timeoutMs = 5_000, signal } = {}) {
+    const config = await this.#config();
+    const controller = new AbortController();
+    const timer = timeoutMs === null ? null : setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort(signal?.reason);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    try {
+      const response = await this.#fetch(`${config.baseUrl}${pathname}`, {
+        method,
+        headers: {
+          ...(config.token ? { [OWN_BRIDGE_TOKEN_HEADER]: config.token } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+      return { config, status: response.status, parsed, text };
+    } finally {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+    }
+  }
+
+  /**
+   * Host status. Unconfigured is the normal state until the host app
+   * exists: reachable=false, hostPending=true, never an exception.
+   */
+  async status({ force = false } = {}) {
+    if (!force && this.#statusCache && Date.now() - this.#statusAt < 10_000)
+      return this.#statusCache;
+    const config = await this.#config();
+    const base = {
+      baseUrl: config.baseUrl,
+      configured: config.configured,
+      tokenConfigured: Boolean(config.token),
+      tokenFile: config.tokenFile,
+      tokenSource: config.tokenSource,
+      fromEnv: config.fromEnv,
+      protocol: null,
+      compatible: false,
+      reachable: false,
+      hostPending: true,
+      host: null,
+      capabilities: [],
+    };
+    let result;
+    if (!config.configured) {
+      result = {
+        ...base,
+        message:
+          '自有桥宿主尚未接入：在设置「工具与审批」填宿主地址与 token 后检测；真机能力待宿主 App。',
+      };
+    } else {
+      try {
+        const { status, parsed } = await this.#request('/bridge/v1/health', { timeoutMs: 3_000 });
+        if (status === 200 && parsed && typeof parsed === 'object') {
+          const protocol = Number.isInteger(parsed.protocol) ? parsed.protocol : null;
+          const compatible = protocol === OWN_BRIDGE_PROTOCOL;
+          result = {
+            ...base,
+            reachable: true,
+            hostPending: false,
+            protocol,
+            compatible,
+            host: parsed.host && typeof parsed.host === 'object' ? parsed.host : null,
+            capabilities: Array.isArray(parsed.capabilities)
+              ? parsed.capabilities.filter((entry) => typeof entry === 'string').slice(0, 128)
+              : [],
+            message: compatible
+              ? '自有桥宿主已连接。'
+              : `自有桥协议不匹配（宿主 ${protocol ?? '未知'}，需要 ${OWN_BRIDGE_PROTOCOL}），请升级宿主或 M-Aigent。`,
+          };
+        } else {
+          result = {
+            ...base,
+            reachable: status > 0,
+            message: `自有桥宿主响应异常（HTTP ${status}），真机能力暂不可用。`,
+          };
+        }
+      } catch {
+        result = {
+          ...base,
+          message: `自有桥宿主未连通（${config.baseUrl}）：宿主 App 未运行或尚未接入，真机能力待宿主。`,
+        };
+      }
+    }
+    this.#statusCache = result;
+    this.#statusAt = Date.now();
+    return result;
+  }
+
+  /** Invoke one host capability; failures are envelopes, not throws. */
+  async invoke(capability, args = {}, { signal, operationId } = {}) {
+    const spec = OWN_BRIDGE_CAPABILITIES.find((entry) => entry.capability === capability);
+    if (!spec)
+      return failureEnvelope(
+        'failed',
+        'CAPABILITY_NOT_FOUND',
+        `自有桥未声明能力 ${capability}。`,
+        HOST_PENDING_HINT,
+      );
+    const status = await this.status();
+    if (!status.configured || !status.reachable || !status.compatible)
+      return failureEnvelope(
+        'failed',
+        'HOST_PENDING',
+        `HOST_PENDING ${status.message}`,
+        HOST_PENDING_HINT,
+      );
+    if (status.capabilities.length > 0 && !status.capabilities.includes(capability))
+      return failureEnvelope(
+        'failed',
+        'CAPABILITY_NOT_FOUND',
+        `宿主未声明能力 ${capability}，真机能力待宿主补齐。`,
+        HOST_PENDING_HINT,
+      );
+    let response;
+    try {
+      response = await this.#request('/bridge/v1/invoke', {
+        method: 'POST',
+        body: { protocol: OWN_BRIDGE_PROTOCOL, capability, arguments: args, operationId },
+        timeoutMs: spec.timeoutMs === null ? null : spec.timeoutMs,
+        signal,
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // A transport failure on an action does not establish whether
+      // it happened: outcome_unknown, never auto-replay.
+      const state = spec.sideEffects === 'none' ? 'failed' : 'outcome_unknown';
+      return failureEnvelope(
+        state,
+        state === 'failed' ? 'BRIDGE_UNREACHABLE' : 'EXECUTION_UNKNOWN',
+        state === 'failed'
+          ? '自有桥宿主不可达，能力未执行。'
+          : '自有桥调用中断，结果未知：禁止自动重放，先用只读观察核对实际状态。',
+        HOST_PENDING_HINT,
+      );
+    }
+    const { status: httpStatus, parsed } = response;
+    if (parsed && typeof parsed === 'object' && typeof parsed.ok === 'boolean') {
+      return {
+        ok: parsed.ok,
+        state: typeof parsed.state === 'string' ? parsed.state : parsed.ok ? 'succeeded' : 'failed',
+        code: typeof parsed.code === 'string' ? parsed.code : parsed.ok ? 'OK' : 'BRIDGE_ERR',
+        output: typeof parsed.output === 'string' ? parsed.output : '',
+        ...(Object.hasOwn(parsed, 'value') ? { value: parsed.value } : {}),
+        ...(parsed.ok
+          ? {}
+          : {
+              error: {
+                code: parsed.code ?? 'BRIDGE_ERR',
+                message: parsed.output ?? '宿主执行失败。',
+              },
+            }),
+      };
+    }
+    return failureEnvelope(
+      spec.sideEffects === 'none' ? 'failed' : 'outcome_unknown',
+      'INVALID_BRIDGE_OUTPUT',
+      `自有桥宿主返回了无法识别的响应（HTTP ${httpStatus}）。`,
+      HOST_PENDING_HINT,
+    );
+  }
+}
+
+const noArgs = { type: 'object', properties: {}, additionalProperties: false };
+const str = (maxLength = 2000) => ({ type: 'string', minLength: 1, maxLength });
+const int = (minimum, maximum) => ({ type: 'integer', minimum, maximum });
+
+const TOOL_SPECS = [
+  {
+    tool: 'host_device',
+    description: '读取宿主设备信息（自有桥）。宿主未接入时返回 HOST_PENDING，不要重试。',
+    inputSchema: noArgs,
+  },
+  {
+    tool: 'host_ui_dump',
+    description: '获取当前页面结构（自有桥）。坐标必须来自最近一次观察，动作后重新观察验证。',
+    inputSchema: noArgs,
+  },
+  { tool: 'host_screenshot', description: '截取当前屏幕（自有桥）。', inputSchema: noArgs },
+  {
+    tool: 'host_click',
+    description: '点击控件（自有桥）：优先按 text，坐标来自最近一次 host_ui_dump。',
+    approvalPrompt: '在手机屏幕上点击 {text}{x},{y}',
+    inputSchema: {
+      type: 'object',
+      properties: { text: str(500), x: int(0, 100000), y: int(0, 100000) },
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_type',
+    description: '向当前输入框输入文本（自有桥）。',
+    approvalPrompt: '在手机上输入文本',
+    inputSchema: {
+      type: 'object',
+      properties: { text: str(4000) },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_key',
+    description: '发送按键（自有桥），如 back / home / enter。',
+    approvalPrompt: '在手机上按 {name} 键',
+    inputSchema: {
+      type: 'object',
+      properties: { name: str(64) },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_swipe',
+    description: '滑动屏幕（自有桥），坐标来自最近观察。',
+    approvalPrompt: '在手机屏幕上滑动',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x1: int(0, 100000),
+        y1: int(0, 100000),
+        x2: int(0, 100000),
+        y2: int(0, 100000),
+        ms: int(50, 3000),
+      },
+      required: ['x1', 'y1', 'x2', 'y2'],
+      additionalProperties: false,
+    },
+  },
+  { tool: 'host_apps', description: '列出宿主已安装应用（自有桥）。', inputSchema: noArgs },
+  {
+    tool: 'host_launch',
+    description: '启动应用（自有桥），package 为包名。',
+    approvalPrompt: '在手机上启动应用 {package}',
+    inputSchema: {
+      type: 'object',
+      properties: { package: str(256) },
+      required: ['package'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_clipboard_read',
+    description: '读取剪贴板（自有桥，隐私能力需审批）。',
+    approvalPrompt: '读取手机剪贴板',
+    inputSchema: noArgs,
+  },
+  {
+    tool: 'host_clipboard_write',
+    description: '写入剪贴板（自有桥）。',
+    approvalPrompt: '写入手机剪贴板',
+    inputSchema: {
+      type: 'object',
+      properties: { text: str(8000) },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_notify',
+    description: '发送系统通知（自有桥）。',
+    inputSchema: {
+      type: 'object',
+      properties: { title: str(200), text: str(2000) },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_ask',
+    description: '向用户提问并等待选择（自有桥，阻塞，最多 3 个选项）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: str(1000),
+        options: { type: 'array', items: str(200), minItems: 1, maxItems: 3 },
+      },
+      required: ['question'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_location',
+    description: '读取当前位置（自有桥，隐私能力需审批）。',
+    approvalPrompt: '读取手机位置',
+    inputSchema: noArgs,
+  },
+];
+
+/** Builtin own-bridge tool definitions (group 'bridge'). */
+export function ownBridgeToolDefinitions(client) {
+  return TOOL_SPECS.map((spec) => {
+    const capability = CAPABILITY_BY_TOOL.get(spec.tool);
+    return {
+      id: `bridge.${spec.tool}`,
+      name: spec.tool,
+      group: 'bridge',
+      capability: capability.capability,
+      description: spec.description,
+      sideEffects: capability.sideEffects,
+      risk: capability.risk,
+      requiresApproval: capability.requiresApproval,
+      ...(spec.approvalPrompt ? { approvalPrompt: spec.approvalPrompt } : {}),
+      timeoutMs: capability.timeoutMs === null ? null : capability.timeoutMs + 15_000,
+      defaultEnabled: true,
+      inputSchema: spec.inputSchema,
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const envelope = await client.invoke(capability.capability, args, {
+          signal: context.signal,
+          operationId: context.callId,
+        });
+        return { ...envelope, capability: capability.capability };
+      },
+    };
+  });
+}
+
+/**
+ * BridgeRegistry descriptor for the own bridge, so /api/bridges and
+ * the status page see it beside local-system (and DSHA stays a tool
+ * group, not a registry bridge). Execution goes through the client;
+ * service supervision is exposed separately by the app layer.
+ */
+export function createOwnBridge({ client }) {
+  const descriptor = {
+    id: OWN_BRIDGE_ID,
+    protocolVersion: SYSTEM_BRIDGE_PROTOCOL_VERSION,
+    label: 'M-Aigent 自有桥',
+    transport: 'loopback-http',
+    system: { platform: os.platform(), architecture: os.arch(), implementation: 'own-bridge' },
+    capabilities: OWN_BRIDGE_CAPABILITIES.map((entry) => ({
+      name: entry.capability,
+      description: `自有桥宿主能力 ${entry.capability}（真机能力待宿主 App 接入）。`,
+      inputSchema: { type: 'object' },
+      outputSchema: { type: 'object' },
+      sideEffects: entry.sideEffects,
+      requiresApproval: entry.requiresApproval,
+    })),
+  };
+  return {
+    descriptor,
+    async execute(command, context) {
+      const envelope = await client.invoke(command.capability, command.arguments ?? {}, {
+        signal: context.signal,
+        operationId: command.operationId,
+      });
+      if (envelope.ok) return { state: 'succeeded', value: envelope };
+      return {
+        state: envelope.state === 'outcome_unknown' ? 'outcome_unknown' : 'failed',
+        error: envelope.error ?? { code: envelope.code, message: envelope.output },
+      };
+    },
+  };
+}

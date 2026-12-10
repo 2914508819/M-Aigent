@@ -26,7 +26,7 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
   工具轮次上限默认 50 轮（设置「工具与审批」可调 10/25/50/100/不限），
   同一工具相同参数连续调用或工具连续失败会被重复检测提前停止并说明，
   接近上限时提示 AI 收尾；
-  工具页绑定真实后端目录（内置 / DSHA / MCP / 技能 / 调用日志），可启停单个工具、
+  工具页绑定真实后端目录（内置 / 自有桥 / DSHA（过渡）/ MCP / 技能 / 调用日志），可启停单个工具、
   查看参数 schema 与脱敏调用日志。
 - **DSHA HTTP 桥**：按 DSHA 工具契约（BRIDGE_PROTOCOL=3）接屏幕操作、设备、
   交互、传感器与虚拟屏基础端点，GET + query、凭据只走 `X-Token` header、
@@ -39,8 +39,20 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
   只读默认开启、动作类走审批。MCP 层保持官方 SDK 统一定义，DSHA 工具是
   M-Aigent 自有契约的内置工具组，不冒充 MCP 定义；设备 shell 通道未接。
   DSHA 是过渡通道：桥层为独立适配模块（`apps/core/dsha-bridge.mjs`），
-  后续脱离第三方 Agent、直连本机并单独写自有桥时，只换适配层、
-  移除 DSHA 状态展示，核心不动。
+  自有桥宿主接入后移除 DSHA 适配与状态展示，核心不动。
+- **自有桥**：M-Aigent 自己的本机桥（`apps/core/own-bridge.mjs` +
+  `apps/core/service-supervisor.mjs` + 独立进程 `scripts/bridge.mjs`），
+  替代 DSHA 过渡通道。桥本体是独立进程，带拉起服务能力：
+  `node scripts/bridge.mjs status|start|stop|restart|watch`，
+  `watch` 为守护模式，健康检查发现服务被系统杀掉后自动拉回
+  （退避重试、端口被占不乱杀）；状态页设备页签可健康检查 /
+  拉起 / 重启 / 停止服务与开启 / 停止守护。宿主通道为本机回环
+  HTTP 协议（`GET /bridge/v1/health`、`POST /bridge/v1/invoke`，
+  默认 `http://127.0.0.1:3190`，只接受回环地址），凭据只走
+  `X-M-Aigent-Bridge-Token` header 或本地 token 文件、不进 URL；
+  工具以 `host_*` 命名、按同一套授权档位审批。真机能力
+  （截屏 / 点击等）待宿主 App 实现该协议，接入前工具如实
+  显示不可用、调用返回 `HOST_PENDING`，不编造已可用。
 - **附件与多媒体**：输入框 + 号选文件、粘贴图片、拖拽上传（最多 6 个，
   图片 10MB / 视频 50MB / 音频 30MB，类型白名单）；图片缩略图预览，
   发送后消息内展示图片/视频/音频播放器与文件下载卡片。图片附件按
@@ -75,8 +87,9 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
   不做语义向量搜索。
 - **状态页（真实数据）**：任务页签显示子代理、定时任务、运行记录、进行中
   生成与最近工具调用日志；授权页签显示真实授权档位、工具开关
-  统计与 DSHA 能力状态；设备页签显示本机平台/Node/版本/运行时长/
-  数据目录（本机直连为主位，预留自有本机桥状态位；DSHA 桥仅作过渡通道标注可移除），其余平台待接入如实标注。
+  统计与自有桥 / DSHA 能力状态；设备页签显示本机平台/Node/版本/运行时长/
+  数据目录与自有桥真实状态（宿主连接、服务守护与拉起/重启/停止操作；
+  DSHA 桥仅作过渡通道标注可移除），其余平台待接入如实标注。
 - **人设与记忆**：`SYSTEM.md`（系统提示词）/ `SOUL.md`（人设）/
   `MEMORY.md`（记忆）全局存数据目录、项目级存项目目录，状态页
   「记忆」可查看/编辑/搜索；发送时按「系统提示词 → 人设 → 记忆 →
@@ -178,12 +191,15 @@ npm start
 | `MAIGENT_DATA_DIR`            | 仓库下 `.data` | 会话 SQLite、目录登记、内嵌 Magpie 数据 |
 | `MAIGENT_CAPABILITIES_CONFIG` | 未设置         | 可信宿主能力配置 JSON（skills / MCP）   |
 | `MAIGENT_MODEL`               | 未设置         | 默认模型（`provider/model`）            |
+| `MAIGENT_BRIDGE_URL`          | 未设置         | 自有桥宿主回环地址（覆盖设置页配置）    |
+| `MAIGENT_BRIDGE_TOKEN`        | 未设置         | 自有桥宿主 token（只走 header）         |
+| `MAIGENT_BRIDGE_TOKEN_FILE`   | 未设置         | 自有桥 token 本地文件路径               |
 
 同一数据目录只供单个运行实例使用。更换工作根时请配套独立数据目录。
 
 ## 升级
 
-版本号为四段式（当前 **0.2.1.4**），每段 10 进 1：小更新末段
+版本号为四段式（当前 **0.2.2.0**），每段 10 进 1：小更新末段
 +0.0.0.1，任一段满 10 向前一段进 1（如 0.1.10.0 按 10 进 1 应为
 0.2.0.0，段位不写两位数）；大改动 +0.1（第三段进 1）。每次推送前
 先叠版本号。版本号的单一来源是
@@ -212,7 +228,7 @@ apps/
               直连供应商对话、关于与更新
   shared/     前后端共享契约
   web/        React + TypeScript 前端（对话 / 状态 / 工具 / 路由 / 设置）
-scripts/      启动器、重启守护、内嵌 Magpie 构建脚本与固定源码锁
+scripts/      启动器、自有桥守护、重启守护、内嵌 Magpie 构建脚本与固定源码锁
 start.sh / stop.sh / start.bat / stop.bat  一键启动/停止
 references/   内嵌 Magpie 的许可证与第三方声明
 skills/       内置 Skill

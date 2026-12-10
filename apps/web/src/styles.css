@@ -7380,3 +7380,10 @@ select {
   border: 1px solid var(--border, rgba(127, 127, 127, 0.35));
   opacity: 0.9;
 }
+
+.bridge-service-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}

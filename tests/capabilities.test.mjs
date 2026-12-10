@@ -246,7 +246,11 @@ test('能力API：真实系统桥、工具和技能目录可读取，模型循�
   const skills = await f.request('/api/skills');
   assert.ok(skills.body.skills.some((skill) => skill.name === 'workspace-inspection'));
   assert.equal(JSON.stringify(skills.body).includes('用户提供先前'), false);
-  assert.equal((await f.request('/api/bridges')).body.bridges.length, 1);
+  const bridges = (await f.request('/api/bridges')).body.bridges;
+  assert.deepEqual(
+    bridges.map((bridge) => bridge.id),
+    ['local-system', 'm-aigent-bridge'],
+  );
   assert.deepEqual((await f.request('/api/mcp/connections')).body.connections, []);
 });
 

@@ -18,7 +18,14 @@ import {
 } from 'lucide-react';
 import { Badge, Modal, Switch, Tabs } from '../components';
 import { request } from '../runtime';
-import { PERMISSION_LABEL, PERMISSION_OPTIONS, type PermissionMode } from '../tools-runtime';
+import {
+  PERMISSION_LABEL,
+  PERMISSION_OPTIONS,
+  bridgeServiceAction,
+  type BridgeServiceAction,
+  type BridgeServiceStatus,
+  type PermissionMode,
+} from '../tools-runtime';
 import type { StatusTab } from '../domain/types';
 
 // Real status page (no demo data): tasks = in-flight generations +
@@ -120,6 +127,7 @@ interface StatusData {
     toolsTotal: number;
     toolsEnabled: number;
     dsha: { baseUrl: string; configured: boolean; tokenConfigured: boolean };
+    ownBridge?: { baseUrl: string; configured: boolean; tokenConfigured: boolean };
   };
   device: {
     platform: string;
@@ -137,6 +145,17 @@ interface StatusData {
       baseUrl?: string;
       message?: string;
     };
+    ownBridge?: {
+      configured: boolean;
+      reachable: boolean;
+      protocol: number | null;
+      compatible?: boolean;
+      hostPending?: boolean;
+      baseUrl?: string;
+      message?: string;
+      capabilities?: string[];
+    };
+    service?: BridgeServiceStatus;
   };
 }
 
@@ -152,7 +171,8 @@ const PERSONA_SCOPES = [
 
 const KIND_LABEL: Record<string, string> = {
   builtin: '内置工具',
-  dsha: 'DSHA 设备工具',
+  bridge: '自有桥工具',
+  dsha: 'DSHA 设备工具（过渡）',
   skill: '技能工具',
   mcp: 'MCP 工具',
 };
@@ -223,6 +243,22 @@ export function StatusPage({
   }>(null);
   const [taskBusy, setTaskBusy] = useState(false);
   const [confirmDeleteTask, setConfirmDeleteTask] = useState('');
+  const [bridgeBusy, setBridgeBusy] = useState('');
+  const [confirmBridgeStop, setConfirmBridgeStop] = useState(false);
+  async function runBridgeAction(action: BridgeServiceAction) {
+    if (bridgeBusy) return;
+    setBridgeBusy(action);
+    try {
+      const result = await bridgeServiceAction(action);
+      notify(result.message || (result.ok ? '桥操作完成。' : '桥操作未完成。'));
+      setConfirmBridgeStop(false);
+      await load();
+    } catch (failure) {
+      notify(failure instanceof Error ? failure.message : '桥操作失败。');
+    } finally {
+      setBridgeBusy('');
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -848,9 +884,13 @@ export function StatusPage({
                         已开启 {counts.enabled} / 共 {counts.total}
                         {kind === 'dsha'
                           ? data.permissions.dsha.configured
-                            ? ' · DSHA 桥已配置'
+                            ? ' · DSHA 桥已配置（过渡）'
                             : ' · DSHA 桥未配置，设备工具不可用'
-                          : ''}
+                          : kind === 'bridge'
+                            ? data.permissions.ownBridge?.configured
+                              ? ' · 自有桥宿主已配置'
+                              : ' · 自有桥宿主待接入，真机能力不可用'
+                            : ''}
                       </p>
                     </div>
                     <Badge tone={counts.enabled > 0 ? 'green' : 'gray'}>
@@ -895,20 +935,95 @@ export function StatusPage({
                   <span className="device-icon blue">
                     <Smartphone size={25} strokeWidth={1.5} />
                   </span>
-                  <Badge>
-                    <span className="offline-dot" />
-                    预留
+                  <Badge
+                    tone={
+                      data.device.ownBridge?.reachable && data.device.ownBridge?.compatible
+                        ? 'green'
+                        : data.device.service?.guardian.running
+                          ? 'green'
+                          : 'gray'
+                    }
+                  >
+                    {data.device.ownBridge?.reachable && data.device.ownBridge?.compatible
+                      ? '宿主已连接'
+                      : data.device.service?.guardian.running
+                        ? '守护运行中'
+                        : '宿主待接入'}
                   </Badge>
                 </div>
                 <span className="card-eyebrow">自有本机桥 · 直连</span>
-                <h3>自有桥（待写）</h3>
+                <h3>自有桥</h3>
                 <p>
-                  目标形态：脱离第三方 Agent，M-Aigent 直连本机、单独写桥。
-                  桥层是独立适配模块，换自有桥只换适配层，不动核心。
+                  {data.device.ownBridge?.message ?? '自有桥宿主尚未接入：真机能力待宿主 App。'}
+                  服务守护
+                  {data.device.service?.guardian.running
+                    ? `运行中（进程 ${data.device.service.guardian.pid}），服务被系统杀掉会自动拉回。`
+                    : '未运行，开启后服务被系统杀掉会自动拉回。'}
                 </p>
                 <div className="capability-tags">
-                  <span>状态位预留</span>
-                  <span>尚未接入</span>
+                  <span>{data.device.ownBridge?.baseUrl ?? 'http://127.0.0.1:3190'}</span>
+                  <span>
+                    服务 {data.device.service?.running ? '运行中' : '未运行'}
+                    {data.device.service?.pid ? ` · 进程 ${data.device.service.pid}` : ''}
+                  </span>
+                  <span>真机能力待宿主接入</span>
+                </div>
+                <div className="bridge-service-actions">
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    disabled={Boolean(bridgeBusy)}
+                    onClick={() => void runBridgeAction('health')}
+                  >
+                    健康检查
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    disabled={Boolean(bridgeBusy)}
+                    onClick={() => void runBridgeAction('start')}
+                  >
+                    拉起服务
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    disabled={Boolean(bridgeBusy)}
+                    onClick={() => void runBridgeAction('restart')}
+                  >
+                    重启服务
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary button-small"
+                    disabled={Boolean(bridgeBusy)}
+                    onClick={() =>
+                      void runBridgeAction(
+                        data.device.service?.guardian.running ? 'guardian-stop' : 'guardian-start',
+                      )
+                    }
+                  >
+                    {data.device.service?.guardian.running ? '停止守护' : '开启守护'}
+                  </button>
+                  {confirmBridgeStop ? (
+                    <button
+                      type="button"
+                      className="button button-secondary button-small"
+                      disabled={Boolean(bridgeBusy)}
+                      onClick={() => void runBridgeAction('stop')}
+                    >
+                      确认停止服务
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button button-secondary button-small"
+                      disabled={Boolean(bridgeBusy)}
+                      onClick={() => setConfirmBridgeStop(true)}
+                    >
+                      停止服务
+                    </button>
+                  )}
                 </div>
               </article>
               <article className="device-card">

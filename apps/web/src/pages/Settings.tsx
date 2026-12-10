@@ -29,6 +29,7 @@ import { OUTBOX_KEY } from '../useConversations';
 import {
   PERMISSION_OPTIONS,
   loadDshaStatus,
+  loadOwnBridgeStatus,
   loadToolSettings,
   updateToolSettings,
   type InferenceChannel,
@@ -561,12 +562,22 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [dshaToken, setDshaToken] = useState('');
   const [dshaTokenFile, setDshaTokenFile] = useState('');
   const [dshaMessage, setDshaMessage] = useState('');
+  const [bridgeUrl, setBridgeUrl] = useState('');
+  const [bridgeToken, setBridgeToken] = useState('');
+  const [bridgeTokenFile, setBridgeTokenFile] = useState('');
+  const [bridgeMessage, setBridgeMessage] = useState('');
   useEffect(() => {
     if (settings) setDshaUrl(settings.dsha.baseUrl);
   }, [settings?.dsha.baseUrl]);
   useEffect(() => {
     if (settings) setDshaTokenFile(settings.dsha.tokenFile ?? '');
   }, [settings?.dsha.tokenFile]);
+  useEffect(() => {
+    if (settings) setBridgeUrl(settings.ownBridge.baseUrl);
+  }, [settings?.ownBridge.baseUrl]);
+  useEffect(() => {
+    if (settings) setBridgeTokenFile(settings.ownBridge.tokenFile ?? '');
+  }, [settings?.ownBridge.tokenFile]);
   const load = () => {
     setError('');
     loadToolSettings()
@@ -579,7 +590,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   async function save(patch: Parameters<typeof updateToolSettings>[0], label: string) {
     if (!settings || saving) return;
     const previous = settings;
-    setSettings({ ...settings, ...patch, dsha: settings.dsha });
+    setSettings({ ...settings, ...patch, dsha: settings.dsha, ownBridge: settings.ownBridge });
     setSaving(true);
     try {
       const saved = await updateToolSettings(patch);
@@ -738,7 +749,98 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
             </div>
             <div className="setting-row">
               <div className="setting-description">
-                <h3>DSHA 桥</h3>
+                <h3>自有桥宿主</h3>
+                <p>
+                  M-Aigent 自有桥的宿主 App 地址（只走本机回环，默认 http://127.0.0.1:3190）与
+                  token（只存后端私有文件、不回显，凭据只走 header 或本地 token 文件，不进
+                  URL）。保存后自动检测 /bridge/v1/health；宿主 App
+                  尚未接入前真机能力如实不可用，服务守护在状态页设备页签操作。
+                  {settings.ownBridge.configured
+                    ? ` 当前已配置${settings.ownBridge.tokenConfigured ? '（token 已保存）' : '（无 token）'}。`
+                    : ' 当前未配置。'}
+                </p>
+              </div>
+            </div>
+            <div className="setting-row dsha-fields-row">
+              <label className="setting-description">
+                <h3>宿主地址</h3>
+                <input
+                  className="text-input"
+                  aria-label="自有桥宿主地址"
+                  placeholder="http://127.0.0.1:3190"
+                  value={bridgeUrl}
+                  onChange={(event) => setBridgeUrl(event.target.value)}
+                />
+              </label>
+              <label className="setting-description">
+                <h3>宿主 token</h3>
+                <input
+                  className="text-input"
+                  aria-label="自有桥宿主 token"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={settings.ownBridge.tokenConfigured ? '已保存，留空不改' : 'token'}
+                  value={bridgeToken}
+                  onChange={(event) => setBridgeToken(event.target.value)}
+                />
+              </label>
+              <label className="setting-description">
+                <h3>token 文件（可选）</h3>
+                <input
+                  className="text-input"
+                  aria-label="自有桥 token 文件路径"
+                  placeholder="/root/.m-aigent/bridge_token"
+                  value={bridgeTokenFile}
+                  onChange={(event) => setBridgeTokenFile(event.target.value)}
+                />
+              </label>
+            </div>
+            <div className="setting-row dsha-actions-row">
+              <div className="setting-description">
+                {bridgeMessage && <p role="status">{bridgeMessage}</p>}
+              </div>
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                disabled={saving}
+                onClick={() => {
+                  void (async () => {
+                    await save(
+                      {
+                        ownBridge: {
+                          baseUrl: bridgeUrl,
+                          token: bridgeToken,
+                          tokenFile: bridgeTokenFile,
+                        },
+                      },
+                      '自有桥宿主配置',
+                    );
+                    setBridgeToken('');
+                    try {
+                      const status = await loadOwnBridgeStatus(true);
+                      setBridgeMessage(status.message);
+                    } catch {
+                      setBridgeMessage('自有桥状态检测失败。');
+                    }
+                  })();
+                }}
+              >
+                保存并检测自有桥
+              </button>
+              {settings.ownBridge.tokenConfigured && (
+                <button
+                  type="button"
+                  className="button button-secondary button-small"
+                  disabled={saving}
+                  onClick={() => void save({ ownBridge: { token: null } }, '自有桥 token 清除')}
+                >
+                  清除 token
+                </button>
+              )}
+            </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>DSHA 桥（过渡）</h3>
                 <p>
                   HTTP 桥地址与 token（token 只存后端私有文件、不回显，留空保持不变；也可填
                   bridge_headers 文件路径二选一，默认 /root/.dsh/.bridge_headers）。保存后自动检测

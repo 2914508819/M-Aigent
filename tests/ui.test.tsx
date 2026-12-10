@@ -299,6 +299,14 @@ globalThis.fetch = async (input, options) => {
           available: false,
           unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
         },
+        {
+          ...toolFixture('bridge', 'host_screenshot', 'host_screenshot', 'read', '截取当前屏幕'),
+          enabled: false,
+          enabledPreference: true,
+          available: false,
+          unavailableReason:
+            '自有桥宿主尚未接入：真机能力待宿主 App，配置宿主地址与 token 后检测。',
+        },
         ...(includeMcpFixture
           ? [toolFixture('mcp', 'mcp:docs/search', 'docs_search', 'read', '搜索文档')]
           : []),
@@ -325,6 +333,7 @@ globalThis.fetch = async (input, options) => {
       subagentLimit: toolSettingsState.subagentLimit,
       agentLoopConnected: true,
       dsha: toolSettingsState.dsha,
+      ownBridge: toolSettingsState.ownBridge,
     });
   }
   if (path === '/api/tools/settings' && method === 'GET')
@@ -352,7 +361,43 @@ globalThis.fetch = async (input, options) => {
             ? false
             : Boolean(body.dsha.token) || toolSettingsState.dsha.tokenConfigured,
       };
+    if (body.ownBridge)
+      toolSettingsState.ownBridge = {
+        baseUrl: body.ownBridge.baseUrl ?? toolSettingsState.ownBridge.baseUrl,
+        configured: true,
+        tokenConfigured:
+          body.ownBridge.token === null
+            ? false
+            : Boolean(body.ownBridge.token) || toolSettingsState.ownBridge.tokenConfigured,
+      };
     return json(structuredClone(toolSettingsState));
+  }
+  if (path.startsWith('/api/tools/bridge/status') && method === 'GET')
+    return json({
+      ...toolSettingsState.ownBridge,
+      reachable: false,
+      protocol: null,
+      compatible: false,
+      hostPending: true,
+      message: '自有桥宿主尚未接入：真机能力待宿主 App。',
+      service: {
+        running: true,
+        reachable: true,
+        version: '0.2.2.0',
+        bootId: 'test',
+        host: '127.0.0.1',
+        port: 4173,
+        url: 'http://127.0.0.1:4173/',
+        pid: 4242,
+        pidAlive: true,
+        guardian: { pid: null, running: false },
+        logFile: '/root/.data/logs/server.log',
+        bridgeLogFile: '/root/.data/logs/bridge.log',
+      },
+    });
+  if (path === '/api/bridge/service' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    return json({ ok: true, action: body.action, message: `桥操作 ${body.action} 完成（测试）。` });
   }
   if (path.startsWith('/api/tools/dsha/status') && method === 'GET')
     return json({
@@ -381,16 +426,21 @@ globalThis.fetch = async (input, options) => {
         permissionMode: toolSettingsState.permissionMode,
         inferenceChannel: toolSettingsState.inferenceChannel,
         toolRoundLimit: toolSettingsState.toolRoundLimit,
-        toolsByKind: { builtin: { total: 3, enabled: 3 }, dsha: { total: 1, enabled: 0 } },
+        toolsByKind: {
+          builtin: { total: 3, enabled: 3 },
+          bridge: { total: 1, enabled: 0 },
+          dsha: { total: 1, enabled: 0 },
+        },
         toolsTotal: 4,
         toolsEnabled: 3,
         dsha: toolSettingsState.dsha,
+        ownBridge: toolSettingsState.ownBridge,
       },
       device: {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.2.1.4',
+        version: '0.2.2.0',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -399,6 +449,27 @@ globalThis.fetch = async (input, options) => {
           reachable: false,
           protocol: null,
           message: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
+        },
+        ownBridge: {
+          ...toolSettingsState.ownBridge,
+          reachable: false,
+          protocol: null,
+          hostPending: true,
+          message: '自有桥宿主尚未接入：真机能力待宿主 App。',
+        },
+        service: {
+          running: true,
+          reachable: true,
+          version: '0.2.2.0',
+          bootId: 'test',
+          host: '127.0.0.1',
+          port: 4173,
+          url: 'http://127.0.0.1:4173/',
+          pid: 4242,
+          pidAlive: true,
+          guardian: { pid: null, running: false },
+          logFile: '/root/.data/logs/server.log',
+          bridgeLogFile: '/root/.data/logs/bridge.log',
         },
       },
       personaFiles: [],
@@ -530,7 +601,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.2.1.4' },
+      app: { name: 'M-Aigent', version: '0.2.2.0' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -583,7 +654,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.2.1.4', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.2.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -1232,6 +1303,7 @@ beforeEach(() => {
     subagentLimit: 3,
     tools: {},
     dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
+    ownBridge: { baseUrl: 'http://127.0.0.1:3190', configured: false, tokenConfigured: false },
   };
   toolSettingsPuts = [];
   toolLogsState = [];
@@ -2255,7 +2327,9 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
   assert.ok(screen.getByRole('button', { name: '去设置修改', exact: true }));
   await user.click(screen.getByRole('tab', { name: '设备', exact: true }));
   assert.ok(screen.getByText('本机运行中', { exact: true }));
-  assert.ok(screen.getByRole('heading', { name: '自有桥（待写）', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '自有桥', exact: true }));
+  assert.ok(screen.getByRole('button', { name: '拉起服务' }));
+  assert.ok(screen.getByRole('button', { name: '开启守护' }));
   assert.ok(screen.getByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
   assert.match(document.body.textContent ?? '', /过渡通道，后续移除/);
 });
@@ -2370,7 +2444,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await navigate(user, '工具');
   assert.equal(
     within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
-    5,
+    6,
   );
   // Builtin list from /api/capabilities with risk badges, no demo tools.
   assert.ok(await screen.findByText('file_read', { exact: true }));
@@ -2412,6 +2486,11 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   assert.match(dialog.textContent ?? '', /"path"/);
   assert.match(dialog.textContent ?? '', /只读工具自动执行/);
   await user.click(within(dialog).getByRole('button', { name: '完成', exact: true }));
+  // Own bridge tab: host pending is explained honestly, tools unavailable.
+  await user.click(screen.getByRole('tab', { name: /^自有桥/ }));
+  assert.ok(await screen.findByText('host_screenshot', { exact: true }));
+  assert.ok(await screen.findByText('自有桥宿主待接入', { exact: true }));
+  assert.match(document.body.textContent ?? '', /真机能力（截屏\/点击等）待宿主 App 接入/);
   // DSHA tab: unconfigured bridge is explained, tools listed but unavailable.
   await user.click(screen.getByRole('tab', { name: /^DSHA/ }));
   assert.ok(await screen.findByText('android_get_state', { exact: true }));

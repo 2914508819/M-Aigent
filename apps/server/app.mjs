@@ -24,6 +24,16 @@ import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachme
 import { Scheduler } from './scheduler.mjs';
 import { SubagentManager } from './subagents.mjs';
 import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
+import {
+  probeService,
+  restartService as supervisorRestart,
+  serviceStatus,
+  startGuardian,
+  startService as supervisorStart,
+  stopGuardian,
+  stopService as supervisorStop,
+  supervisorConfig,
+} from '../core/service-supervisor.mjs';
 
 const repositoryDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const DEFAULT_BODY_LIMIT = 64 * 1024;
@@ -467,6 +477,94 @@ export async function createApp(options = {}) {
         typeof modelGateway.connect === 'function' ? () => modelGateway.connect({}) : undefined,
       restartService,
     });
+  // Own bridge service supervision: health / 拉起 / 停止 / 重启 /
+  // guardian, shared with the standalone bridge process
+  // (scripts/bridge.mjs). Config follows the actual listen address
+  // when known so status-page actions target this very service.
+  const bridgeSupervisor = options.bridgeSupervisor ?? {};
+  const supervisorCfg = () => {
+    if (bridgeSupervisor.config) return bridgeSupervisor.config;
+    const address = appRef?.address();
+    return supervisorConfig(process.env, {
+      projectDirectory: repositoryDirectory,
+      dataDirectory: adapter.dataDirectory ?? dataDirectory,
+      ...(address && typeof address === 'object'
+        ? { host: address.address === '::' ? '127.0.0.1' : address.address, port: address.port }
+        : {}),
+      ...(bridgeSupervisor.command ? { command: bridgeSupervisor.command } : {}),
+    });
+  };
+  const supervisorDeps = bridgeSupervisor.deps ?? {};
+  const selfStop =
+    options.selfRestart === true
+      ? () => {
+          setTimeout(() => {
+            appRef
+              .shutdown()
+              .catch(() => {})
+              .finally(() => process.exit(0));
+          }, 800);
+        }
+      : undefined;
+  async function bridgeServiceAction(action) {
+    const config = supervisorCfg();
+    if (action === 'health') {
+      const health = await probeService(config);
+      return {
+        ok: health.running,
+        action,
+        ...health,
+        message: health.running
+          ? `健康检查通过：M-Aigent ${health.version ?? ''} 运行中。`
+          : health.reachable
+            ? '端口有响应但不是 M-Aigent。'
+            : '健康检查未通过：服务未运行，可点「拉起服务」。',
+        service: await serviceStatus(config, supervisorDeps),
+      };
+    }
+    if (action === 'start') {
+      const result = await supervisorStart(config, supervisorDeps);
+      return { ...result, service: await serviceStatus(config, supervisorDeps) };
+    }
+    if (action === 'stop') {
+      const result = await supervisorStop(config, supervisorDeps);
+      if (!result.ok && result.self && selfStop) {
+        selfStop();
+        return {
+          ok: true,
+          action,
+          stopping: true,
+          message: '服务正在停止。桥守护若在运行，会把它拉回来；想彻底停请先停守护。',
+        };
+      }
+      return { ...result, service: await serviceStatus(config, supervisorDeps) };
+    }
+    if (action === 'restart') {
+      // Inside the real server, restart goes through the existing
+      // guardian handoff (scheduleSelfRestart); the supervisor path
+      // is for the standalone bridge / external control.
+      if (restartService) {
+        const result = await aboutService.restartApp();
+        return {
+          ok: result.restarting === true,
+          action,
+          restarting: result.restarting === true,
+          message: result.message,
+        };
+      }
+      const result = await supervisorRestart(config, supervisorDeps);
+      return { ...result, service: await serviceStatus(config, supervisorDeps) };
+    }
+    if (action === 'guardian-start') {
+      const result = startGuardian(config, supervisorDeps);
+      return { ...result, service: await serviceStatus(config, supervisorDeps) };
+    }
+    if (action === 'guardian-stop') {
+      const result = stopGuardian(config);
+      return { ...result, service: await serviceStatus(config, supervisorDeps) };
+    }
+    throw new AppError(400, 'INVALID_BRIDGE_ACTION', '桥服务动作不识别。');
+  }
   const serveStatic = staticHandler(staticDirectory);
   const approvals = new ApprovalRegistry();
   const bootAt = Date.now();
@@ -1218,6 +1316,7 @@ export async function createApp(options = {}) {
               toolsTotal: catalog.length,
               toolsEnabled: catalog.filter((tool) => tool.enabled).length,
               dsha: settings.dsha,
+              ownBridge: settings.ownBridge,
             },
             device: {
               platform: process.platform,
@@ -1228,6 +1327,8 @@ export async function createApp(options = {}) {
               rootDirectory: adapter.rootDirectory,
               dataDirectory: adapter.dataDirectory ?? dataDirectory,
               dsha: await capabilities.dshaStatus(false),
+              ownBridge: await capabilities.ownBridgeStatus(false),
+              service: await serviceStatus(supervisorCfg(), supervisorDeps),
             },
             personaFiles: (await capabilities.personaMemory.list(projectId)).map(
               ({ content, ...meta }) => meta,
@@ -1324,6 +1425,36 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['GET']);
           const force = new URL(request.url, origin).searchParams.get('force') === '1';
           sendJson(response, 200, await capabilities.dshaStatus(force));
+        } else if (pathname === '/api/tools/bridge/status') {
+          allowMethod(request, response, ['GET']);
+          const force = new URL(request.url, origin).searchParams.get('force') === '1';
+          sendJson(response, 200, {
+            ...(await capabilities.ownBridgeStatus(force)),
+            service: await serviceStatus(supervisorCfg(), supervisorDeps),
+          });
+        } else if (pathname === '/api/bridge/service') {
+          allowMethod(request, response, ['GET', 'POST']);
+          if (request.method === 'GET') {
+            sendJson(response, 200, {
+              service: await serviceStatus(supervisorCfg(), supervisorDeps),
+              ownBridge: await capabilities.ownBridgeStatus(false),
+            });
+          } else {
+            requireMutationHeaders(request);
+            const payload = await readJson(request, bodyLimit);
+            fields(payload, ['action'], '桥服务操作请求');
+            if (
+              !['health', 'start', 'stop', 'restart', 'guardian-start', 'guardian-stop'].includes(
+                payload.action,
+              )
+            )
+              throw new AppError(
+                400,
+                'INVALID_BRIDGE_ACTION',
+                'action 仅接受 health、start、stop、restart、guardian-start 或 guardian-stop。',
+              );
+            sendJson(response, 200, await bridgeServiceAction(payload.action));
+          }
         } else if (pathname === '/api/tools/logs') {
           allowMethod(request, response, ['GET']);
           const limitParam = new URL(request.url, origin).searchParams.get('limit');
@@ -1872,7 +2003,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

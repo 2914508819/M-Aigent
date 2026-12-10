@@ -15,6 +15,12 @@ import { workspaceToolDefinitions } from './workspace-tools.mjs';
 import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
 import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
+import {
+  OWN_BRIDGE_ID,
+  OwnBridgeClient,
+  createOwnBridge,
+  ownBridgeToolDefinitions,
+} from './own-bridge.mjs';
 import { subagentToolDefinitions } from './subagent-tools.mjs';
 import {
   SYSTEM_BRIDGE_PROTOCOL_VERSION,
@@ -81,6 +87,7 @@ export async function createCapabilityService(options) {
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
   let runtime;
   let dshaClient;
+  let ownBridgeClient;
   let personaMemory;
   const failures = [];
   // Tool context is ALWAYS derived from the calling conversation's own
@@ -129,9 +136,23 @@ export async function createCapabilityService(options) {
     await journal.initialize();
     const primary = options.systemBridge ?? createLocalSystemBridge({ adapter });
     bridges.register(primary);
+    // Own bridge (自有桥): registered beside local-system so the
+    // bridge catalog/status show it as a first-class adapter. Host
+    // capabilities stay honestly unavailable until a host app
+    // implements the loopback protocol (see own-bridge.mjs).
+    ownBridgeClient =
+      options.ownBridgeClient ??
+      new OwnBridgeClient({
+        resolveConfig: async () => (await toolSettings.get()).ownBridge,
+        fetchImpl: options.ownBridgeFetch,
+      });
+    bridges.register(createOwnBridge({ client: ownBridgeClient }));
     for (const bridge of options.additionalBridges ?? []) bridges.register(bridge);
     runtime = new ToolRuntime({ bridges, skills, mcp, journal, resolveContext });
     for (const bridge of bridges.list()) {
+      // Own-bridge capabilities get curated host_* tool definitions
+      // below; the generic namespaced registration would duplicate them.
+      if (bridge.id === OWN_BRIDGE_ID) continue;
       for (const capability of bridge.capabilities) {
         // Only the primary bridge receives short built-in IDs; other systems stay explicitly namespaced.
         const id =
@@ -239,6 +260,8 @@ export async function createCapabilityService(options) {
         fetchImpl: options.dshaFetch,
       });
     for (const definition of dshaToolDefinitions(dshaClient)) runtime.registerBuiltin(definition);
+    for (const definition of ownBridgeToolDefinitions(ownBridgeClient))
+      runtime.registerBuiltin(definition);
     // Feature detection at startup when configured; never blocks boot.
     dshaClient.status().catch(() => {});
     for (const server of options.mcpServers ?? config.mcpServers ?? []) {
@@ -269,6 +292,12 @@ export async function createCapabilityService(options) {
       process.env.MAIGENT_DSHA_BRIDGE_TOKEN ||
       process.env.MAIGENT_DSHA_BRIDGE_HEADERS_FILE,
     );
+    const ownBridgeConfigured = Boolean(
+      settings.ownBridge?.configured ||
+      process.env.MAIGENT_BRIDGE_URL ||
+      process.env.MAIGENT_BRIDGE_TOKEN ||
+      process.env.MAIGENT_BRIDGE_TOKEN_FILE,
+    );
     return (await runtime.listTools()).map((tool) => {
       const definition = tool.definition ?? {};
       const isMcp = tool.reference.kind === 'mcp';
@@ -276,6 +305,7 @@ export async function createCapabilityService(options) {
         tool.reference.kind === 'builtin' &&
         ['skill.load', 'skill.resource.read'].includes(tool.reference.toolId);
       const isDsha = definition.group === 'dsha';
+      const isBridge = definition.group === 'bridge';
       const key = isMcp
         ? `mcp:${tool.reference.connectionId}/${tool.reference.remoteName}`
         : definition.name;
@@ -288,7 +318,7 @@ export async function createCapabilityService(options) {
         : (definition.risk ?? (definition.sideEffects === 'none' ? 'read' : 'write'));
       return {
         ...tool,
-        kind: isMcp ? 'mcp' : isDsha ? 'dsha' : isSkill ? 'skill' : 'builtin',
+        kind: isMcp ? 'mcp' : isDsha ? 'dsha' : isBridge ? 'bridge' : isSkill ? 'skill' : 'builtin',
         key,
         name: definition.name,
         description: typeof definition.description === 'string' ? definition.description : '',
@@ -301,14 +331,20 @@ export async function createCapabilityService(options) {
         ...(definition.approvalPrompt ? { approvalPrompt: definition.approvalPrompt } : {}),
         // DSHA tools are unavailable until the bridge is configured; the
         // stored enable preference is preserved separately for the UI.
-        available: isDsha ? dshaConfigured : true,
+        available: isDsha ? dshaConfigured : isBridge ? ownBridgeConfigured : true,
         ...(isDsha && !dshaConfigured
           ? { unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。' }
-          : {}),
+          : isBridge && !ownBridgeConfigured
+            ? {
+                unavailableReason:
+                  '自有桥宿主尚未接入：真机能力待宿主 App，配置宿主地址与 token 后检测。',
+              }
+            : {}),
         enabledPreference: settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true,
         enabled:
           (settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true) &&
-          (!isDsha || dshaConfigured),
+          (!isDsha || dshaConfigured) &&
+          (!isBridge || ownBridgeConfigured),
       };
     });
   }
@@ -354,6 +390,9 @@ export async function createCapabilityService(options) {
     dshaStatus(force = false) {
       return dshaClient.status({ force });
     },
+    ownBridgeStatus(force = false) {
+      return ownBridgeClient.status({ force });
+    },
     recordToolLog(entry) {
       return toolSettings.record(entry);
     },
@@ -375,6 +414,7 @@ export async function createCapabilityService(options) {
         mcpConnections: mcp.listConnections(),
         diagnostics: failures,
         dsha: publicToolSettings(settings).dsha,
+        ownBridge: publicToolSettings(settings).ownBridge,
         approvalMode: settings.approvalMode,
         permissionMode: settings.permissionMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,

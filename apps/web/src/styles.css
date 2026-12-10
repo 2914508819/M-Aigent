@@ -7121,7 +7121,7 @@ select {
 }
 
 /* File card with embedded content excerpt + fullscreen read-only
-   preview (0.2.1.3, Claude-style: excerpt on top, name/type below) */
+   preview (0.2.1.4, Claude-style: excerpt on top, name/type below) */
 .file-card {
   display: block;
   width: min(430px, 100%);

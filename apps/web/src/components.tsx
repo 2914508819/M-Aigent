@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X, ChevronDown, type LucideIcon } from 'lucide-react';
+import { useHistoryBackClose } from './history-back';
 
 export function IconButton({
   icon: Icon,
@@ -80,6 +81,9 @@ export function Modal({
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  // Mounted only while open: system back closes the modal instead
+  // of leaving the page; UI/Esc close consumes the history entry.
+  useHistoryBackClose(true, onClose);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const focusables = () =>

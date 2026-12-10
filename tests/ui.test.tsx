@@ -390,7 +390,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.2.1.3',
+        version: '0.2.1.4',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -530,7 +530,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.2.1.3' },
+      app: { name: 'M-Aigent', version: '0.2.1.4' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -583,7 +583,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.2.1.3', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.1.4', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -4724,6 +4724,102 @@ test('文件预览不自动退出：父级重渲染/消息刷新后仍打开，�
     await waitFor(() =>
       assert.equal(screen.queryByRole('dialog', { name: '预览 muse-bug-report.md' }), null),
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('全屏预览/大图/弹窗：系统返回先关层不退网页，UI 关闭不留空返回', async () => {
+  const { FilePreviewCard } = await import('../apps/web/src/Markdown');
+  const { Modal } = await import('../apps/web/src/components');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('# 报告标题\n\n![图](pic.png)', { status: 200 })) as typeof fetch;
+  const marker = () => (window.history.state as any)?.__maigentOverlay;
+  const pressBack = async () => {
+    await act(async () => {
+      window.history.back();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+  };
+  try {
+    // Let any history traversal left over from earlier tests settle.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+    const baseMarker = marker();
+    await act(async () => {
+      render(
+        <FilePreviewCard
+          target={{
+            name: 'back-report.md',
+            url: '/api/media?conversationId=x&path=back-report.md',
+            downloadUrl: '/api/media?conversationId=x&path=back-report.md&download=1',
+          }}
+          conversationId="x"
+        />,
+      );
+    });
+    const user = userEvent.setup({ document: dom.window.document });
+    // Open preview: a history entry is pushed.
+    await user.click(screen.getByRole('button', { name: '预览 back-report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 back-report.md' })));
+    assert.equal(typeof marker(), 'number');
+    assert.notEqual(marker(), baseMarker);
+    // Nested image lightbox inside the preview.
+    const dialog = screen.getByRole('dialog', { name: '预览 back-report.md' });
+    await waitFor(() =>
+      assert.ok(within(dialog).getByRole('button', { name: '放大图片：图', exact: true })),
+    );
+    await user.click(within(dialog).getByRole('button', { name: '放大图片：图', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '图' })));
+    // Back closes only the lightbox; the preview stays.
+    await pressBack();
+    await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '图' }), null));
+    assert.ok(screen.getByRole('dialog', { name: '预览 back-report.md' }));
+    // Back again closes the preview, landing back on the base entry.
+    await pressBack();
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 back-report.md' }), null),
+    );
+    assert.equal(marker(), baseMarker);
+    // Reopen and close via the close button: the pushed entry is
+    // consumed, so no empty back step remains.
+    await user.click(screen.getByRole('button', { name: '预览 back-report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 back-report.md' })));
+    await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 back-report.md' }), null),
+    );
+    await waitFor(() => assert.equal(marker(), baseMarker));
+    // Reopen and close via Esc: same history cleanup.
+    await user.click(screen.getByRole('button', { name: '预览 back-report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 back-report.md' })));
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 back-report.md' }), null),
+    );
+    await waitFor(() => assert.equal(marker(), baseMarker));
+    cleanup();
+    // Generic Modal behaves the same.
+    function ModalHarness() {
+      const [open, setOpen] = React.useState(true);
+      return open ? (
+        <Modal title="测试弹窗" onClose={() => setOpen(false)}>
+          <p>弹窗内容</p>
+        </Modal>
+      ) : (
+        <p>弹窗已关闭</p>
+      );
+    }
+    await act(async () => {
+      render(<ModalHarness />);
+    });
+    assert.ok(screen.getByRole('dialog'));
+    assert.equal(typeof marker(), 'number');
+    await pressBack();
+    await waitFor(() => assert.ok(screen.getByText('弹窗已关闭')));
+    assert.equal(marker(), baseMarker);
   } finally {
     globalThis.fetch = originalFetch;
   }

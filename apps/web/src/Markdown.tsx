@@ -2,6 +2,7 @@ import { Children, memo, useEffect, useId, useMemo, useRef, useState, type React
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { useHistoryBackClose } from './history-back';
 import {
   Check,
   ChevronDown,
@@ -161,6 +162,8 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
+  // System back closes the lightbox instead of leaving the page.
+  useHistoryBackClose(open, () => setOpen(false));
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
@@ -334,6 +337,9 @@ export function FilePreview({
   const isVideo = VIDEO_EXT.test(name);
   const isAudio = AUDIO_EXT.test(name);
   const isPdf = /\.pdf$/i.test(name);
+  // Mounted only while open: system back closes the preview instead
+  // of leaving the page; UI/Esc close consumes the history entry.
+  useHistoryBackClose(true, onClose);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();

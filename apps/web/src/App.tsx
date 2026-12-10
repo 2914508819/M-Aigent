@@ -15,6 +15,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  Search,
   Settings2,
   Sun,
   Moon,
@@ -24,7 +25,11 @@ import {
 import { Badge, IconButton, Modal } from './components';
 import { useWorkspace } from './store';
 import { useConversations } from './useConversations';
-import { mergeConversations } from './conversation-runtime';
+import {
+  mergeConversations,
+  searchConversations,
+  type ConversationSearchResult,
+} from './conversation-runtime';
 import { freshState } from './data/demo';
 import { projectDirectory, projectFolder, ROOT_PROJECT_ID, uid } from './domain/project';
 import {
@@ -230,6 +235,19 @@ export function App() {
   const [deleteTarget, setDeleteTarget] = useState<MenuTarget | null>(null);
   const [menuBusy, setMenuBusy] = useState(false);
   const [menuError, setMenuError] = useState('');
+  // Conversation search (drawer top): keyword over titles + bodies,
+  // optionally filtered to one project. Clicking a result jumps to
+  // that conversation and highlights the matched message.
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchProjectId, setSearchProjectId] = useState('');
+  const [searchResults, setSearchResults] = useState<ConversationSearchResult[] | null>(null);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [searchFocus, setSearchFocus] = useState<{
+    conversationId: string;
+    messageId: string;
+    nonce: number;
+  } | null>(null);
   const [runtime, setRuntime] = useState<WorkspaceSnapshot | null>(null);
   const [runtimeError, setRuntimeError] = useState('');
   const [runtimeLoading, setRuntimeLoading] = useState(true);
@@ -341,6 +359,51 @@ export function App() {
   function navigate(next: Page) {
     setPage(next);
     setSidebarOpen(false);
+  }
+  useEffect(() => {
+    const query = searchQuery.trim();
+    if (!query) {
+      setSearchResults(null);
+      setSearchError('');
+      setSearchBusy(false);
+      return;
+    }
+    let alive = true;
+    setSearchBusy(true);
+    const timer = setTimeout(() => {
+      searchConversations(query, searchProjectId)
+        .then((result) => {
+          if (!alive) return;
+          setSearchResults(result.results);
+          setSearchError('');
+        })
+        .catch((error: Error) => {
+          if (!alive) return;
+          setSearchResults([]);
+          setSearchError(error.message);
+        })
+        .finally(() => {
+          if (alive) setSearchBusy(false);
+        });
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, searchProjectId]);
+  function openSearchResult(result: ConversationSearchResult) {
+    const project = state.projects.find((item) => item.id === result.projectId);
+    if (!project) {
+      setToast('该会话所属项目不在当前工作区，无法打开。');
+      return;
+    }
+    if (result.messageId)
+      setSearchFocus({
+        conversationId: result.conversationId,
+        messageId: result.messageId,
+        nonce: Date.now(),
+      });
+    selectProject(project, result.conversationId);
   }
   function selectProject(project: Project, conversationId?: string) {
     const id =
@@ -880,6 +943,78 @@ export function App() {
           </span>
           <span className="brand-name">M·Aigent</span>
         </a>
+        <div className="sidebar-search">
+          <label className="project-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              aria-label="搜索对话"
+              placeholder="搜索对话标题或内容…"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="清空搜索"
+                onClick={() => setSearchQuery('')}
+              >
+                <X size={13} />
+              </button>
+            )}
+          </label>
+          {searchQuery.trim() && (
+            <>
+              <select
+                className="search-project-filter"
+                aria-label="按项目过滤搜索"
+                value={searchProjectId}
+                onChange={(event) => setSearchProjectId(event.target.value)}
+              >
+                <option value="">全部项目</option>
+                {state.projects
+                  .filter((project) => project.kind === 'root' || project.kind === 'project')
+                  .map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+              </select>
+              <div className="search-results" role="listbox" aria-label="搜索结果">
+                {searchBusy && <p className="search-note">正在搜索…</p>}
+                {!searchBusy && searchError && <p className="search-note">{searchError}</p>}
+                {!searchBusy && !searchError && searchResults?.length === 0 && (
+                  <p className="search-note">没有找到包含「{searchQuery.trim()}」的对话。</p>
+                )}
+                {searchResults?.map((result) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={false}
+                    className="search-result"
+                    key={`${result.conversationId}-${result.messageId ?? 'title'}`}
+                    onClick={() => openSearchResult(result)}
+                  >
+                    <span className="search-result-title">{result.title}</span>
+                    <span className="search-result-meta">
+                      {state.projects.find((project) => project.id === result.projectId)?.name ??
+                        result.projectId}
+                      {' · '}
+                      {new Date(result.createdAt).toLocaleString('zh-CN', {
+                        month: 'numeric',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                      {result.matchedIn === 'title' ? ' · 标题命中' : ''}
+                    </span>
+                    <span className="search-result-snippet">{result.snippet}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
         <div className="sidebar-projects">
           <div className="section-label">
             <span>项目</span>
@@ -1094,6 +1229,7 @@ export function App() {
             <ChatPage
               project={activeProject}
               conversation={activeConversation}
+              searchFocus={searchFocus}
               notify={setToast}
               hints={state.settings.hints}
               enterBehavior={state.settings.enterBehavior ?? 'auto'}

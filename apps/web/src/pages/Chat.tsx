@@ -612,6 +612,7 @@ export function StreamingText({ text, conversationId }: { text: string; conversa
 export function ChatPage({
   project,
   conversation,
+  searchFocus,
   notify,
   hints,
   connected,
@@ -634,6 +635,7 @@ export function ChatPage({
 }: {
   project: Project;
   conversation: Conversation;
+  searchFocus?: { conversationId: string; messageId: string; nonce: number } | null;
   notify: (text: string) => void;
   hints: boolean;
   connected: boolean;
@@ -945,6 +947,29 @@ export function ChatPage({
     scrollToBottom();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversation.id]);
+  // Search jump: scroll the matched message into view and highlight
+  // it briefly. Runs after the conversation switch render; unpins
+  // stick-to-bottom so the view stays on the hit.
+  const [searchHitId, setSearchHitId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!searchFocus || searchFocus.conversationId !== conversation.id) return;
+    const frame = window.requestAnimationFrame(() => {
+      const escaped =
+        typeof CSS !== 'undefined' && CSS.escape
+          ? CSS.escape(searchFocus.messageId)
+          : searchFocus.messageId.replace(/["\\]/g, '\\$&');
+      const element = scrollBody.current?.querySelector(`[data-message-id="${escaped}"]`);
+      if (!element) return;
+      pinnedToBottom.current = false;
+      element.scrollIntoView({ block: 'center' });
+      setSearchHitId(searchFocus.messageId);
+    });
+    const timer = setTimeout(() => setSearchHitId(null), 4000);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [searchFocus, conversation.id, conversation.messages.length]);
   useEffect(() => {
     if (!openStat) return;
     const onKey = (event: KeyboardEvent) => {
@@ -1356,7 +1381,8 @@ export function ChatPage({
               return (
                 <article
                   key={message.id}
-                  className={`message message-${message.role}${failedAssistant ? ' message-failed' : ''}${receipt ? ' message-receipt' : ''}${editingMessageId === message.id ? ' message-editing' : ''}`}
+                  data-message-id={message.id}
+                  className={`message message-${message.role}${failedAssistant ? ' message-failed' : ''}${receipt ? ' message-receipt' : ''}${editingMessageId === message.id ? ' message-editing' : ''}${searchHitId === message.id ? ' message-search-hit' : ''}`}
                   onPointerDown={
                     message.role === 'user' ? (event) => startLongPress(message, event) : undefined
                   }

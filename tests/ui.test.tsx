@@ -390,7 +390,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.2.1.0',
+        version: '0.2.1.1',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -530,7 +530,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.2.1.0' },
+      app: { name: 'M-Aigent', version: '0.2.1.1' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -583,7 +583,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.2.1.0', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.1.1', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -713,6 +713,45 @@ globalThis.fetch = async (input, options) => {
       imported.map(({ id }) => id),
     );
     return json({ conversations: imported, replayed: false }, 201);
+  }
+  if (path.startsWith('/api/search/conversations') && method === 'GET') {
+    const params = new URLSearchParams(path.split('?')[1] ?? '');
+    const query = params.get('q') ?? '';
+    const projectId = params.get('projectId') ?? '';
+    const results: any[] = [];
+    for (const conversation of serverConversations.values()) {
+      if (projectId && conversation.projectId !== projectId) continue;
+      let matched = false;
+      for (const message of conversation.messages) {
+        if (message.text.includes(query)) {
+          matched = true;
+          results.push({
+            conversationId: conversation.id,
+            projectId: conversation.projectId,
+            title: conversation.title,
+            messageId: message.id,
+            role: message.role,
+            matchedIn: 'message',
+            snippet: message.text,
+            createdAt: message.createdAt,
+            updatedAt: conversation.updatedAt,
+          });
+        }
+      }
+      if (!matched && conversation.title.includes(query))
+        results.push({
+          conversationId: conversation.id,
+          projectId: conversation.projectId,
+          title: conversation.title,
+          messageId: null,
+          role: null,
+          matchedIn: 'title',
+          snippet: conversation.title,
+          createdAt: conversation.updatedAt,
+          updatedAt: conversation.updatedAt,
+        });
+    }
+    return json({ query, results, limit: 30, offset: 0, hasMore: false });
   }
   if (path === '/api/conversations' && method === 'GET')
     return json({ schemaVersion: 1, conversations: [...serverConversations.values()] });
@@ -4490,4 +4529,43 @@ test('编辑原地覆盖：发送即覆盖旧回复显示正在思考，双 <2/2
   await act(async () => gate.resolve());
   assert.ok(await screen.findByText('编辑后回复', { exact: true }));
   assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2);
+});
+
+test('对话搜索：抽屉顶部搜索，结果点击跳回会话并高亮命中消息', async () => {
+  const chat = conversationRecord('search-ui-chat', ROOT_PROJECT, '紫色独角兽会话');
+  const now = new Date().toISOString();
+  chat.messages = [
+    {
+      id: 'search-ui-msg-1',
+      role: 'user',
+      text: '第一条普通消息',
+      attachments: [],
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'search-ui-msg-2',
+      role: 'assistant',
+      text: '这里有紫色独角兽的答案',
+      attachments: [],
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ] as any;
+  serverConversations.set(chat.id, chat);
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '搜索对话' }), '紫色独角兽');
+  const result = await screen.findByRole('option', { name: /紫色独角兽会话/ });
+  assert.ok(within(result).getByText(/这里有紫色独角兽的答案/));
+  await user.click(result);
+  await waitFor(() => assert.equal(state().activeConversationId, 'search-ui-chat'));
+  await waitFor(() => {
+    const hit = document.querySelector('.message-search-hit');
+    assert.ok(hit, '命中消息高亮');
+    assert.equal(hit.getAttribute('data-message-id'), 'search-ui-msg-2');
+  });
 });

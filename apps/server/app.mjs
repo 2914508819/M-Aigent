@@ -1719,6 +1719,19 @@ export async function createApp(options = {}) {
               }
             }
           }
+        } else if (pathname === '/api/search/conversations') {
+          allowMethod(request, response, ['GET']);
+          const params = new URL(request.url, origin).searchParams;
+          sendJson(
+            response,
+            200,
+            await chatStore.searchConversations({
+              query: params.get('q') ?? '',
+              projectId: params.get('projectId') ?? '',
+              limit: params.get('limit') ?? undefined,
+              offset: params.get('offset') ?? undefined,
+            }),
+          );
         } else if (/^\/api\/conversations\/[^/]+$/.test(pathname)) {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await chatStore.getConversation(pathname.split('/')[3]));
@@ -1727,7 +1740,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

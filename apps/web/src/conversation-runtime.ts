@@ -146,6 +146,33 @@ export async function loadConversations(): Promise<ConversationSnapshot> {
     throw new ApiError('会话快照格式有误，未覆盖当前记录。');
   return result;
 }
+export interface ConversationSearchResult {
+  conversationId: string;
+  projectId: string;
+  title: string;
+  messageId: string | null;
+  role: 'user' | 'assistant' | null;
+  matchedIn: 'title' | 'message';
+  snippet: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function searchConversations(
+  query: string,
+  projectId = '',
+  limit = 30,
+  offset = 0,
+): Promise<{ results: ConversationSearchResult[]; hasMore: boolean }> {
+  const params = new URLSearchParams({ q: query, limit: String(limit), offset: String(offset) });
+  if (projectId) params.set('projectId', projectId);
+  const result = await request<{ results: ConversationSearchResult[]; hasMore: boolean }>(
+    `/api/search/conversations?${params}`,
+  );
+  if (!Array.isArray(result.results)) throw new ApiError('搜索结果格式有误。');
+  return result;
+}
+
 export async function getConversation(id: string) {
   return conversationResult(
     await request<{ conversation: ServerConversation }>(

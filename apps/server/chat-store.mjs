@@ -885,6 +885,94 @@ export class ChatStore {
     });
   }
 
+  /**
+   * Keyword search over conversation titles and message bodies.
+   * Plain substring match (no semantic/vector search): the query is
+   * always a bound parameter and LIKE wildcards in it are escaped, so
+   * user input can never widen the match or inject SQL. One result
+   * per matching message, plus one per title-only match; newest
+   * first, hard-capped page size.
+   */
+  searchConversations({ query, projectId = '', limit = 30, offset = 0 } = {}) {
+    return this._serialize(async () => {
+      const text = typeof query === 'string' ? query.trim() : '';
+      if (!text) throw new AppError(400, 'SEARCH_QUERY_REQUIRED', '请输入要搜索的关键词。');
+      if (text.length > 200)
+        throw new AppError(400, 'SEARCH_QUERY_TOO_LONG', '搜索关键词太长，最多 200 字。');
+      const pageSize = Math.min(50, Math.max(1, Math.trunc(Number(limit)) || 30));
+      const pageOffset = Math.min(1000, Math.max(0, Math.trunc(Number(offset)) || 0));
+      if (projectId) validateChatId(projectId, 'projectId');
+      await this._requireProjects([]);
+      const pattern = `%${text.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+      const projectClause = projectId ? ' AND c.project_id = ?' : '';
+      const projectArgs = projectId ? [projectId] : [];
+      const snippet = (value) => {
+        const flat = value.replace(/\s+/g, ' ').trim();
+        const index = flat.toLowerCase().indexOf(text.toLowerCase());
+        if (index < 0) return flat.slice(0, 120);
+        const start = Math.max(0, index - 40);
+        const end = Math.min(flat.length, index + text.length + 60);
+        return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
+      };
+      const messageRows = this.db
+        .prepare(
+          `SELECT c.id AS conversation_id, c.project_id, c.title, c.updated_at,
+                  m.id AS message_id, m.role, m.text, m.created_at
+             FROM messages m JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.kind = 'message' AND m.text LIKE ? ESCAPE '\\'${projectClause}
+            ORDER BY m.created_at DESC, m.ordinal DESC
+            LIMIT ? OFFSET ?`,
+        )
+        .all(pattern, ...projectArgs, pageSize + 1, pageOffset);
+      const titleRows = this.db
+        .prepare(
+          `SELECT c.id AS conversation_id, c.project_id, c.title, c.updated_at
+             FROM conversations c
+            WHERE c.title LIKE ? ESCAPE '\\'${projectClause}
+              AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                 WHERE m.conversation_id = c.id AND m.kind = 'message'
+                   AND m.text LIKE ? ESCAPE '\\')
+            ORDER BY c.updated_at DESC
+            LIMIT ?`,
+        )
+        .all(pattern, ...projectArgs, pattern, pageSize + 1);
+      const results = [
+        ...messageRows.map((row) => ({
+          conversationId: row.conversation_id,
+          projectId: row.project_id,
+          title: row.title,
+          messageId: row.message_id,
+          role: row.role,
+          matchedIn: 'message',
+          snippet: snippet(row.text),
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+        })),
+        ...titleRows.map((row) => ({
+          conversationId: row.conversation_id,
+          projectId: row.project_id,
+          title: row.title,
+          messageId: null,
+          role: null,
+          matchedIn: 'title',
+          snippet: snippet(row.title),
+          createdAt: row.updated_at,
+          updatedAt: row.updated_at,
+        })),
+      ]
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, pageSize);
+      return {
+        query: text,
+        results,
+        limit: pageSize,
+        offset: pageOffset,
+        hasMore: messageRows.length > pageSize || titleRows.length > pageSize,
+      };
+    });
+  }
+
   createConversation(payload) {
     return this._serialize(async () => {
       const input = validateConversationInput(payload);

@@ -15,3 +15,11 @@ runtime/
 
 # Direct provider config contains API keys
 direct-providers.json
+
+# Android host build outputs (source in android/, SDK/APK stay local)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab

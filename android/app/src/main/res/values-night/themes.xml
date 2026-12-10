@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MAigent" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#19191f</item>
+        <item name="android:statusBarColor">#19191f</item>
+        <item name="android:navigationBarColor">#19191f</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

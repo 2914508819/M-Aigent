@@ -1118,10 +1118,19 @@ class MainActivity : Activity() {
         page.addView(run, buttonParams(12))
         val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val diag = ghostButton("诊断 Magpie") {
+            // One tap: binary, linker trial run with exit code, orphan
+            // processes, runtime lock, and the boot log's magpie lines.
             runCommand(
-                "ls -l components/magpie/; /system/bin/linker64 " +
-                    "\$HOME/components/magpie/magpie --help 2>&1 | head -5; " +
-                    "ls -la workspace data 2>&1 | head -20",
+                "echo '== 组件 =='; ls -l components/magpie/ 2>&1; " +
+                    "echo '== linker64 试跑 --help =='; " +
+                    "HOME=\$HOME/data/magpie XDG_CONFIG_HOME=\$HOME/data/magpie/config " +
+                    "timeout 8 /system/bin/linker64 \$HOME/components/magpie/magpie --help 2>&1 | head -20; " +
+                    "echo 试跑退出码=\u0024?; " +
+                    "echo '== magpie 进程 =='; ps -A 2>/dev/null | grep -i magpie | grep -v grep; " +
+                    "echo '== 数据目录/锁 =='; ls -la data/magpie/ 2>&1 | head -20; " +
+                    "cat data/magpie/.magpie-runtime.lock 2>&1; echo; " +
+                    "echo '== 启动日志 magpie 行 =='; " +
+                    "grep -i magpie \u0024(ls -t logs/session-*.log 2>/dev/null | head -1) 2>&1 | tail -20",
             )
         }
         val clear = ghostButton("清空") { output.text = "" }

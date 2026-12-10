@@ -75,7 +75,7 @@ class NodeService : Service() {
             val data = Components.dataDir(this).apply { mkdirs() }
             val workspace = Components.workspaceDir(this).apply { mkdirs() }
             val log = Components.logFile(this).apply { parentFile?.mkdirs() }
-            val magpie = Components.magpieFile(this)
+            val magpie = Components.magpieFile(this).canonicalFile
 
             fun env(name: String, value: String) = Os.setenv(name, value, true)
             env("HOME", filesDir.absolutePath)
@@ -100,6 +100,12 @@ class NodeService : Service() {
                     if (magpie.isFile) "（含 Magpie 模型管理）" else "（无 Magpie，模型管理降级）",
             )
             BootLog.append(this, "Node 入口：${entry.absolutePath}")
+            BootLog.append(
+                this,
+                "Magpie：exists=${magpie.isFile} size=${if (magpie.isFile) magpie.length() else -1} " +
+                    "path=${magpie.absolutePath} linker=${if (magpie.isFile) "1" else "0"} " +
+                    "autoStart=${if (magpie.isFile) "1" else "0"} data=${data.absolutePath}",
+            )
             code = NodeRuntime.nativeStart(
                 arrayOf("node", entry.absolutePath),
                 log.absolutePath,

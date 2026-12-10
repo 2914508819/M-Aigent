@@ -113,6 +113,16 @@ export function sanitizeUpstreamMessage(value) {
   return cleaned || null;
 }
 
+// Last lines of child output, sanitized, for logs/status. A single
+// last line often hides the actual Go panic/error above it.
+function outputTailLines(run, maxLines = 8) {
+  const lines = (run?.outputTail ?? '')
+    .split('\n')
+    .map((line) => sanitizeUpstreamMessage(line))
+    .filter(Boolean);
+  return lines.slice(-maxLines);
+}
+
 async function freePort() {
   const server = net.createServer();
   await new Promise((resolve, reject) => {
@@ -175,8 +185,32 @@ async function lockDirectory(directory) {
       try {
         reclaim = await open(reclaimName, 'wx', 0o600);
         const owner = await lockOwner(filename);
-        if (processAlive(owner.pid) || (owner.childPid && processAlive(owner.childPid)))
-          throw dataBusy();
+        if (processAlive(owner.pid)) throw dataBusy();
+        if (owner.childPid && processAlive(owner.childPid)) {
+          // Previous server process died (Android manual restart kills
+          // the :node process) but its Magpie child survived as an
+          // orphan holding this lock forever. Reclaim: verify the pid
+          // really is a magpie/linker process before killing it, so a
+          // reused pid is never signalled.
+          let cmdline = '';
+          try {
+            cmdline = await readFile(`/proc/${owner.childPid}/cmdline`, 'utf8');
+          } catch {}
+          if (/magpie|linker64/.test(cmdline)) {
+            console.error(
+              `[magpie] 回收孤儿 Magpie 进程 pid=${owner.childPid}（旧服务进程已退出，锁被占用）`,
+            );
+            try { process.kill(owner.childPid, 'SIGTERM'); } catch {}
+            const deadline = Date.now() + 3000;
+            while (processAlive(owner.childPid) && Date.now() < deadline)
+              await new Promise((resolve) => setTimeout(resolve, 100));
+            if (processAlive(owner.childPid)) {
+              try { process.kill(owner.childPid, 'SIGKILL'); } catch {}
+            }
+          }
+          if (processAlive(owner.childPid) && /magpie|linker64/.test(cmdline))
+            throw dataBusy();
+        }
         await unlink(filename);
         handle = await open(filename, 'wx', 0o600);
       } catch (caught) {
@@ -530,6 +564,11 @@ export class EmbeddedMagpieRuntime {
         // Magpie configuration.
         DO_NOT_TRACK: '1',
         NO_COLOR: '1',
+        // Android has no /etc/ssl/certs; Go x509 needs the system CA
+        // store pointed out or every provider TLS call fails.
+        ...(process.env.MAIGENT_EMBEDDED_ANDROID === '1'
+          ? { SSL_CERT_DIR: '/system/etc/security/cacerts' }
+          : {}),
         // Opt-in: environments that can only reach the internet through a
         // proxy (e.g. a sandboxed VM) set MAIGENT_MAGPIE_PROXY_FROM_ENV=1 to
         // pass the standard proxy vars to Magpie. Off by default.
@@ -559,6 +598,10 @@ export class EmbeddedMagpieRuntime {
       // directory (W^X), so spawn it through the system linker when the
       // host asks for it (MAIGENT_MAGPIE_LINKER=1).
       const viaLinker = process.env.MAIGENT_MAGPIE_LINKER === '1';
+      console.log(
+        `[magpie] 拉起 binary=${this.#binaryPath} viaLinker=${viaLinker} ` +
+          `gateway=127.0.0.1:${run.gatewayPort} web=127.0.0.1:${run.webPort} home=${data}`,
+      );
       const child = spawn(
         viaLinker ? '/system/bin/linker64' : this.#binaryPath,
         [...(viaLinker ? [this.#binaryPath] : []), 'serve', `--web=127.0.0.1:${run.webPort}`],
@@ -592,11 +635,12 @@ export class EmbeddedMagpieRuntime {
         child.once('close', () => {
           run.exited = true;
           resolve();
-          if (!run.stopping) {
-            const tail = sanitizeUpstreamMessage(run.outputTail?.trim().split('\n').at(-1));
+          if (!run.stopping || run.startFailed) {
+            const tail = outputTailLines(run);
             console.error(
               `[magpie] exited code=${run.exitCode ?? '?'} signal=${run.exitSignal ?? '-'} ` +
-                `spawnError=${run.spawnErrorMessage ?? '-'} tail=${tail ?? '(no output)'}`,
+                `spawnError=${run.spawnErrorMessage ?? '-'}` +
+                (tail.length ? `\n[magpie] output tail:\n${tail.join('\n')}` : ' (no output)'),
             );
           }
           if (this.#run === run && !run.stopping) {
@@ -635,6 +679,14 @@ export class EmbeddedMagpieRuntime {
           : error instanceof AppError
             ? error
             : failure(503, 'MAGPIE_START_FAILED', '内置 Magpie 启动失败。');
+      run.startFailed = true;
+      if (!(token.cancelled || this.#closed)) {
+        const tail = outputTailLines(run);
+        console.error(
+          `[magpie] 启动失败 code=${safe.code} message=${safe.message}` +
+            (tail.length ? `\n[magpie] output tail:\n${tail.join('\n')}` : ' (no output)'),
+        );
+      }
       if (this.#run === run) {
         this.#state = token.cancelled || this.#closed ? 'stopping' : 'failed';
         this.#error =
@@ -695,7 +747,12 @@ export class EmbeddedMagpieRuntime {
         if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
-    throw failure(504, 'MAGPIE_START_TIMEOUT', '内置 Magpie 启动超时。');
+    const tail = outputTailLines(run, 3).join(' / ');
+    throw failure(
+      504,
+      'MAGPIE_START_TIMEOUT',
+      `内置 Magpie 启动超时（${this.#startupTimeoutMs}ms，进程${run.exited ? '已退出' : '仍在运行但未响应'}）${tail ? `：${tail}` : '。'}`,
+    );
   }
 
   #cancel(run) {

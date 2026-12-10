@@ -1923,6 +1923,12 @@ select {
   color: var(--muted);
   font-size: 13px;
 }
+.routing-failed-detail {
+  max-width: min(560px, 86vw);
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
 .routing-failed button {
   color: var(--purple-text);
   font-size: 13px;

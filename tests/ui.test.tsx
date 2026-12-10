@@ -390,7 +390,7 @@ globalThis.fetch = async (input, options) => {
         platform: 'linux',
         arch: 'arm64',
         node: 'v24.19.0',
-        version: '0.2.1.2',
+        version: '0.2.1.3',
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
@@ -530,7 +530,7 @@ globalThis.fetch = async (input, options) => {
     return json({ error: '测试网关尚未连接', code: 'MAGPIE_NOT_CONNECTED' }, 409);
   if (path === '/api/about' && method === 'GET')
     return json({
-      app: { name: 'M-Aigent', version: '0.2.1.2' },
+      app: { name: 'M-Aigent', version: '0.2.1.3' },
       magpie: {
         version: '0.1.4989-maigent.1',
         built: true,
@@ -583,7 +583,7 @@ globalThis.fetch = async (input, options) => {
     });
   }
   if (path === '/api/health' && method === 'GET')
-    return json({ service: 'm-aigent', version: '0.2.1.2', bootId: healthBootId });
+    return json({ service: 'm-aigent', version: '0.2.1.3', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
   const projectAction = path.match(/^\/api\/projects\/([^/]+)\/(rename|pin|branch|delete)$/);
   if (projectAction && method === 'POST') {
@@ -3876,7 +3876,7 @@ test('助手媒体：视频/音频播放器与文件预览卡走项目媒体约�
   assert.equal(audio.controls, true);
   // File card opens the read-only preview (download lives inside it).
   const card = screen.getByRole('button', { name: '预览 report.pdf', exact: true });
-  assert.ok(card.className.includes('md-download-card'));
+  assert.ok(card.className.includes('file-card-open'));
 });
 
 test('吐字队列：批式增量逐帧释放，单帧≤5字，间隔≤2帧，屏障保序', async () => {
@@ -4644,15 +4644,85 @@ test('文件预览卡：点开只读预览，Markdown 渲染，可关闭', async
         />,
       );
     });
+    // Claude-style card: content excerpt embedded before opening
+    // (aria-hidden inside the button, so assert on textContent).
+    await waitFor(() => assert.ok(document.body.textContent?.includes('报告标题')));
+    assert.ok(document.body.textContent?.includes('正文内容'));
+    assert.ok(screen.getByText(/MD · 点开预览/));
     const user = userEvent.setup({ document: dom.window.document });
     await user.click(screen.getByRole('button', { name: '预览 report.md', exact: true }));
     await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 report.md' })));
-    await waitFor(() => assert.ok(screen.getByText('报告标题')));
+    await waitFor(() =>
+      assert.ok(
+        within(screen.getByRole('dialog', { name: '预览 report.md' })).getByText('报告标题'),
+      ),
+    );
     assert.ok(screen.getByText('只读预览'));
-    assert.ok(screen.getByText('正文内容'));
     await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));
     await waitFor(() =>
       assert.equal(screen.queryByRole('dialog', { name: '预览 report.md' }), null),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('文件预览不自动退出：父级重渲染/消息刷新后仍打开，仅关闭/Esc/背景关', async () => {
+  const { MarkdownMessage } = await import('../apps/web/src/Markdown');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response('# 报告标题\n\n正文内容', { status: 200 })) as typeof fetch;
+  try {
+    const messageText = '报告写好了：[muse-bug-report.md](muse-bug-report.md)';
+    let view: ReturnType<typeof render> | undefined;
+    await act(async () => {
+      view = render(
+        <div data-tick={0}>
+          <MarkdownMessage text={messageText} conversationId="conv-1" />
+        </div>,
+      );
+    });
+    // Excerpt is embedded in the card before any click.
+    await waitFor(() => assert.ok(document.body.textContent?.includes('报告标题')));
+    const user = userEvent.setup({ document: dom.window.document });
+    await user.click(screen.getByRole('button', { name: '预览 muse-bug-report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 muse-bug-report.md' })));
+    // Simulate the 3s pending-approval poll / message refresh: parent
+    // re-renders repeatedly with fresh wrapper props and a fresh (but
+    // equal) message string. The preview must stay open.
+    for (let tick = 1; tick <= 3; tick++) {
+      await act(async () => {
+        view!.rerender(
+          <div data-tick={tick}>
+            <MarkdownMessage
+              text={['报告写好了：[muse-bug-report.md](muse-bug-report.md)'].join('')}
+              conversationId="conv-1"
+            />
+          </div>,
+        );
+      });
+      assert.ok(
+        screen.getByRole('dialog', { name: '预览 muse-bug-report.md' }),
+        `第 ${tick} 次父级重渲染后预览不应自动退出`,
+      );
+    }
+    // Clicking inside the preview content does not close it.
+    const dialog = screen.getByRole('dialog', { name: '预览 muse-bug-report.md' });
+    await user.click(within(dialog).getByText('只读预览'));
+    assert.ok(screen.getByRole('dialog', { name: '预览 muse-bug-report.md' }));
+    // Explicit backdrop click closes.
+    const backdrop = document.querySelector('.file-preview-backdrop') as HTMLElement;
+    assert.ok(backdrop);
+    await user.click(backdrop);
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 muse-bug-report.md' }), null),
+    );
+    // Reopen, Esc closes.
+    await user.click(screen.getByRole('button', { name: '预览 muse-bug-report.md', exact: true }));
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '预览 muse-bug-report.md' })));
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      assert.equal(screen.queryByRole('dialog', { name: '预览 muse-bug-report.md' }), null),
     );
   } finally {
     globalThis.fetch = originalFetch;

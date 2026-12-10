@@ -766,7 +766,16 @@ export function ChatPage({
     const load = () =>
       loadPendingApprovals()
         .then((items) => {
-          if (alive) setPendingApprovals(items.filter((item) => item.subagent));
+          if (!alive) return;
+          const next = items.filter((item) => item.subagent);
+          // Keep the same array when nothing changed: a fresh array every
+          // 3s re-rendered the whole chat and remounted open previews.
+          setPendingApprovals((previous) =>
+            previous.length === next.length &&
+            previous.every((item, index) => item.approvalId === next[index]?.approvalId)
+              ? previous
+              : next,
+          );
         })
         .catch(() => {});
     void load();
@@ -1549,35 +1558,20 @@ export function ChatPage({
                                 size: entry.size,
                               }}
                               conversationId={conversation.id}
-                            >
-                              <img
-                                className="message-attachment-thumb"
-                                src={attachmentUrl(conversation.id, entry.id)}
-                                alt={entry.name}
-                                loading="lazy"
-                              />
-                              {entry.name}
-                              <small>点开预览</small>
-                            </FilePreviewCard>
+                            />
                           </Suspense>
-                        ) : entry.kind === 'video' ? (
-                          <video
-                            key={entry.id}
-                            className="md-video"
-                            src={attachmentUrl(conversation.id, entry.id)}
-                            controls
-                            preload="metadata"
-                            aria-label={entry.name}
-                          />
-                        ) : entry.kind === 'audio' ? (
-                          <audio
-                            key={entry.id}
-                            className="md-audio"
-                            src={attachmentUrl(conversation.id, entry.id)}
-                            controls
-                            preload="metadata"
-                            aria-label={entry.name}
-                          />
+                        ) : entry.kind === 'video' || entry.kind === 'audio' ? (
+                          <Suspense key={entry.id} fallback={null}>
+                            <FilePreviewCard
+                              target={{
+                                name: entry.name,
+                                url: attachmentUrl(conversation.id, entry.id),
+                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
+                                size: entry.size,
+                              }}
+                              conversationId={conversation.id}
+                            />
+                          </Suspense>
                         ) : (
                           <Suspense key={entry.id} fallback={null}>
                             <FilePreviewCard
@@ -1588,10 +1582,7 @@ export function ChatPage({
                                 size: entry.size,
                               }}
                               conversationId={conversation.id}
-                            >
-                              {entry.name}
-                              <small>{formatFileSize(entry.size)} · 点开预览</small>
-                            </FilePreviewCard>
+                            />
                           </Suspense>
                         ),
                       )}

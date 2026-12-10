@@ -1,5 +1,6 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
+import { Children, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   Check,
@@ -369,7 +370,14 @@ export function FilePreview({
     }
   }
   return (
-    <div className="file-preview-backdrop" onClick={onClose}>
+    <div
+      className="file-preview-backdrop"
+      onClick={(event) => {
+        // Only an explicit click on the backdrop itself closes; clicks
+        // bubbling from content (or synthetic click-through) must not.
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="file-preview"
         role="dialog"
@@ -440,45 +448,203 @@ export function FilePreview({
   );
 }
 
-/** File card that opens the read-only preview instead of downloading. */
+const excerptCache = new Map<string, { at: number; promise: Promise<string> }>();
+
+function fetchExcerpt(url: string): Promise<string> {
+  const cached = excerptCache.get(url);
+  let pending = cached && Date.now() - cached.at < 30_000 ? cached.promise : undefined;
+  if (!pending) {
+    pending = fetch(url, { headers: { Range: 'bytes=0-24575' } }).then(async (response) => {
+      if (!response.ok && response.status !== 206)
+        throw new Error(`读取失败（${response.status}）`);
+      return response.text();
+    });
+    // Do not cache failures forever; a later render may retry.
+    pending.catch(() => excerptCache.delete(url));
+    excerptCache.set(url, { at: Date.now(), promise: pending });
+  }
+  return pending;
+}
+
+function formatCardSize(bytes?: number): string {
+  if (bytes === undefined) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(/\.0$/, '')} MB`;
+}
+
+/** Inline content excerpt shown inside the card (Claude-style): the
+ * first lines of Markdown/text/code rendered, image thumbnail,
+ * audio/video player, placeholder for other types. */
+function FileCardExcerpt({
+  target,
+  conversationId,
+}: {
+  target: FilePreviewTarget;
+  conversationId?: string;
+}) {
+  const name = target.name;
+  const isMarkdown = /\.(md|markdown)$/i.test(name);
+  const isText = PREVIEW_TEXT_EXT.test(name);
+  const [text, setText] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!isText) return;
+    let alive = true;
+    fetchExcerpt(target.url)
+      .then((body) => {
+        if (alive) setText(body);
+      })
+      .catch(() => {
+        if (alive) setFailed(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isText, target.url]);
+  if (PREVIEW_IMAGE_EXT.test(name))
+    return <img className="file-card-thumb" src={target.url} alt="" loading="lazy" />;
+  if (VIDEO_EXT.test(name))
+    return (
+      <video
+        className="file-card-video"
+        src={target.url}
+        controls
+        preload="metadata"
+        aria-label={name}
+        onClick={(event) => event.stopPropagation()}
+      />
+    );
+  if (AUDIO_EXT.test(name))
+    return (
+      <span className="file-card-audio-wrap">
+        <audio
+          className="file-card-audio"
+          src={target.url}
+          controls
+          preload="metadata"
+          aria-label={name}
+          onClick={(event) => event.stopPropagation()}
+        />
+      </span>
+    );
+  if (!isText)
+    return (
+      <span className="file-card-placeholder">
+        <FileText size={34} aria-hidden="true" />
+        <span>{/\.pdf$/i.test(name) ? 'PDF 文档' : '文件'} · 点开预览</span>
+      </span>
+    );
+  if (failed) return <span className="file-card-placeholder">无法读取内容节选，点开预览</span>;
+  if (text === null)
+    return (
+      <span className="file-card-skeleton" aria-hidden="true">
+        <span />
+        <span />
+        <span />
+        <span />
+      </span>
+    );
+  const excerpt = isMarkdown
+    ? text.length > 1400
+      ? text.slice(0, 1400).replace(/\n[^\n]*$/, '')
+      : text
+    : text.split('\n').slice(0, 14).join('\n');
+  return (
+    <span className="file-card-excerpt-text">
+      {isMarkdown ? (
+        <MarkdownMessage text={excerpt} conversationId={conversationId} excerpt />
+      ) : (
+        <pre className="file-card-code">{excerpt}</pre>
+      )}
+    </span>
+  );
+}
+
+/** Claude-style file card: content excerpt embedded on top, file name
+ * + type below; clicking the card opens the fullscreen read-only
+ * preview. The open state lives here, so this component must not be
+ * remounted by parent re-renders (see memo/stable components below). */
 export function FilePreviewCard({
   target,
   conversationId,
-  children,
 }: {
   target: FilePreviewTarget;
   conversationId?: string;
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  const ext = (target.name.split('.').pop() ?? '').toUpperCase();
+  const meta = [ext, formatCardSize(target.size), '点开预览'].filter(Boolean).join(' · ');
+  const openPreview = () => setOpen(true);
+  const isMedia = VIDEO_EXT.test(target.name) || AUDIO_EXT.test(target.name);
   return (
-    <>
-      <button
-        type="button"
-        className="md-download-card file-preview-card"
-        aria-label={`预览 ${target.name}`}
-        onClick={() => setOpen(true)}
-      >
-        <FileText size={16} aria-hidden="true" />
-        <span>{children ?? target.name}</span>
-      </button>
-      {open && (
-        <FilePreview
-          target={target}
-          conversationId={conversationId}
-          onClose={() => setOpen(false)}
-        />
+    <span className="file-card">
+      {isMedia && (
+        <span className="file-card-excerpt">
+          <FileCardExcerpt target={target} conversationId={conversationId} />
+        </span>
       )}
-    </>
+      <span
+        className="file-card-open"
+        role="button"
+        tabIndex={0}
+        aria-label={`预览 ${target.name}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          openPreview();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            openPreview();
+          }
+        }}
+      >
+        {!isMedia && (
+          <span className="file-card-excerpt" aria-hidden="true">
+            <FileCardExcerpt target={target} conversationId={conversationId} />
+          </span>
+        )}
+        <span className="file-card-meta">
+          <span className="file-card-icon">
+            <FileText size={18} aria-hidden="true" />
+          </span>
+          <span className="file-card-meta-text">
+            <span className="file-card-name" title={target.name}>
+              {target.name}
+            </span>
+            <small>{meta}</small>
+          </span>
+        </span>
+      </span>
+      {open &&
+        createPortal(
+          <FilePreview
+            target={target}
+            conversationId={conversationId}
+            onClose={() => setOpen(false)}
+          />,
+          document.body,
+        )}
+    </span>
   );
 }
 
-export function MarkdownMessage({
+// Memoized: parent re-renders (e.g. the 3s pending-approval poll in
+// Chat) must not re-render settled messages. Before this, every poll
+// recreated the react-markdown `components` functions below, React
+// treated them as new component types and remounted the subtree —
+// an open file preview (state inside FilePreviewCard) closed itself
+// 2-3 seconds after opening with no user input.
+export const MarkdownMessage = memo(function MarkdownMessage({
   text,
   conversationId,
+  excerpt = false,
 }: {
   text: string;
   conversationId?: string;
+  excerpt?: boolean;
 }) {
   const rawId = useId().replace(/[^a-zA-Z0-9]/g, '');
   const normalized = useMemo(() => normalizeMathDelimiters(text), [text]);
@@ -506,37 +672,162 @@ export function MarkdownMessage({
     };
   }, [needsMath, mathPlugins]);
 
-  let headingIndex = 0;
-  const heading =
-    (level: number) =>
-    ({ children }: { children?: ReactNode }) => {
-      const meta = headings[headingIndex++];
-      const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4';
-      return (
-        <Tag id={meta?.id} className="md-heading">
-          {children}
-          {meta && (
-            <a
-              className="md-heading-anchor"
-              href={`#${meta.id}`}
-              aria-label={`跳转到「${meta.text}」`}
-              onClick={(event) => {
-                event.preventDefault();
-                document
-                  .getElementById(meta.id)
-                  ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }}
-            >
-              <Link2 size={13} />
+  const headingIndexRef = useRef(0);
+  headingIndexRef.current = 0;
+  const headingsKey = headings.map((item) => `${item.id}:${item.text}`).join('|');
+  // Stable component identities across re-renders: recreating these
+  // functions remounts the whole Markdown subtree (and any open file
+  // preview inside it). Keyed by content, not array identity.
+  const components = useMemo<Components>(() => {
+    const heading =
+      (level: number) =>
+      ({ children }: { children?: ReactNode }) => {
+        const meta = headings[headingIndexRef.current++];
+        const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4';
+        return (
+          <Tag id={meta?.id} className="md-heading">
+            {children}
+            {meta && (
+              <a
+                className="md-heading-anchor"
+                href={`#${meta.id}`}
+                aria-label={`跳转到「${meta.text}」`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  document
+                    .getElementById(meta.id)
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }}
+              >
+                <Link2 size={13} />
+              </a>
+            )}
+          </Tag>
+        );
+      };
+    return {
+      h1: heading(1),
+      h2: heading(2),
+      h3: heading(3),
+      h4: heading(4),
+      // A paragraph containing a file card must not stay a <p>: the card
+      // embeds block excerpt content (headings/lists), invalid inside p.
+      p: ({ children }) => {
+        const hasFileCard = Children.toArray(children).some((child) => {
+          const href =
+            child && typeof child === 'object' && 'props' in child
+              ? String((child as { props: { href?: string } }).props.href ?? '')
+              : '';
+          return !!href && !/^https?:\/\//i.test(href) && FILE_EXT.test(href);
+        });
+        return hasFileCard ? <div className="md-file-para">{children}</div> : <p>{children}</p>;
+      },
+      a: ({ href, children }) => {
+        if (!href) return <span className="md-link-blocked">{children}</span>;
+        // In-page anchors (footnotes, heading links) stay in place.
+        if (href.startsWith('#'))
+          return (
+            <a className="md-anchor-link" href={href}>
+              {children}
             </a>
-          )}
-        </Tag>
-      );
+          );
+        const external = /^https?:\/\//i.test(href);
+        if (!external && FILE_EXT.test(href)) {
+          const fileName = decodeURIComponent(href.split(/[?#]/)[0].split('/').pop() ?? href);
+          return (
+            <FilePreviewCard
+              target={{
+                name: fileName,
+                url: mediaUrl(href, conversationId),
+                downloadUrl: mediaUrl(href, conversationId, true),
+              }}
+              conversationId={conversationId}
+            >
+              {children}
+              <small>点开预览</small>
+            </FilePreviewCard>
+          );
+        }
+        return (
+          <a href={mediaUrl(href, conversationId)} target="_blank" rel="noreferrer noopener">
+            {children}
+            {external && <ExternalLink size={11} className="md-external-icon" aria-hidden />}
+          </a>
+        );
+      },
+      img: ({ src, alt }) => {
+        const raw = typeof src === 'string' ? src : '';
+        const url = raw ? mediaUrl(raw, conversationId) : undefined;
+        if (raw && VIDEO_EXT.test(raw))
+          return (
+            <span className="md-figure">
+              <video className="md-video" src={url} controls preload="metadata" />
+              {alt ? <span className="md-figcaption">{alt}</span> : null}
+            </span>
+          );
+        if (raw && AUDIO_EXT.test(raw))
+          return (
+            <span className="md-figure">
+              <audio className="md-audio" src={url} controls preload="metadata" />
+              {alt ? <span className="md-figcaption">{alt}</span> : null}
+            </span>
+          );
+        return <MarkdownImage src={url} alt={alt} />;
+      },
+      pre: ({ children }) => {
+        const child = Array.isArray(children) ? children[0] : children;
+        const className =
+          child && typeof child === 'object' && 'props' in child
+            ? String((child as { props: { className?: string } }).props.className ?? '')
+            : '';
+        const language = /language-([\w-]+)/.exec(className)?.[1] ?? '';
+        return <CodeBlock language={language} code={textOf(children)} />;
+      },
+      code: ({ className, children }) =>
+        className ? (
+          <code className={className}>{children}</code>
+        ) : (
+          <code className="md-inline-code">{children}</code>
+        ),
+      table: ({ children }) => (
+        <div className="md-table-wrap">
+          <table>{children}</table>
+        </div>
+      ),
+      li: ({ children }) => {
+        const items = Array.isArray(children) ? children : [children];
+        const checkbox = items.find(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            'props' in item &&
+            (item as { props: { type?: string } }).props.type === 'checkbox',
+        ) as { props: { checked?: boolean } } | undefined;
+        if (!checkbox) return <li>{children}</li>;
+        const rest = items.filter((item) => item !== checkbox);
+        return (
+          <li className={`md-task${checkbox.props.checked ? ' md-task-done' : ''}`}>
+            <input
+              type="checkbox"
+              checked={!!checkbox.props.checked}
+              disabled
+              readOnly
+              aria-hidden="true"
+            />
+            <span className="md-task-text">{rest}</span>
+          </li>
+        );
+      },
+      input: ({ checked }) => (
+        <input type="checkbox" checked={!!checked} disabled readOnly aria-hidden="true" />
+      ),
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, excerpt, headingsKey]);
 
   return (
     <div className="markdown-body">
-      {headings.length >= 3 && (
+      {!excerpt && headings.length >= 3 && (
         <details className="md-toc">
           <summary>目录</summary>
           <ul>
@@ -570,114 +861,10 @@ export function MarkdownMessage({
           if (/^(javascript|vbscript|data):/i.test(safe)) return '';
           return safe;
         }}
-        components={{
-          h1: heading(1),
-          h2: heading(2),
-          h3: heading(3),
-          h4: heading(4),
-          a: ({ href, children }) => {
-            if (!href) return <span className="md-link-blocked">{children}</span>;
-            // In-page anchors (footnotes, heading links) stay in place.
-            if (href.startsWith('#'))
-              return (
-                <a className="md-anchor-link" href={href}>
-                  {children}
-                </a>
-              );
-            const external = /^https?:\/\//i.test(href);
-            if (!external && FILE_EXT.test(href)) {
-              const fileName = decodeURIComponent(href.split(/[?#]/)[0].split('/').pop() ?? href);
-              return (
-                <FilePreviewCard
-                  target={{
-                    name: fileName,
-                    url: mediaUrl(href, conversationId),
-                    downloadUrl: mediaUrl(href, conversationId, true),
-                  }}
-                  conversationId={conversationId}
-                >
-                  {children}
-                  <small>点开预览</small>
-                </FilePreviewCard>
-              );
-            }
-            return (
-              <a href={mediaUrl(href, conversationId)} target="_blank" rel="noreferrer noopener">
-                {children}
-                {external && <ExternalLink size={11} className="md-external-icon" aria-hidden />}
-              </a>
-            );
-          },
-          img: ({ src, alt }) => {
-            const raw = typeof src === 'string' ? src : '';
-            const url = raw ? mediaUrl(raw, conversationId) : undefined;
-            if (raw && VIDEO_EXT.test(raw))
-              return (
-                <span className="md-figure">
-                  <video className="md-video" src={url} controls preload="metadata" />
-                  {alt ? <span className="md-figcaption">{alt}</span> : null}
-                </span>
-              );
-            if (raw && AUDIO_EXT.test(raw))
-              return (
-                <span className="md-figure">
-                  <audio className="md-audio" src={url} controls preload="metadata" />
-                  {alt ? <span className="md-figcaption">{alt}</span> : null}
-                </span>
-              );
-            return <MarkdownImage src={url} alt={alt} />;
-          },
-          pre: ({ children }) => {
-            const child = Array.isArray(children) ? children[0] : children;
-            const className =
-              child && typeof child === 'object' && 'props' in child
-                ? String((child as { props: { className?: string } }).props.className ?? '')
-                : '';
-            const language = /language-([\w-]+)/.exec(className)?.[1] ?? '';
-            return <CodeBlock language={language} code={textOf(children)} />;
-          },
-          code: ({ className, children }) =>
-            className ? (
-              <code className={className}>{children}</code>
-            ) : (
-              <code className="md-inline-code">{children}</code>
-            ),
-          table: ({ children }) => (
-            <div className="md-table-wrap">
-              <table>{children}</table>
-            </div>
-          ),
-          li: ({ children }) => {
-            const items = Array.isArray(children) ? children : [children];
-            const checkbox = items.find(
-              (item) =>
-                item &&
-                typeof item === 'object' &&
-                'props' in item &&
-                (item as { props: { type?: string } }).props.type === 'checkbox',
-            ) as { props: { checked?: boolean } } | undefined;
-            if (!checkbox) return <li>{children}</li>;
-            const rest = items.filter((item) => item !== checkbox);
-            return (
-              <li className={`md-task${checkbox.props.checked ? ' md-task-done' : ''}`}>
-                <input
-                  type="checkbox"
-                  checked={!!checkbox.props.checked}
-                  disabled
-                  readOnly
-                  aria-hidden="true"
-                />
-                <span className="md-task-text">{rest}</span>
-              </li>
-            );
-          },
-          input: ({ checked }) => (
-            <input type="checkbox" checked={!!checked} disabled readOnly aria-hidden="true" />
-          ),
-        }}
+        components={components}
       >
         {normalized}
       </ReactMarkdown>
     </div>
   );
-}
+});

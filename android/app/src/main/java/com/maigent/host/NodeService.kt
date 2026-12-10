@@ -27,6 +27,13 @@ class NodeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onDestroy() {
+        // Manual stop from the home page: Node cannot be interrupted
+        // in-process, so end this :node process outright. The
+        // watchdog will not restart it (serviceDesired is off).
+        exitProcess(0)
+    }
+
     override fun onCreate() {
         super.onCreate()
         startForeground(2, buildNotification())
@@ -43,9 +50,28 @@ class NodeService : Service() {
     private fun runNode() {
         var code = 1
         try {
-            check(Components.requiredReady(this)) { "运行组件尚未下载" }
+            // The watchdog may start us before the first download
+            // finishes; wait for the components instead of failing
+            // instantly and spamming the log with stale errors.
+            BootLog.append(this, "NodeService 已拉起，检查运行组件…")
+            var waitedMs = 0L
+            while (!Components.requiredReady(this) && waitedMs < 180_000L) {
+                Thread.sleep(2000)
+                waitedMs += 2000
+            }
+            check(Components.requiredReady(this)) {
+                "运行组件尚未下载（等待 ${waitedMs / 1000}s）\n" +
+                    Components.diagnostics(this)
+            }
+            BootLog.append(this, "运行组件就绪，加载 Node 运行时…")
             NodeRuntime.ensureLoaded(this)
-            val entry = Components.serverEntry(this)
+            BootLog.append(this, "Node 运行时已加载，准备启动服务…")
+            // Canonicalize: filesDir is a symlink on Android
+            // (/data/user/0/<pkg> -> /data/data/<pkg>) and Node
+            // realpaths the module URL; passing the symlinked path
+            // made the server's direct-entry check fail and Node
+            // exited 0 silently without ever starting.
+            val entry = Components.serverEntry(this).canonicalFile
             val data = Components.dataDir(this).apply { mkdirs() }
             val workspace = Components.workspaceDir(this).apply { mkdirs() }
             val log = Components.logFile(this).apply { parentFile?.mkdirs() }
@@ -68,17 +94,21 @@ class NodeService : Service() {
             }
             env("MAIGENT_EMBEDDED_ANDROID", "1")
 
+            BootLog.append(
+                this,
+                "正在启动 M-Aigent 服务 → 127.0.0.1:4173" +
+                    if (magpie.isFile) "（含 Magpie 模型管理）" else "（无 Magpie，模型管理降级）",
+            )
+            BootLog.append(this, "Node 入口：${entry.absolutePath}")
             code = NodeRuntime.nativeStart(
                 arrayOf("node", entry.absolutePath),
                 log.absolutePath,
             )
         } catch (error: Throwable) {
-            try {
-                Components.logFile(this).apply { parentFile?.mkdirs() }
-                    .appendText("NodeService failed: ${error.stackTraceToString()}\n")
-            } catch (_: Throwable) {
-            }
+            BootLog.append(this, "NodeService 失败：${error.message}")
+            BootLog.appendBlock(this, error.stackTraceToString())
         }
+        if (code != 1) BootLog.append(this, "Node 进程退出，退出码 $code")
         // Fresh process for the next start; HostService watchdog restarts us.
         exitProcess(if (code == 0) 0 else code)
     }

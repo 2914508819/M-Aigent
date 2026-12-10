@@ -66,7 +66,14 @@ function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
       ? error.status
       : 502;
   const upstreamMessage =
-    code === 'MAGPIE_MANAGEMENT_FAILED' ? sanitizeUpstreamMessage(error?.upstreamMessage) : null;
+    code === 'MAGPIE_MANAGEMENT_FAILED'
+      ? sanitizeUpstreamMessage(error?.upstreamMessage)
+      : code === 'MAGPIE_EXITED'
+        ? // Runtime message already carries exit code + sanitized output
+          // tail (e.g. linker64 refusing a non-PIE binary); surface it
+          // instead of the bare generic line.
+          sanitizeUpstreamMessage(error?.message?.replace(/^内置 Magpie 进程已退出/u, ''))
+        : null;
   return failure(
     status,
     code,

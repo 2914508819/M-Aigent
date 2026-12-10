@@ -9,14 +9,19 @@ import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 
 /**
- * Downloadable runtime components. The APK itself stays small; on first
- * launch the user downloads these from a configurable base URL (default:
- * the GitHub Release of this repo) into the app private directory, then
- * the app pulls the service up itself. An optional components.json at
- * the base URL provides exact sizes + SHA-256 for verification.
+ * Downloadable runtime components: only the Node runtime and Magpie
+ * (first-launch download from a configurable base URL, default the
+ * GitHub Release of this repo). The service code itself is pulled
+ * and built by SourcePull since 0.2.5.0, not shipped as a bundle.
+ * An optional components.json at the base URL provides exact
+ * sizes + SHA-256 for verification.
  */
 object Components {
-    const val VERSION = "0.2.4.1"
+    // Component bundle version, decoupled from the app version: bumping
+    // the APK must not orphan already-downloaded components (serverDir
+    // is versioned by this) or point downloads at a nonexistent Release.
+    const val VERSION = "0.2.4.8"
+    const val APP_VERSION = "0.2.5.0"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 
@@ -34,9 +39,6 @@ object Components {
             nodeDir(it).resolve("libnode.so").isFile &&
                 nodeDir(it).resolve("libnodebridge.so").isFile
         },
-        Spec("server", "M-Aigent 服务包", "maigent-server.zip", "约 6 MB", true) {
-            serverEntry(it).isFile
-        },
         Spec("magpie", "Magpie 模型管理 (arm64)", "magpie-arm64.zip", "约 40 MB", false) {
             magpieFile(it).isFile
         },
@@ -44,15 +46,65 @@ object Components {
 
     fun baseDir(context: Context) = File(context.filesDir, "components")
     fun nodeDir(context: Context) = File(baseDir(context), "node")
-    fun serverDir(context: Context) = File(baseDir(context), "server/$VERSION")
+    /** Pulled source tree (or legacy bundle until first pull). */
+    fun serverDir(context: Context) = SourcePull.activeDir(context)
     fun serverEntry(context: Context) = File(serverDir(context), "apps/server/server.mjs")
     fun magpieFile(context: Context) = File(baseDir(context), "magpie/magpie")
     fun dataDir(context: Context) = File(context.filesDir, "data")
     fun workspaceDir(context: Context) = File(context.filesDir, "workspace")
-    fun logFile(context: Context) = File(context.filesDir, "logs/node-server.log")
+    fun logFile(context: Context) = BootLog.currentFile(context)
 
+    /**
+     * Startable = Node runtime downloaded + service source pulled
+     * and built (or legacy bundle). Magpie stays optional.
+     */
     fun requiredReady(context: Context) =
+        specs.filter { it.required }.all { it.check(context) } &&
+            SourcePull.sourceReady(context)
+
+    fun runtimeReady(context: Context) =
         specs.filter { it.required }.all { it.check(context) }
+
+    /** Absolute paths + existence of every required file, for logs/UI. */
+    fun diagnostics(context: Context): String {
+        val files = listOf(
+            nodeDir(context).resolve("libnode.so"),
+            nodeDir(context).resolve("libnodebridge.so"),
+            nodeDir(context).resolve("libc++_shared.so"),
+            serverEntry(context),
+            magpieFile(context),
+        )
+        return files.joinToString("\n") { file ->
+            "${file.absolutePath} exists=${file.isFile} size=${if (file.isFile) file.length() else -1}"
+        }
+    }
+
+    /**
+     * Start a fresh log session: brand-new empty log file, old
+     * session files deleted, stale processes' late lines dropped
+     * (see BootLog). Called on manual start/restart, before
+     * NodeService (re)launches.
+     */
+    fun markLogSession(context: Context, label: String = "本次启动") =
+        BootLog.begin(context, label)
+
+    fun logTail(context: Context, maxChars: Int = 16000): String = try {
+        val file = logFile(context)
+        if (!file.isFile) "(暂无日志)" else {
+            // Read only the tail bytes; the log can grow unbounded.
+            val keep = maxChars * 3L
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val start = maxOf(0L, raf.length() - keep)
+                raf.seek(start)
+                val bytes = ByteArray((raf.length() - start).toInt())
+                raf.readFully(bytes)
+                val text = String(bytes, Charsets.UTF_8)
+                if (text.length <= maxChars) text else "…" + text.takeLast(maxChars)
+            }
+        }
+    } catch (error: Exception) {
+        "(日志读取失败：${error.message})"
+    }
 
     fun baseUrl(context: Context): String =
         Prefs.downloadBaseUrl(context).ifBlank { DEFAULT_BASE_URL }
@@ -134,7 +186,6 @@ object Components {
         }
         val target = when (spec.id) {
             "node" -> nodeDir(context)
-            "server" -> serverDir(context)
             else -> File(baseDir(context), "magpie")
         }
         unpack(tmp, target)

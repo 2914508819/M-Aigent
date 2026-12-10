@@ -98,7 +98,11 @@ const magpieOut = path.join(jniDir, 'libmagpie.so');
 const go = process.env.MAGPIE_GO || 'go';
 if (existsSync(path.join(root, 'vendor/magpie/go.mod'))) {
   try {
-    run(go, ['build', '-tags', 'nogui grpcnotrace', '-trimpath', '-buildvcs=false',
+    // -buildmode=pie is required: the downloaded binary is spawned
+    // through /system/bin/linker64 (W^X), and Android's linker refuses
+    // non-PIE executables ("only position independent executables
+    // (PIE) are supported") — that was the MAGPIE_EXITED on device.
+    run(go, ['build', '-buildmode=pie', '-tags', 'nogui grpcnotrace', '-trimpath', '-buildvcs=false',
       '-ldflags', '-s -w', '-o', magpieOut, '.'], {
       cwd: path.join(root, 'vendor/magpie'),
       env: {
@@ -123,11 +127,12 @@ if (existsSync(path.join(root, 'vendor/magpie/go.mod'))) {
 const stage = path.join(cacheDir, 'server-stage');
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
-for (const dir of ['apps/server', 'apps/core', 'apps/shared', 'apps/web/dist', 'skills', 'references']) {
+for (const dir of ['apps/server', 'apps/core', 'apps/shared', 'apps/web', 'scripts', 'skills', 'references']) {
   const src = path.join(root, dir);
   if (existsSync(src)) cpSync(src, path.join(stage, dir), { recursive: true });
 }
 cpSync(path.join(root, 'package.json'), path.join(stage, 'package.json'));
+cpSync(path.join(root, 'package-lock.json'), path.join(stage, 'package-lock.json'));
 // Production dependency closure for the server's bare imports only.
 const lock = JSON.parse(readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
 const roots = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'];

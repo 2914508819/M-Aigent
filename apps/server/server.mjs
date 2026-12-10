@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createApp } from './app.mjs';
@@ -71,11 +72,31 @@ async function main() {
   );
 }
 
-const direct =
-  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (direct) {
+// Android filesDir is a symlink (/data/user/0/<pkg> -> /data/data/<pkg>)
+// and Node realpaths import.meta.url, so comparing against the raw
+// argv[1] made `direct` false there: main() never ran and the process
+// exited 0 silently. Compare realpaths on both sides.
+function isDirectEntry() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(new URL(import.meta.url).pathname);
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  }
+}
+if (isDirectEntry()) {
+  process.on('uncaughtException', (error) => {
+    console.error('未捕获异常：', error?.stack ?? error);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('未处理拒绝：', reason?.stack ?? reason);
+    process.exit(1);
+  });
   main().catch((error) => {
     console.error(`${error.code ?? 'START_FAILED'}: ${error.message}`);
+    if (error.stack) console.error(error.stack);
     process.exitCode = 1;
   });
 }

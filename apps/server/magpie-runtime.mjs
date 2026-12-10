@@ -457,8 +457,16 @@ export class EmbeddedMagpieRuntime {
 
   #assertCurrent(run) {
     if (this.#closed || run.token.cancelled || run !== this.#run) throw changed();
-    if (run.exited || run.spawnError)
-      throw failure(503, 'MAGPIE_EXITED', '内置 Magpie 进程已退出。');
+    if (run.exited || run.spawnError) {
+      const tail = sanitizeUpstreamMessage(
+        run.spawnErrorMessage ?? run.outputTail?.trim().split('\n').at(-1),
+      );
+      throw failure(
+        503,
+        'MAGPIE_EXITED',
+        `内置 Magpie 进程已退出（退出码 ${run.exitCode ?? '?'}）${tail ? `：${tail}` : '。'}`,
+      );
+    }
   }
 
   async #start(token) {
@@ -561,21 +569,43 @@ export class EmbeddedMagpieRuntime {
         windowsHide: true,
       });
       run.child = child;
-      child.stdout?.resume();
-      child.stderr?.resume();
+      // Capture output tail: on Android the child is spawned through
+      // linker64 and used to die silently (non-PIE binary) with the
+      // reason swallowed by resume(). Keep the tail for the log and
+      // the status error so the real cause is visible.
+      run.outputTail = '';
+      const capture = (chunk) => {
+        run.outputTail = (run.outputTail + chunk.toString('utf8')).slice(-8192);
+      };
+      child.stdout?.on('data', capture);
+      child.stderr?.on('data', capture);
       run.exitPromise = new Promise((resolve) => {
-        child.once('error', () => {
+        child.once('error', (error) => {
           run.spawnError = true;
+          run.spawnErrorMessage = error?.message ?? String(error);
         });
-        child.once('exit', () => {
+        child.once('exit', (code, signal) => {
           run.exited = true;
+          run.exitCode = code;
+          run.exitSignal = signal;
         });
         child.once('close', () => {
           run.exited = true;
           resolve();
+          if (!run.stopping) {
+            const tail = sanitizeUpstreamMessage(run.outputTail?.trim().split('\n').at(-1));
+            console.error(
+              `[magpie] exited code=${run.exitCode ?? '?'} signal=${run.exitSignal ?? '-'} ` +
+                `spawnError=${run.spawnErrorMessage ?? '-'} tail=${tail ?? '(no output)'}`,
+            );
+          }
           if (this.#run === run && !run.stopping) {
             this.#state = 'failed';
-            this.#error = { code: 'MAGPIE_EXITED', message: '内置 Magpie 进程已退出。' };
+            const tail = sanitizeUpstreamMessage(run.outputTail?.trim().split('\n').at(-1));
+            this.#error = {
+              code: 'MAGPIE_EXITED',
+              message: `内置 Magpie 进程已退出（退出码 ${run.exitCode ?? '?'}）${tail ? `：${tail}` : '。'}`,
+            };
             if (this.#stableTimer) clearTimeout(this.#stableTimer);
             this.#stableTimer = null;
             this.#cancel(run);

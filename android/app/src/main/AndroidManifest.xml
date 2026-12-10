@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.maigent.host"
-    android:versionCode="241"
-    android:versionName="0.2.4.1">
+    android:versionCode="250"
+    android:versionName="0.2.5.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <application
         android:label="M·Aigent"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.MAigent"
         android:usesCleartextTraffic="true"
         android:allowBackup="false"
@@ -28,6 +32,11 @@
             android:name=".NodeService"
             android:exported="false"
             android:process=":node"
+            android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".BuildService"
+            android:exported="false"
+            android:process=":build"
             android:foregroundServiceType="dataSync" />
         <service
             android:name=".HostService"

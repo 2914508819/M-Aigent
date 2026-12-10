@@ -1285,8 +1285,19 @@ export async function createApp(options = {}) {
           );
         } else if (pathname === '/api/status') {
           allowMethod(request, response, ['GET']);
-          const projectId =
+          let projectId =
             new URL(request.url, origin).searchParams.get('projectId') ?? ROOT_PROJECT_ID;
+          // A stale projectId (e.g. WebView cache from another instance,
+          // like the phone's old /root install) must not take the whole
+          // status page down with 当前项目目录不存在 — fall back to root.
+          let personaFiles;
+          try {
+            personaFiles = await capabilities.personaMemory.list(projectId);
+          } catch (error) {
+            if (error?.code !== 'PROJECT_DIRECTORY_NOT_FOUND') throw error;
+            projectId = ROOT_PROJECT_ID;
+            personaFiles = await capabilities.personaMemory.list(projectId);
+          }
           const settings = await capabilities.getToolSettings();
           const catalog = await capabilities.toolCatalog();
           const byKind = {};
@@ -1330,9 +1341,8 @@ export async function createApp(options = {}) {
               ownBridge: await capabilities.ownBridgeStatus(false),
               service: await serviceStatus(supervisorCfg(), supervisorDeps),
             },
-            personaFiles: (await capabilities.personaMemory.list(projectId)).map(
-              ({ content, ...meta }) => meta,
-            ),
+            projectId,
+            personaFiles: personaFiles.map(({ content, ...meta }) => meta),
           });
         } else if (pathname === '/api/scheduled-tasks') {
           if (!scheduler) throw new AppError(503, 'SCHEDULER_DISABLED', '定时任务调度器已禁用。');
@@ -1365,15 +1375,25 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['GET', 'PUT']);
           if (request.method === 'GET') {
             const params = new URL(request.url, origin).searchParams;
-            const projectId = params.get('projectId') ?? ROOT_PROJECT_ID;
+            let projectId = params.get('projectId') ?? ROOT_PROJECT_ID;
             const query = params.get('q');
-            sendJson(
-              response,
-              200,
+            const readPersona = (id) =>
               query
-                ? { results: await capabilities.personaMemory.search(query, projectId) }
-                : { files: await capabilities.personaMemory.list(projectId) },
-            );
+                ? capabilities.personaMemory
+                    .search(query, id)
+                    .then((results) => ({ results, projectId: id }))
+                : capabilities.personaMemory
+                    .list(id)
+                    .then((files) => ({ files, projectId: id }));
+            let persona;
+            try {
+              persona = await readPersona(projectId);
+            } catch (error) {
+              if (error?.code !== 'PROJECT_DIRECTORY_NOT_FOUND') throw error;
+              projectId = ROOT_PROJECT_ID;
+              persona = await readPersona(projectId);
+            }
+            sendJson(response, 200, persona);
           } else {
             requireMutationHeaders(request);
             const payload = await readJson(request, 256 * 1024);

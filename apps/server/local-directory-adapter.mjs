@@ -65,6 +65,10 @@ export class LocalDirectoryAdapter {
   async initialize() {
     if (this.state) return this;
     try {
+      // First launch in the Android host (and any fresh MAIGENT_ROOT):
+      // the workspace root may not exist yet. Create it instead of
+      // failing initialization with ROOT_UNAVAILABLE.
+      await mkdir(this.configuredRoot, { recursive: true });
       this.rootDirectory = await realpath(this.configuredRoot);
       const rootStat = await lstat(this.rootDirectory, { bigint: true });
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink())

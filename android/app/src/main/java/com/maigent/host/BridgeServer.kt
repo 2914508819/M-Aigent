@@ -29,17 +29,12 @@ class BridgeServer(private val context: Context) {
     private var socket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
 
-    val implemented = listOf(
-        "host.device.describe",
-        "host.notify",
-        "host.app.list",
-        "host.clipboard.read",
-        "host.clipboard.write",
-    )
-    val pendingAuthorization = listOf(
-        "host.ui.dump", "host.ui.screenshot", "host.ui.tap", "host.ui.input",
-        "host.ui.key", "host.ui.swipe", "host.app.launch", "host.ask", "host.location",
-    )
+    val implemented = Capabilities.implemented
+    val pendingAuthorization = Capabilities.pendingAuthorization
+
+    /** Capabilities the user left switched on in the 工具 page. */
+    private fun enabled(capability: String) =
+        Prefs.capabilityEnabled(context, capability)
 
     fun start() {
         if (running) return
@@ -114,15 +109,21 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun health(): JSONObject {
+        val enabledPending = pendingAuthorization.filter { enabled(it) }
+        val disabled = (implemented + pendingAuthorization).filter { !enabled(it) }
         val host = JSONObject()
             .put("name", "M-Aigent Android 宿主")
             .put("platform", "android")
-            .put("version", "0.2.4.1")
-            .put("pendingAuthorization", JSONArray(pendingAuthorization))
+            .put("version", Components.APP_VERSION)
+            .put("pendingAuthorization", JSONArray(enabledPending))
+            .put("disabled", JSONArray(disabled))
         return JSONObject()
             .put("protocol", 1)
             .put("host", host)
-            .put("capabilities", JSONArray(implemented + pendingAuthorization))
+            .put(
+                "capabilities",
+                JSONArray(implemented.filter { enabled(it) } + enabledPending),
+            )
     }
 
     private fun ok(output: String, value: Any? = null): JSONObject {
@@ -142,13 +143,19 @@ class BridgeServer(private val context: Context) {
         }
         val capability = request.optString("capability")
         val args = request.optJSONObject("arguments") ?: JSONObject()
+        if (capability in implemented + pendingAuthorization && !enabled(capability)) {
+            return fail(
+                "CAPABILITY_DISABLED",
+                "能力 $capability 已在宿主 App「工具」页关闭；不要重试，先请用户打开开关。",
+            )
+        }
         return when (capability) {
             "host.device.describe" -> ok("设备信息", JSONObject()
                 .put("manufacturer", Build.MANUFACTURER)
                 .put("model", Build.MODEL)
                 .put("androidVersion", Build.VERSION.RELEASE)
                 .put("sdkInt", Build.VERSION.SDK_INT)
-                .put("hostVersion", "0.2.4.1"))
+                .put("hostVersion", Components.APP_VERSION))
             "host.notify" -> notify(args)
             "host.app.list" -> appList()
             "host.clipboard.read" -> clipboardRead()

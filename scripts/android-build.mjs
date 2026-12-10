@@ -1,0 +1,228 @@
+#!/usr/bin/env node
+// On-device build for the Android host (also runnable on desktop).
+//
+// The APK pulls the M-Aigent source archive (git tarball or a bundle
+// from the user's own server) and runs this script with the embedded
+// Node runtime. There is no git/npm binary on the phone, so this
+// script is a deliberately small installer + builder:
+//
+//   1. If apps/web/dist and the server's production dependencies are
+//      already present (a prebuilt bundle from the user's server),
+//      skip everything and exit 0.
+//   2. Otherwise resolve the dependency closure from package-lock.json
+//      (production deps + vite + @vitejs/plugin-react), download the
+//      locked tarballs from their resolved registry URLs, verify
+//      sha512 integrity, and extract them into node_modules. Native
+//      optional bindings are filtered by os/cpu, so on Android the
+//      *-android-arm64 rolldown/lightningcss bindings are picked.
+//   3. Run `vite build` in-process (no typecheck on device; the
+//      pulled code is expected to have passed CI/desktop checks).
+//
+// Downloaded tarballs are cached in <parent-of-root>/.deps-cache so
+// repeat pulls only fetch what changed. Env: MAIGENT_DEPS_CACHE,
+// MAIGENT_BUILD_FORCE=1 to rebuild even when dist exists.
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
+
+const root = path.resolve(process.argv[2] || process.cwd());
+const force = process.env.MAIGENT_BUILD_FORCE === '1';
+const cacheDir = process.env.MAIGENT_DEPS_CACHE
+  || path.join(path.dirname(root), '.deps-cache');
+const log = (msg) => console.log(`[build] ${msg}`);
+
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const distIndex = path.join(root, 'apps/web/dist/index.html');
+const serverDeps = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'];
+const depsPresent = serverDeps.every((name) =>
+  fs.existsSync(path.join(root, 'node_modules', name, 'package.json')));
+
+if (!force && fs.existsSync(distIndex) && depsPresent) {
+  log(`拉取包已含 dist 与运行依赖（v${pkg.version}），跳过构建。`);
+  process.exit(0);
+}
+
+// ---------- dependency closure from package-lock ----------
+const lock = JSON.parse(
+  fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+const lockPkgs = lock.packages || {};
+
+function platformOk(entry) {
+  const osOk = !entry.os || entry.os.includes(process.platform)
+    || entry.os.some((o) => o.startsWith('!') && o.slice(1) !== process.platform);
+  const cpuOk = !entry.cpu || entry.cpu.includes(process.arch)
+    || entry.cpu.some((c) => c.startsWith('!') && c.slice(1) !== process.arch);
+  return osOk && cpuOk;
+}
+
+/** Resolve `name` as seen from lock path `from` ('' = root). */
+function resolveLockPath(name, from) {
+  let dir = from;
+  while (true) {
+    const candidate = dir ? `${dir}/node_modules/${name}` : `node_modules/${name}`;
+    if (lockPkgs[candidate]) return candidate;
+    if (!dir) return null;
+    const cut = dir.lastIndexOf('/node_modules/');
+    dir = cut >= 0 ? dir.slice(0, cut) : '';
+  }
+}
+
+const wanted = new Map(); // lockPath -> entry
+const queue = [];
+for (const name of [...Object.keys(pkg.dependencies || {}),
+  'vite', '@vitejs/plugin-react']) {
+  const p = resolveLockPath(name, '');
+  if (p) queue.push(p);
+  else log(`警告：lock 里找不到 ${name}`);
+}
+while (queue.length) {
+  const lockPath = queue.pop();
+  if (wanted.has(lockPath)) continue;
+  const entry = lockPkgs[lockPath];
+  if (!entry || entry.link) continue;
+  if (!platformOk(entry)) continue; // other-platform native binding etc.
+  wanted.set(lockPath, entry);
+  const deps = {
+    ...(entry.dependencies || {}),
+    ...(entry.optionalDependencies || {}),
+    ...(entry.peerDependencies || {}),
+  };
+  for (const name of Object.keys(deps)) {
+    const resolved = resolveLockPath(name, lockPath);
+    if (resolved && !wanted.has(resolved)) queue.push(resolved);
+  }
+}
+log(`依赖闭包 ${wanted.size} 个包（${process.platform}/${process.arch}）`);
+
+// ---------- minimal tar.gz extraction ----------
+function extractTarGz(buffer, destDir, stripFirst) {
+  const tar = zlib.gunzipSync(buffer);
+  let offset = 0;
+  let longName = null;
+  let paxPath = null;
+  const readStr = (start, len) =>
+    tar.toString('utf8', start, start + len).replace(/\0.*$/, '');
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) break;
+    let name = readStr(offset, 100);
+    const prefix = readStr(offset + 345, 155);
+    if (prefix) name = `${prefix}/${name}`;
+    const size = parseInt(readStr(offset + 124, 12).trim() || '0', 8) || 0;
+    const type = String.fromCharCode(header[156] || 48);
+    const mode = parseInt(readStr(offset + 100, 8).trim() || '644', 8);
+    const linkName = readStr(offset + 157, 100);
+    const dataStart = offset + 512;
+    const data = tar.subarray(dataStart, dataStart + size);
+    offset = dataStart + Math.ceil(size / 512) * 512;
+
+    if (type === 'L') { longName = data.toString('utf8').replace(/\0.*$/, ''); continue; }
+    if (type === 'x' || type === 'g') {
+      const text = data.toString('utf8');
+      const match = text.match(/ path=([^\n]+)/);
+      if (match && type === 'x') paxPath = match[1];
+      continue;
+    }
+    name = paxPath || longName || name;
+    longName = null; paxPath = null;
+    if (stripFirst) name = name.split('/').slice(1).join('/');
+    if (!name || name.endsWith('/')) {
+      if (name) fs.mkdirSync(path.join(destDir, name), { recursive: true });
+      continue;
+    }
+    const out = path.join(destDir, name);
+    if (!out.startsWith(destDir + path.sep)) continue; // zip-slip guard
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    if (type === '2') { // symlink
+      try { fs.rmSync(out, { force: true }); fs.symlinkSync(linkName, out); }
+      catch { /* symlinks are best-effort on Android */ }
+    } else if (type === '0' || type === '\0' || type === '7') {
+      fs.writeFileSync(out, data);
+      if (mode & 0o111) try { fs.chmodSync(out, 0o755); } catch { /* noop */ }
+    }
+  }
+}
+
+// ---------- download + install ----------
+fs.mkdirSync(cacheDir, { recursive: true });
+const items = [...wanted.entries()].filter(([, e]) => e.resolved);
+let doneCount = 0;
+
+async function installOne([lockPath, entry]) {
+  const dest = path.join(root, lockPath);
+  const marker = path.join(dest, 'package.json');
+  if (fs.existsSync(marker)) {
+    try {
+      if (JSON.parse(fs.readFileSync(marker, 'utf8')).version === entry.version) {
+        doneCount++; return;
+      }
+    } catch { /* reinstall */ }
+  }
+  const cacheFile = path.join(cacheDir,
+    `${lockPath.replaceAll('/', '__')}@${entry.version}.tgz`);
+  let buffer;
+  if (fs.existsSync(cacheFile)) {
+    buffer = fs.readFileSync(cacheFile);
+  } else {
+    const response = await fetch(entry.resolved, {
+      headers: { 'user-agent': 'M-Aigent-Host build' },
+      signal: AbortSignal.timeout(120000),
+    });
+    if (!response.ok) throw new Error(`下载失败 HTTP ${response.status}：${entry.resolved}`);
+    buffer = Buffer.from(await response.arrayBuffer());
+    if (entry.integrity?.startsWith('sha512-')) {
+      const actual = createHash('sha512').update(buffer).digest('base64');
+      if (actual !== entry.integrity.slice('sha512-'.length)) {
+        throw new Error(`完整性校验失败：${lockPath}@${entry.version}`);
+      }
+    }
+    fs.writeFileSync(cacheFile, buffer);
+  }
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.mkdirSync(dest, { recursive: true });
+  extractTarGz(buffer, dest, true);
+  doneCount++;
+  if (doneCount % 25 === 0 || doneCount === items.length) {
+    log(`依赖安装 ${doneCount}/${items.length}`);
+  }
+}
+
+const CONCURRENCY = 8;
+let cursor = 0;
+await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
+  while (cursor < items.length) await installOne(items[cursor++]);
+}));
+log(`依赖就绪，共 ${items.length} 个包。`);
+
+// .bin links some packages expect (vite bin is invoked via import,
+// but keep parity with npm for anything shelling out).
+const binDir = path.join(root, 'node_modules/.bin');
+fs.mkdirSync(binDir, { recursive: true });
+for (const [lockPath, entry] of items) {
+  const bin = entry.bin;
+  if (!bin) continue;
+  const entries = typeof bin === 'string'
+    ? [[lockPath.split('/').pop(), bin]] : Object.entries(bin);
+  for (const [name, rel] of entries) {
+    const target = path.join(root, lockPath, rel);
+    const link = path.join(binDir, name);
+    try {
+      fs.rmSync(link, { force: true });
+      fs.symlinkSync(path.relative(binDir, target), link);
+    } catch { /* best effort */ }
+  }
+}
+
+// ---------- vite build ----------
+log('构建前端（vite build，跳过 typecheck）…');
+const viteEntry = path.join(root, 'node_modules/vite/dist/node/index.js');
+const vite = await import(pathToFileURL(viteEntry).href);
+await vite.build({
+  configFile: path.join(root, 'apps/web/vite.config.ts'),
+  root: path.join(root, 'apps/web'),
+  logLevel: 'warn',
+});
+if (!fs.existsSync(distIndex)) throw new Error('构建完成但 dist/index.html 不存在');
+log(`构建完成：apps/web/dist 就绪（v${pkg.version}）。`);

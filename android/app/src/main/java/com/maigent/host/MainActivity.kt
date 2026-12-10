@@ -2,14 +2,26 @@ package com.maigent.host
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.ViewGroup
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -23,43 +35,1282 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.Executors
 
 /**
- * Full-screen WebView shell: the web UI is the UI. Native chrome is only
- * the not-connected page, styled like the web app (same palette, radius,
- * type) so it does not feel like a different product.
+ * Four-page host shell （首页 / 能力 / 设置 / 终端；能力页顶栏 tab 分
+ * 设备 / 工具）. 首页 follows the
+ * DSHA layout the user picked — top title bar, run card
+ * （启动/重启/停止）, port + environment cards, shortcuts, access
+ * address card, black live boot-log card — in M-Aigent purple, not
+ * DSHA blue. The Node service is manual-start from 首页； opening the
+ * app never auto-starts it. Once healthy the main button becomes 进入工作台 and opens the
+ * full-screen WebView (the web UI).
  */
 class MainActivity : Activity() {
+    private lateinit var shell: LinearLayout
+    private lateinit var webContainer: LinearLayout
     private lateinit var webView: WebView
-    private lateinit var statusPage: LinearLayout
-    private lateinit var statusText: TextView
-    private lateinit var urlInput: EditText
-    private lateinit var componentText: TextView
-    private lateinit var downloadButton: Button
-    private lateinit var progressBar: ProgressBar
+    private val pages = mutableListOf<View>()
+    private val navItems = mutableListOf<TextView>()
+    private var currentPage = 0
     private var fileCallback: ValueCallback<Array<Uri>>? = null
-    private val io = Executors.newSingleThreadExecutor()
-    @Volatile private var pageLoaded = false
+    private val io = Executors.newCachedThreadPool()
+    private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var healthy = false
+    @Volatile private var downloading = false
+    @Volatile private var pulling = false
+    @Volatile private var busy = false
+
+    // 首页 widgets
+    private lateinit var statusDot: TextView
+    private lateinit var statusText: TextView
+    private lateinit var statusSubText: TextView
+    private lateinit var addressText: TextView
+    private lateinit var logScroll: ScrollView
+    private lateinit var logFollowText: TextView
+    private var logFollow = true
+    private var logProgrammaticScroll = false
+    private var lastLogText = ""
+    private var cachedLanAddress: String? = null
+    private lateinit var componentText: TextView
+    private lateinit var logText: TextView
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
+    private lateinit var restartButton: Button
+    private lateinit var downloadButton: Button
+    private lateinit var sourceText: TextView
+    private lateinit var pullButton: Button
+    private lateinit var progressBar: ProgressBar
+
+    // 设置 widgets refreshed on resume
+    private val permissionStates = mutableListOf<Pair<TextView, () -> Boolean>>()
+    private lateinit var serviceUrlInput: EditText
+    private lateinit var downloadUrlInput: EditText
+    private lateinit var pullTypeGit: Button
+    private lateinit var pullTypeServer: Button
+    private lateinit var pullGitUrlInput: EditText
+    private lateinit var pullGitRefInput: EditText
+    private lateinit var pullServerUrlInput: EditText
+    private var pullTypeSelection = "git"
+    private lateinit var bridgeTokenInput: EditText
 
     private val dark: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
     private val bg get() = if (dark) Color.parseColor("#19191f") else Color.parseColor("#f8f9fc")
     private val surface get() = if (dark) Color.parseColor("#202127") else Color.WHITE
+    private val inset get() = if (dark) Color.parseColor("#282830") else Color.parseColor("#f5f5f9")
     private val textColor get() = if (dark) Color.parseColor("#e9e7ef") else Color.parseColor("#2d2c36")
     private val secondary get() = if (dark) Color.parseColor("#aaa7b8") else Color.parseColor("#737380")
     private val purple get() = if (dark) Color.parseColor("#a18ae8") else Color.parseColor("#7b67cf")
+    private val green get() = Color.parseColor("#3d9970")
+    private val red get() = Color.parseColor("#d9534f")
+    private val amber get() = Color.parseColor("#e0a800")
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radiusDp: Int = 16): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(color)
+        }
+
+    private fun label(text: String, size: Float = 14f, color: Int = textColor,
+                      bold: Boolean = false): TextView = TextView(this).apply {
+        this.text = text
+        textSize = size
+        setTextColor(color)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(surface)
+        setPadding(dp(20), dp(18), dp(20), dp(18))
+        elevation = dp(2).toFloat()
+    }
+
+    private fun cardParams(top: Int = 14) = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+    ).apply { topMargin = dp(top) }
+
+    private fun primaryButton(text: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            background = rounded(purple, 12)
+            setOnClickListener { onClick() }
+        }
+
+    private fun ghostButton(text: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(purple)
+            isAllCaps = false
+            background = rounded(inset, 12)
+            setOnClickListener { onClick() }
+        }
+
+    private fun buttonParams(top: Int = 12, weight: Float = 0f) =
+        LinearLayout.LayoutParams(
+            if (weight > 0) 0 else ViewGroup.LayoutParams.MATCH_PARENT, dp(48), weight,
+        ).apply { topMargin = dp(top) }
+
+    private fun input(hint: String, value: String, password: Boolean = false): EditText =
+        EditText(this).apply {
+            this.hint = hint
+            setText(value)
+            textSize = 14f
+            setTextColor(textColor)
+            setHintTextColor(secondary)
+            background = rounded(inset, 12)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            isSingleLine = true
+            if (password) {
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+        }
+
+    private fun pageScroll(content: LinearLayout): ScrollView = ScrollView(this).apply {
+        setBackgroundColor(bg)
+        isFillViewport = true
+        addView(content, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun pageContent(title: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(20), dp(20), dp(24))
+        addView(label(title, 24f, textColor, bold = true))
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = bg
-        window.navigationBarColor = bg
+        try {
+            window.statusBarColor = bg
+            window.navigationBarColor = bg
 
-        val root = FrameLayout(this)
-        root.setBackgroundColor(bg)
+            val root = FrameLayout(this)
+            root.setBackgroundColor(bg)
+
+            shell = buildShell()
+            root.addView(shell, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+            webContainer = buildWebContainer()
+            webContainer.visibility = View.GONE
+            root.addView(webContainer, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+            setContentView(root)
+            // Immersive only after content is attached; calling
+            // insetsController before setContentView can crash on
+            // some OEM builds (0.2.4.6 打开闪退).
+            applyImmersive()
+            startHostService()
+            showPage(0)
+            refreshHome()
+            handler.post(pollRunnable)
+            handler.post(logPollRunnable)
+        } catch (t: Throwable) {
+            // Never flash-crash on open: log the stack and show it.
+            try {
+                BootLog.append(this, "启动失败：${t.javaClass.name}: ${t.message}")
+                BootLog.append(this, t.stackTraceToString().take(4000))
+            } catch (_: Throwable) {
+            }
+            val fallback = label(
+                "M-Aigent 启动失败，已记录日志。\n\n${t.javaClass.simpleName}: ${t.message}",
+                15f, textColor,
+            )
+            fallback.setPadding(dp(24), dp(48), dp(24), dp(24))
+            try {
+                setContentView(fallback)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun buildShell(): LinearLayout {
+        val shell = LinearLayout(this)
+        shell.orientation = LinearLayout.VERTICAL
+        shell.setBackgroundColor(bg)
+
+        // DSHA-style top title bar: icon tile + name + info.
+        val titleBar = LinearLayout(this)
+        titleBar.orientation = LinearLayout.HORIZONTAL
+        titleBar.gravity = Gravity.CENTER_VERTICAL
+        titleBar.setBackgroundColor(surface)
+        titleBar.elevation = dp(2).toFloat()
+        titleBar.setPadding(dp(16), dp(10), dp(12), dp(10))
+        val tile = label("M", 17f, purple, bold = true)
+        tile.gravity = Gravity.CENTER
+        tile.background = rounded(inset, 12)
+        titleBar.addView(tile, LinearLayout.LayoutParams(dp(42), dp(42)))
+        val title = label("M·Aigent", 19f, textColor, bold = true)
+        title.setPadding(dp(12), 0, 0, 0)
+        titleBar.addView(title, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val info = label("ⓘ", 20f, secondary)
+        info.setPadding(dp(12), dp(6), dp(8), dp(6))
+        info.setOnClickListener {
+            toast("宿主 ${Components.APP_VERSION} · 组件 ${Components.VERSION}")
+        }
+        titleBar.addView(info)
+        shell.addView(titleBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val content = FrameLayout(this)
+        pages.clear()
+        pages += pageScroll(buildHomePage())
+        pages += pageScroll(buildCapabilityPage())
+        pages += pageScroll(buildSettingsPage())
+        pages += pageScroll(buildTerminalPage())
+        for (page in pages) {
+            page.visibility = View.GONE
+            content.addView(page, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        shell.addView(content, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val nav = LinearLayout(this)
+        nav.orientation = LinearLayout.HORIZONTAL
+        nav.setBackgroundColor(surface)
+        nav.elevation = dp(8).toFloat()
+        nav.setPadding(dp(8), dp(6), dp(8), dp(10))
+        navItems.clear()
+        val navLabels = listOf("▶\n首页", "✥\n能力", "⚙\n设置", ">_\n终端")
+        for ((index, title) in navLabels.withIndex()) {
+            val item = TextView(this)
+            item.text = title
+            item.textSize = 13f
+            item.setLineSpacing(0f, 1.15f)
+            item.gravity = Gravity.CENTER
+            item.setPadding(0, dp(10), 0, dp(10))
+            item.setOnClickListener { showPage(index) }
+            navItems += item
+            nav.addView(item, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        shell.addView(nav, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return shell
+    }
+
+    private fun showPage(index: Int) {
+        currentPage = index
+        pages.forEachIndexed { i, page ->
+            page.visibility = if (i == index) View.VISIBLE else View.GONE
+        }
+        navItems.forEachIndexed { i, item ->
+            item.setTextColor(if (i == index) purple else secondary)
+            item.typeface = if (i == index) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            item.background = if (i == index) rounded(inset, 12) else null
+        }
+        if (index == 0) refreshHome()
+        if (index == 2) refreshPermissionStates()
+    }
+
+    // ---------- 首页：DSHA 风格运行页 ----------
+    private fun buildHomePage(): LinearLayout {
+        val page = LinearLayout(this)
+        page.orientation = LinearLayout.VERTICAL
+        page.setPadding(dp(16), dp(16), dp(16), dp(24))
+
+        // 运行卡片：状态点 + 大启动按钮 + 重启/停止并排
+        val statusCard = card()
+        val statusRow = LinearLayout(this)
+        statusRow.orientation = LinearLayout.HORIZONTAL
+        statusRow.gravity = Gravity.CENTER_VERTICAL
+        statusDot = label("●", 15f, secondary)
+        statusDot.gravity = Gravity.CENTER
+        statusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(inset)
+        }
+        statusRow.addView(statusDot, LinearLayout.LayoutParams(dp(52), dp(52)))
+        val statusTexts = LinearLayout(this)
+        statusTexts.orientation = LinearLayout.VERTICAL
+        statusTexts.setPadding(dp(14), 0, 0, 0)
+        statusText = label("M-Aigent 未运行", 19f, textColor, bold = true)
+        statusTexts.addView(statusText)
+        statusSubText = label("随时开始你的下一项任务。", 13f, secondary)
+        statusSubText.setPadding(0, dp(3), 0, 0)
+        statusTexts.addView(statusSubText)
+        statusRow.addView(statusTexts, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        statusCard.addView(statusRow)
+
+        startButton = primaryButton("▶  启动 M-Aigent") { if (healthy) openWeb() else startServiceManually() }
+        startButton.textSize = 16f
+        statusCard.addView(startButton, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(56),
+        ).apply { topMargin = dp(18) })
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        restartButton = ghostButton("↻  重启") { restartServiceManually() }
+        stopButton = ghostButton("■  停止") { stopServiceManually() }
+        row.addView(restartButton, buttonParams(12, 1f).apply { rightMargin = dp(6) })
+        row.addView(stopButton, buttonParams(12, 1f).apply { leftMargin = dp(6) })
+        statusCard.addView(row)
+        page.addView(statusCard, cardParams(0))
+
+        // 访问地址卡片
+        val addressCard = card()
+        addressCard.addView(label("访问地址", 16f, textColor, bold = true))
+        addressText = label("", 13f, secondary)
+        addressText.typeface = Typeface.MONOSPACE
+        addressText.setTextIsSelectable(true)
+        addressText.setPadding(0, dp(8), 0, 0)
+        addressCard.addView(addressText)
+        addressCard.addView(label("点卡片复制本机地址。局域网地址需服务监听 0.0.0.0 才可达，默认仅本机。", 12f, secondary)
+            .apply { setPadding(0, dp(8), 0, 0) })
+        addressCard.isClickable = true
+        addressCard.setOnClickListener {
+            copyToClipboard("M-Aigent 本机地址", Prefs.serviceUrl(this))
+            toast("本机地址已复制")
+        }
+        page.addView(addressCard, cardParams())
+
+        // 运行组件（下载）
+        val compCard = card()
+        compCard.addView(label("运行组件", 16f, textColor, bold = true))
+        componentText = label("", 13f, secondary)
+        componentText.setPadding(0, dp(8), 0, 0)
+        compCard.addView(componentText)
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progressBar.max = 100
+        progressBar.visibility = View.GONE
+        compCard.addView(progressBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(8) })
+        downloadButton = ghostButton("下载运行组件") { downloadComponents() }
+        compCard.addView(downloadButton, buttonParams(12))
+        page.addView(compCard, cardParams())
+
+        // 服务代码（拉取构建管理）
+        val sourceCard = card()
+        sourceCard.addView(label("服务代码", 16f, textColor, bold = true))
+        sourceText = label("", 13f, secondary)
+        sourceText.setPadding(0, dp(8), 0, 0)
+        sourceCard.addView(sourceText)
+        pullButton = ghostButton("拉取并构建") { pullAndBuild() }
+        sourceCard.addView(pullButton, buttonParams(12))
+        page.addView(sourceCard, cardParams())
+
+        // 启动日志卡片：黑底等宽、实时滚动、时间戳行
+        val logHead = LinearLayout(this)
+        logHead.orientation = LinearLayout.HORIZONTAL
+        logHead.gravity = Gravity.CENTER_VERTICAL
+        logHead.setPadding(dp(4), dp(18), dp(4), 0)
+        logHead.addView(label("启动日志", 13f, secondary),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        logFollowText = label("", 13f, purple, bold = true)
+        logFollowText.setPadding(dp(8), dp(4), dp(8), dp(4))
+        logFollowText.setOnClickListener {
+            logFollow = true
+            scrollLogToBottom()
+            updateLogFollowLabel()
+        }
+        logHead.addView(logFollowText)
+        val downloadLog = label("下载日志", 13f, purple, bold = true)
+        downloadLog.setPadding(dp(8), dp(4), dp(4), dp(4))
+        downloadLog.setOnClickListener { exportLog() }
+        logHead.addView(downloadLog)
+        page.addView(logHead)
+
+        val logCard = LinearLayout(this)
+        logCard.orientation = LinearLayout.VERTICAL
+        logCard.background = rounded(Color.parseColor("#0d0d12"), 16)
+        logCard.setPadding(dp(14), dp(12), dp(14), dp(12))
+        logScroll = ScrollView(this)
+        logScroll.isFillViewport = true
+        logScroll.isNestedScrollingEnabled = true
+        // Nested inside the page scroller: claim the gesture for the
+        // log on touch-down so dragging on the log scrolls the log,
+        // not the whole page; release on up/cancel.
+        logScroll.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN,
+                android.view.MotionEvent.ACTION_MOVE ->
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL ->
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
+        // User scrolling up pauses auto-follow; back at the bottom resumes.
+        logScroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if (!logProgrammaticScroll) {
+                val child = logScroll.getChildAt(0)
+                val maxScroll = (child?.height ?: 0) - logScroll.height
+                logFollow = maxScroll <= 0 || scrollY >= maxScroll - dp(24)
+                updateLogFollowLabel()
+            }
+        }
+        logText = label("", 11f, Color.parseColor("#d8d5e8"))
+        logText.typeface = Typeface.MONOSPACE
+        // NOT selectable: a selectable TextView consumes drags for
+        // text selection, which made the log unscrollable by hand.
+        // Copy/export goes through the 下载日志 button instead.
+        logText.setTextIsSelectable(false)
+        logText.isLongClickable = false
+        logText.setLineSpacing(0f, 1.25f)
+        logScroll.addView(logText, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        logCard.addView(logScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(280)))
+        page.addView(logCard, cardParams(10))
+        return page
+    }
+
+    private fun lanAddress(): String? {
+        cachedLanAddress?.let { return it }
+        val found = try {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { it.isSiteLocalAddress }
+                ?.hostAddress
+        } catch (_: Exception) {
+            null
+        }
+        cachedLanAddress = found
+        return found
+    }
+
+    private fun addressLines(): String {
+        val local = Prefs.serviceUrl(this)
+        val port = local.substringAfterLast(':').substringBefore('/')
+        val lan = lanAddress()?.let { "http://$it:$port" } ?: "（未检测到局域网地址）"
+        return "本机  $local\n局域网  $lan\n自有桥  http://127.0.0.1:3190"
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        val manager = getSystemService(ClipboardManager::class.java)
+        manager.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    private fun exportLog() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .setType("text/plain")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .putExtra(Intent.EXTRA_TITLE, "maigent-boot-log.txt")
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, 44)
+        } catch (_: Exception) {
+            copyToClipboard("M-Aigent 启动日志", Components.logTail(this, 60000))
+            toast("打不开保存页，日志已复制到剪贴板")
+        }
+    }
+
+    private fun updateLogFollowLabel() {
+        if (::logFollowText.isInitialized) {
+            logFollowText.text = if (logFollow) "" else "已暂停跟随 · 回到底部"
+        }
+    }
+
+    private fun scrollLogToBottom() {
+        if (!::logScroll.isInitialized) return
+        logProgrammaticScroll = true
+        logScroll.post {
+            // Scroll only the log container itself. fullScroll() also
+            // asks ancestors to reveal it, which yanked the whole
+            // page down to the log card on start.
+            val child = logScroll.getChildAt(0)
+            if (child != null) logScroll.scrollTo(0, child.height)
+            logProgrammaticScroll = false
+        }
+    }
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            if (currentPage == 0 && ::webContainer.isInitialized && webContainer.visibility != View.VISIBLE) {
+                io.execute {
+                    val now = ServiceProbe.isHealthy(Prefs.serviceUrl(this@MainActivity))
+                    if (now != healthy) {
+                        healthy = now
+                        runOnUiThread { refreshHome() }
+                    }
+                }
+            }
+            handler.postDelayed(this, 3000)
+        }
+    }
+
+    /** Live boot log: refresh the tail every second, auto-follow bottom. */
+    private val logPollRunnable = object : Runnable {
+        override fun run() {
+            if (currentPage == 0 && ::webContainer.isInitialized && webContainer.visibility != View.VISIBLE) {
+                refreshLogTail()
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun refreshHome() {
+        if (!::statusText.isInitialized) return
+        val desired = Prefs.serviceDesired(this)
+        val ready = Components.requiredReady(this)
+        val (dotColor, title, subtitle) = when {
+            healthy -> Triple(green, "M-Aigent 运行中", "服务已就绪，点「进入工作台」。")
+            busy -> Triple(amber, "正在处理…", "启动 / 停止 / 重启进行中，看下方启动日志。")
+            pulling -> Triple(amber, "正在拉取构建…", "拉取源码、装依赖、构建前端，看下方日志。")
+            downloading -> Triple(amber, "正在下载组件…", "下载完成后点「启动 M-Aigent」。")
+            desired && ready -> Triple(amber, "正在拉起服务…", "看门狗守护中，崩了自动拉回。")
+            desired -> Triple(amber, "已请求启动", "运行组件或服务代码未就绪，先下载组件并拉取构建。")
+            else -> Triple(secondary, "M-Aigent 未运行", "随时开始你的下一项任务。")
+        }
+        statusDot.setTextColor(dotColor)
+        statusText.text = title
+        statusSubText.text = subtitle
+        addressText.text = addressLines()
+        // One main button, DSHA-style: 启动 before the service is up,
+        // 进入工作台 once healthy (no separate 进入对话 button).
+        startButton.isEnabled = !busy && !downloading && !pulling
+        startButton.text = if (healthy) "▶  进入工作台" else "▶  启动 M-Aigent"
+        startButton.alpha = if (startButton.isEnabled) 1f else 0.55f
+        stopButton.isEnabled = !busy && (desired || healthy)
+        restartButton.isEnabled = !busy && ready && !downloading && !pulling
+
+        val lines = Components.specs.map { spec ->
+            val state = if (spec.check(this)) "已下载" else "未下载"
+            "· ${spec.title}（${spec.approxSize}${if (spec.required) "" else "，可选"}）$state"
+        }
+        componentText.text = lines.joinToString("\n") +
+            "\n下载源：${Components.baseUrl(this)}"
+        downloadButton.visibility =
+            if (Components.specs.all { it.check(this) }) View.GONE else View.VISIBLE
+        val pulled = SourcePull.pulledVersion(this)
+        sourceText.text = buildString {
+            append("拉取源：${SourcePull.sourceDescription(this@MainActivity)}\n")
+            when {
+                SourcePull.isLegacyActive(this@MainActivity) ->
+                    append("当前：旧版服务包 ${pulled ?: ""}（拉取一次后切换到拉取构建）")
+                pulled != null -> append("当前版本：$pulled")
+                else -> append("尚未拉取服务代码")
+            }
+            if (!SourcePull.sourceReady(this@MainActivity)) {
+                append("\n服务代码未就绪，点「拉取并构建」。")
+            }
+        }
+        pullButton.isEnabled = !pulling && !downloading && !busy
+        pullButton.text = if (pulled == null && !SourcePull.isLegacyActive(this)) {
+            "拉取并构建"
+        } else {
+            "更新（重新拉取构建）"
+        }
+        refreshLogTail()
+    }
+
+    private fun refreshLogTail() {
+        if (!::logText.isInitialized) return
+        val tail = Components.logTail(this, 60000)
+        if (tail == lastLogText) return
+        lastLogText = tail
+        // Replacing the text resets the scroll offset; when the user
+        // has scrolled up to read history, restore their position
+        // (shifted by however much the content grew above them is
+        // unknowable cheaply — same offset is close enough since new
+        // lines append at the bottom).
+        val keepY = if (logFollow) -1 else logScroll.scrollY
+        logText.text = if (tail.isBlank() || tail == "(暂无日志)") "还没有日志。点「启动 M-Aigent」后这里实时滚动。" else tail
+        if (logFollow) scrollLogToBottom()
+        else if (keepY > 0) logScroll.post {
+            logProgrammaticScroll = true
+            logScroll.scrollTo(0, keepY)
+            logProgrammaticScroll = false
+        }
+    }
+
+    private fun toast(message: String) =
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    private fun startServiceManually() {
+        if (!Components.requiredReady(this)) {
+            toast(if (!Components.runtimeReady(this)) "先下载运行组件" else "先拉取并构建服务代码")
+            return
+        }
+        busy = true
+        refreshHome()
+        logFollow = true
+        io.execute {
+            Components.markLogSession(this)
+            BootLog.append(this, "手动启动：检查运行组件与服务代码…")
+            BootLog.append(this, "就绪（Node + 服务代码 ${SourcePull.pulledVersion(this) ?: ""}${if (Components.magpieFile(this).isFile) " + Magpie" else ""}），拉起宿主与 Node 服务…")
+            Prefs.setServiceDesired(this, true)
+            startHostService()
+            startNodeService()
+            BootLog.append(this, "等待健康检查通过（${Prefs.serviceUrl(this)}/api/health）…")
+            waitHealthy()
+            BootLog.append(this, if (healthy) "启动完成，服务已就绪。" else "等待超时，服务还没起来，看上方日志定位。")
+            busy = false
+            runOnUiThread {
+                refreshHome()
+                if (!healthy) toast("服务还没起来，看下方启动日志")
+            }
+        }
+    }
+
+    private fun stopServiceManually() {
+        busy = true
+        refreshHome()
+        io.execute {
+            BootLog.append(this, "手动停止服务…")
+            Prefs.setServiceDesired(this, false)
+            stopService(Intent(this, NodeService::class.java))
+            healthy = false
+            Thread.sleep(600)
+            BootLog.append(this, "服务已停止，看门狗不再拉起。")
+            busy = false
+            runOnUiThread { refreshHome() }
+        }
+    }
+
+    private fun restartServiceManually() {
+        if (!Components.requiredReady(this)) {
+            toast(if (!Components.runtimeReady(this)) "先下载运行组件" else "先拉取并构建服务代码")
+            return
+        }
+        busy = true
+        refreshHome()
+        logFollow = true
+        io.execute {
+            BootLog.append(this, "手动重启：先停止旧服务…")
+            Prefs.setServiceDesired(this, false)
+            stopService(Intent(this, NodeService::class.java))
+            healthy = false
+            Thread.sleep(1200)
+            Components.markLogSession(this)
+            BootLog.append(this, "重启：拉起宿主与 Node 服务…")
+            Prefs.setServiceDesired(this, true)
+            startHostService()
+            startNodeService()
+            BootLog.append(this, "等待健康检查通过…")
+            waitHealthy()
+            BootLog.append(this, if (healthy) "重启完成，服务已就绪。" else "重启等待超时，看上方日志定位。")
+            busy = false
+            runOnUiThread {
+                refreshHome()
+                if (!healthy) toast("服务还没起来，看下方启动日志")
+            }
+        }
+    }
+
+    /** Poll until healthy or ~90s; updates `healthy`. IO thread only. */
+    private fun waitHealthy() {
+        val url = Prefs.serviceUrl(this)
+        for (attempt in 0 until 90) {
+            if (ServiceProbe.isHealthy(url)) {
+                healthy = true
+                runOnUiThread { refreshHome() }
+                return
+            }
+            if (!Prefs.serviceDesired(this)) return
+            Thread.sleep(1000)
+        }
+        healthy = ServiceProbe.isHealthy(url)
+    }
+
+    /**
+     * Update = re-pull + rebuild + restart. Pull/build happen in
+     * staging; the live tree is only swapped after a successful
+     * build, with the service stopped, then relaunched if it was
+     * running (or desired) before.
+     */
+    private fun pullAndBuild() {
+        if (pulling || downloading) return
+        if (!Components.runtimeReady(this)) {
+            toast("先下载运行组件（Node 运行时）")
+            return
+        }
+        pulling = true
+        logFollow = true
+        refreshHome()
+        io.execute {
+            val wasDesired = Prefs.serviceDesired(this)
+            try {
+                Components.markLogSession(this, "拉取构建")
+                BootLog.append(this, "开始拉取服务代码…")
+                val staging = SourcePull.pullToStaging(this) { done, total ->
+                    runOnUiThread {
+                        statusText.text = "正在拉取源码：${done / 1048576} MB" +
+                            if (total > 0) " / ${total / 1048576} MB" else ""
+                    }
+                }
+                if (SourcePull.needsBuild(staging)) {
+                    BootLog.append(this, "拉取包未含 dist/运行依赖，内嵌 Node 构建（装依赖 + vite build）…")
+                    runBuildAndWait(staging)
+                } else {
+                    BootLog.append(this, "拉取包已含 dist 与运行依赖，跳过构建。")
+                }
+                check(SourcePull.needsBuild(staging).not()) {
+                    "构建后仍缺 dist 或运行依赖，看上方日志"
+                }
+                if (wasDesired || healthy) {
+                    BootLog.append(this, "切换新源码前先停止旧服务…")
+                    Prefs.setServiceDesired(this, false)
+                    stopService(Intent(this, NodeService::class.java))
+                    healthy = false
+                    Thread.sleep(1200)
+                }
+                SourcePull.promote(this)
+                if (wasDesired) {
+                    BootLog.append(this, "用新源码重新拉起服务…")
+                    Prefs.setServiceDesired(this, true)
+                    startHostService()
+                    startNodeService()
+                    waitHealthy()
+                    BootLog.append(this, if (healthy) "更新完成，服务已就绪。" else "更新完成，但服务还没起来，看上方日志。")
+                } else {
+                    BootLog.append(this, "拉取构建完成，点「启动 M-Aigent」。")
+                }
+                runOnUiThread {
+                    pulling = false
+                    refreshHome()
+                    toast(if (healthy || !wasDesired) "拉取构建完成" else "服务还没起来，看日志")
+                }
+            } catch (error: Exception) {
+                BootLog.append(this, "拉取构建失败：${error.message}（旧源码未动）")
+                if (wasDesired && !healthy) {
+                    // Restore the previous tree's service.
+                    Prefs.setServiceDesired(this, true)
+                    startHostService()
+                    startNodeService()
+                }
+                runOnUiThread {
+                    pulling = false
+                    refreshHome()
+                    toast("拉取构建失败：${error.message}")
+                }
+            }
+        }
+    }
+
+    /** Start :build process running android-build.mjs; poll result. IO thread. */
+    private fun runBuildAndWait(staging: java.io.File) {
+        val script = java.io.File(staging, "scripts/android-build.mjs")
+        check(script.isFile) {
+            "拉取的源码里没有 scripts/android-build.mjs（版本太旧），无法在设备上构建"
+        }
+        val result = BuildService.resultFile(this)
+        result.delete()
+        val intent = Intent(this, BuildService::class.java)
+            .putExtra(BuildService.EXTRA_SCRIPT, script.absolutePath)
+            .putExtra(BuildService.EXTRA_WORK_DIR, staging.absolutePath)
+        if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+        else startService(intent)
+        val deadline = System.currentTimeMillis() + 20 * 60 * 1000L
+        while (System.currentTimeMillis() < deadline) {
+            if (result.isFile) {
+                val code = result.readText().trim().toIntOrNull() ?: 1
+                check(code == 0) { "构建失败（退出码 $code），看上方日志" }
+                return
+            }
+            Thread.sleep(1000)
+        }
+        error("构建超时（20 分钟），看上方日志")
+    }
+
+    private fun downloadComponents() {
+        if (downloading) return
+        downloading = true
+        downloadButton.isEnabled = false
+        progressBar.visibility = View.VISIBLE
+        progressBar.progress = 0
+        refreshHome()
+        io.execute {
+            try {
+                BootLog.append(this, "开始下载运行组件…")
+                val base = Components.baseUrl(this)
+                BootLog.append(this, "下载源：$base")
+                val manifest = Components.fetchManifest(base)
+                for (spec in Components.specs) {
+                    if (spec.check(this)) continue
+                    try {
+                        Components.download(this, spec, base, manifest) { done, total ->
+                            runOnUiThread {
+                                statusText.text = "正在下载 ${spec.title}：" +
+                                    "${done / 1048576} MB" +
+                                    if (total > 0) " / ${total / 1048576} MB" else ""
+                                if (total > 0) {
+                                    progressBar.progress = (done * 100 / total).toInt()
+                                }
+                            }
+                        }
+                    } catch (error: Exception) {
+                        if (spec.required) throw error
+                        runOnUiThread {
+                            toast("${spec.title} 下载失败（可选，已跳过）")
+                        }
+                    }
+                }
+                BootLog.append(this, "运行组件下载完成，点「启动 M-Aigent」。")
+                runOnUiThread {
+                    downloading = false
+                    downloadButton.isEnabled = true
+                    progressBar.visibility = View.GONE
+                    refreshHome()
+                    toast("组件下载完成，点「启动 M-Aigent」")
+                }
+            } catch (error: Exception) {
+                BootLog.append(this, "组件下载失败：${error.message}")
+                runOnUiThread {
+                    downloading = false
+                    downloadButton.isEnabled = true
+                    downloadButton.text = "重试下载"
+                    progressBar.visibility = View.GONE
+                    refreshHome()
+                    toast("下载失败：${error.message}")
+                }
+            }
+        }
+    }
+
+    // ---------- 能力：顶栏 tab 分 设备 / 工具 ----------
+    private fun buildCapabilityPage(): LinearLayout {
+        val page = pageContent("能力")
+
+        val tabBar = LinearLayout(this)
+        tabBar.orientation = LinearLayout.HORIZONTAL
+        tabBar.background = rounded(inset, 14)
+        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4))
+        val deviceSection = buildDeviceSection()
+        val toolsSection = buildToolsSection()
+        toolsSection.visibility = View.GONE
+        val tabs = listOf("设备", "工具").map { title ->
+            label(title, 15f, secondary, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, dp(10))
+            }
+        }
+        fun selectTab(index: Int) {
+            deviceSection.visibility = if (index == 0) View.VISIBLE else View.GONE
+            toolsSection.visibility = if (index == 1) View.VISIBLE else View.GONE
+            tabs.forEachIndexed { i, tab ->
+                tab.setTextColor(if (i == index) purple else secondary)
+                tab.background = if (i == index) rounded(surface, 11) else null
+            }
+        }
+        tabs.forEachIndexed { index, tab ->
+            tab.setOnClickListener { selectTab(index) }
+            tabBar.addView(tab, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        page.addView(tabBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(16) })
+        page.addView(deviceSection)
+        page.addView(toolsSection)
+        selectTab(0)
+        return page
+    }
+
+    // ---------- 能力·设备：设备互联（占位） ----------
+    private fun buildDeviceSection(): LinearLayout {
+        val page = LinearLayout(this)
+        page.orientation = LinearLayout.VERTICAL
+
+        val local = card()
+        local.addView(label("本机", 16f, textColor, bold = true))
+        local.addView(label(
+            "${Build.MANUFACTURER} ${Build.MODEL}\n" +
+                "Android ${Build.VERSION.RELEASE}（SDK ${Build.VERSION.SDK_INT}）\n" +
+                "宿主版本 ${Components.APP_VERSION} · 组件 ${Components.VERSION}\n" +
+                "服务地址 ${Prefs.serviceUrl(this)}\n" +
+                "自有桥 http://127.0.0.1:3190",
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        page.addView(local, cardParams(18))
+
+        val link = card()
+        link.addView(label("设备互联", 16f, textColor, bold = true))
+        link.addView(label(
+            "暂未接入。后续在这里添加电脑 / 服务器等设备，M-Aigent 主体驻留本机，" +
+                "其他设备作为工具端互联。",
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        val add = ghostButton("添加设备（待接入）") { toast("设备互联后续版本接入") }
+        add.isEnabled = false
+        add.alpha = 0.45f
+        link.addView(add, buttonParams(12))
+        page.addView(link, cardParams())
+        return page
+    }
+
+    // ---------- 能力·工具：自有桥能力开关 ----------
+    private fun buildToolsSection(): LinearLayout {
+        val page = LinearLayout(this)
+        page.orientation = LinearLayout.VERTICAL
+        page.addView(label(
+            "自有桥能力开关，关闭后桥 health 不再声明、invoke 直接拒绝。",
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+
+        val listCard = card()
+        for ((index, spec) in Capabilities.all.withIndex()) {
+            if (index > 0) {
+                val divider = View(this)
+                divider.setBackgroundColor(inset)
+                listCard.addView(divider, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
+                ).apply { topMargin = dp(12); bottomMargin = dp(12) })
+            }
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            val texts = LinearLayout(this)
+            texts.orientation = LinearLayout.VERTICAL
+            texts.addView(label(
+                spec.title + if (spec.pending) "（待授权）" else "",
+                15f, textColor, bold = true,
+            ))
+            texts.addView(label("${spec.id}\n${spec.description}", 12f, secondary)
+                .apply { setPadding(0, dp(2), 0, 0) })
+            row.addView(texts, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val toggle = Switch(this)
+            toggle.isChecked = Prefs.capabilityEnabled(this, spec.id)
+            toggle.setOnCheckedChangeListener { _, checked ->
+                Prefs.setCapabilityEnabled(this, spec.id, checked)
+            }
+            row.addView(toggle)
+            listCard.addView(row)
+        }
+        page.addView(listCard, cardParams(16))
+        return page
+    }
+
+    // ---------- 设置：权限与 App 设置 ----------
+    private fun permissionRow(
+        parent: LinearLayout,
+        title: String,
+        description: String,
+        granted: () -> Boolean,
+        actionLabel: String,
+        action: () -> Unit,
+        first: Boolean = false,
+    ) {
+        if (!first) {
+            val divider = View(this)
+            divider.setBackgroundColor(inset)
+            parent.addView(divider, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
+            ).apply { topMargin = dp(12); bottomMargin = dp(12) })
+        }
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        val texts = LinearLayout(this)
+        texts.orientation = LinearLayout.VERTICAL
+        texts.addView(label(title, 15f, textColor, bold = true))
+        texts.addView(label(description, 12f, secondary)
+            .apply { setPadding(0, dp(2), 0, 0) })
+        val state = label("", 12f, secondary, bold = true)
+        state.setPadding(0, dp(4), 0, 0)
+        texts.addView(state)
+        permissionStates += state to granted
+        row.addView(texts, LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val button = ghostButton(actionLabel) { action() }
+        row.addView(button, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+        ).apply { leftMargin = dp(12) })
+        parent.addView(row)
+    }
+
+    private fun refreshPermissionStates() {
+        for ((view, granted) in permissionStates) {
+            val ok = try { granted() } catch (_: Exception) { false }
+            view.text = if (ok) "已授权" else "未授权"
+            view.setTextColor(if (ok) green else amber)
+        }
+    }
+
+    private fun openSettings(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            toast("打不开系统设置页")
+        }
+    }
+
+    // ---------- 终端：调试 shell（不替代服务路线，只看输出） ----------
+    private fun buildTerminalPage(): LinearLayout {
+        val page = pageContent("终端")
+        page.addView(label(
+            "在本机 App 私有目录执行 shell 命令看输出，排查服务/Magpie 用。" +
+                "不是完整终端（无交互式程序），每条命令独立运行，60 秒超时。",
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+
+        val output = label("", 12f, Color.parseColor("#d8d5e8")).apply {
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val outputScroll = ScrollView(this).apply {
+            background = rounded(Color.parseColor("#141318"), 14)
+            addView(output, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        page.addView(outputScroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(340)).apply { topMargin = dp(14) })
+
+        val command = input("输入命令，如 ls -la", "")
+        page.addView(command, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(12) })
+
+        fun appendOutput(text: String) {
+            runOnUiThread {
+                output.text = (output.text.toString() + text).takeLast(60000)
+                outputScroll.post { outputScroll.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+        fun runCommand(cmd: String) {
+            if (cmd.isBlank()) return
+            appendOutput("\n$ $cmd\n")
+            io.execute {
+                try {
+                    val process = ProcessBuilder("/system/bin/sh", "-c", cmd)
+                        .directory(filesDir)
+                        .redirectErrorStream(true)
+                        .apply {
+                            environment()["HOME"] = filesDir.absolutePath
+                            environment()["TMPDIR"] = cacheDir.absolutePath
+                            environment()["PATH"] = "/system/bin"
+                        }
+                        .start()
+                    val reader = Thread {
+                        process.inputStream.bufferedReader().forEachLine { appendOutput(it + "\n") }
+                    }
+                    reader.start()
+                    if (!process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) {
+                        process.destroyForcibly()
+                        appendOutput("[超时 60s 已终止]\n")
+                    } else {
+                        appendOutput("[退出码 ${process.exitValue()}]\n")
+                    }
+                    reader.join(2000)
+                } catch (error: Exception) {
+                    appendOutput("[执行失败：${error.message}]\n")
+                }
+            }
+        }
+
+        val run = primaryButton("执行") { runCommand(command.text.toString()) }
+        page.addView(run, buttonParams(12))
+        val quick = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val diag = ghostButton("诊断 Magpie") {
+            runCommand(
+                "ls -l components/magpie/; /system/bin/linker64 " +
+                    "\$HOME/components/magpie/magpie --help 2>&1 | head -5; " +
+                    "ls -la workspace data 2>&1 | head -20",
+            )
+        }
+        val clear = ghostButton("清空") { output.text = "" }
+        quick.addView(diag, buttonParams(12, 1f))
+        quick.addView(clear, buttonParams(12, 1f).apply { leftMargin = dp(10) })
+        page.addView(quick, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        return page
+    }
+
+    private fun selectPullType(type: String) {
+        pullTypeSelection = type
+        refreshPullTypeButtons()
+    }
+
+    private fun refreshPullTypeButtons() {
+        if (!::pullTypeGit.isInitialized) return
+        val gitSelected = pullTypeSelection != "server"
+        pullTypeGit.background = rounded(if (gitSelected) purple else inset, 12)
+        pullTypeGit.setTextColor(if (gitSelected) Color.WHITE else purple)
+        pullTypeServer.background = rounded(if (gitSelected) inset else purple, 12)
+        pullTypeServer.setTextColor(if (gitSelected) purple else Color.WHITE)
+    }
+
+    private fun buildSettingsPage(): LinearLayout {
+        val page = pageContent("设置")
+
+        val permCard = card()
+        permCard.addView(label("系统权限", 16f, textColor, bold = true))
+        permissionRow(
+            permCard, "通知", "前台服务保活与 host.notify 通知",
+            granted = {
+                Build.VERSION.SDK_INT < 33 ||
+                    checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
+            actionLabel = "去授权",
+            action = {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestPermissions(
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+                } else {
+                    openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                }
+            },
+            first = true,
+        )
+        permissionRow(
+            permCard, "无障碍", "界面结构 / 点击 / 输入等 host.ui 能力",
+            granted = {
+                val enabled = Settings.Secure.getString(
+                    contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                ) ?: ""
+                enabled.contains(packageName)
+            },
+            actionLabel = "去开启",
+            action = { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+        )
+        permissionRow(
+            permCard, "录屏", "截屏能力；系统每次使用时单独申请，无常驻授权",
+            granted = { false },
+            actionLabel = "试申请",
+            action = {
+                try {
+                    val manager = getSystemService(MediaProjectionManager::class.java)
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(manager.createScreenCaptureIntent(), 43)
+                } catch (_: Exception) {
+                    toast("录屏申请打不开")
+                }
+            },
+        )
+        permissionRow(
+            permCard, "悬浮窗", "悬浮显示与后台弹窗",
+            granted = { Settings.canDrawOverlays(this) },
+            actionLabel = "去开启",
+            action = {
+                openSettings(Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName"),
+                ))
+            },
+        )
+        permissionRow(
+            permCard, "忽略电池优化", "防止系统杀掉服务进程",
+            granted = {
+                getSystemService(PowerManager::class.java)
+                    .isIgnoringBatteryOptimizations(packageName)
+            },
+            actionLabel = "去开启",
+            action = {
+                openSettings(Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"),
+                ))
+            },
+        )
+        permissionRow(
+            permCard, "应用详情", "系统应用信息与全部权限",
+            granted = { true },
+            actionLabel = "打开",
+            action = {
+                openSettings(Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ))
+            },
+        )
+        page.addView(permCard, cardParams(18))
+
+        val appCard = card()
+        appCard.addView(label("App 设置", 16f, textColor, bold = true))
+        appCard.addView(label("服务地址", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        serviceUrlInput = input("http://127.0.0.1:4173", Prefs.serviceUrl(this))
+        appCard.addView(serviceUrlInput)
+        appCard.addView(label("服务代码拉取源", 13f, secondary)
+            .apply { setPadding(0, dp(16), 0, dp(6)) })
+        pullTypeSelection = Prefs.pullSourceType(this)
+        val pullTypeRow = LinearLayout(this)
+        pullTypeRow.orientation = LinearLayout.HORIZONTAL
+        pullTypeGit = ghostButton("git 仓库") { selectPullType("git") }
+        pullTypeServer = ghostButton("自有服务器") { selectPullType("server") }
+        pullTypeRow.addView(pullTypeGit, buttonParams(0, 1f).apply { rightMargin = dp(6) })
+        pullTypeRow.addView(pullTypeServer, buttonParams(0, 1f).apply { leftMargin = dp(6) })
+        appCard.addView(pullTypeRow)
+        appCard.addView(label("git 仓库地址（留空用默认仓库；也可直接填归档 URL）", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        pullGitUrlInput = input(SourcePull.DEFAULT_GIT_URL, Prefs.pullGitUrl(this))
+        appCard.addView(pullGitUrlInput)
+        appCard.addView(label("git 分支/引用", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        pullGitRefInput = input(SourcePull.DEFAULT_GIT_REF, Prefs.pullGitRef(this))
+        appCard.addView(pullGitRefInput)
+        appCard.addView(label("自有服务器地址（归档 URL，或基址 + /${SourcePull.SERVER_ARCHIVE_NAME}）", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        pullServerUrlInput = input("https://example.com/maigent/", Prefs.pullServerUrl(this))
+        appCard.addView(pullServerUrlInput)
+        refreshPullTypeButtons()
+        appCard.addView(label("组件下载源（Node/Magpie，留空用默认 Release）", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        downloadUrlInput = input(Components.DEFAULT_BASE_URL, Prefs.downloadBaseUrl(this))
+        appCard.addView(downloadUrlInput)
+        appCard.addView(label("自有桥 token（留空不校验）", 13f, secondary)
+            .apply { setPadding(0, dp(12), 0, dp(6)) })
+        bridgeTokenInput = input("桥 token", Prefs.bridgeToken(this), password = true)
+        appCard.addView(bridgeTokenInput)
+        val save = primaryButton("保存设置") {
+            Prefs.setServiceUrl(this, serviceUrlInput.text.toString())
+            Prefs.setPullSourceType(this, pullTypeSelection)
+            Prefs.setPullGitUrl(this, pullGitUrlInput.text.toString())
+            Prefs.setPullGitRef(this, pullGitRefInput.text.toString())
+            Prefs.setPullServerUrl(this, pullServerUrlInput.text.toString())
+            Prefs.setDownloadBaseUrl(this, downloadUrlInput.text.toString())
+            Prefs.setBridgeToken(this, bridgeTokenInput.text.toString())
+            healthy = false
+            toast("已保存")
+            refreshHome()
+        }
+        appCard.addView(save, buttonParams(16))
+        page.addView(appCard, cardParams())
+
+        val about = card()
+        about.addView(label("关于", 16f, textColor, bold = true))
+        about.addView(label(
+            "M·Aigent 宿主 ${Components.APP_VERSION}\n" +
+                "运行组件 ${Components.VERSION}（Node/Magpie，默认 GitHub Release）\n" +
+                "服务代码拉取构建（git / 自有服务器，设置页可切）\n" +
+                "对话页无宿主顶栏，按系统返回键回宿主。",
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        page.addView(about, cardParams())
+        return page
+    }
+
+    // ---------- 对话 WebView ----------
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebContainer(): LinearLayout {
+        val container = LinearLayout(this)
+        container.orientation = LinearLayout.VERTICAL
+        container.setBackgroundColor(bg)
+
+        // No host top bar over the conversation (user circled it for
+        // removal): the web UI owns the full screen, system back
+        // returns to the host shell.
 
         webView = WebView(this)
         webView.setBackgroundColor(bg)
@@ -71,19 +1322,17 @@ class MainActivity : Activity() {
             allowFileAccess = false
             allowContentAccess = true
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString M-Aigent-Host/0.2.4.1"
+            userAgentString = "$userAgentString M-Aigent-Host/${Components.APP_VERSION}"
         }
         webView.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView?, url: String?) {
-                pageLoaded = true
-                statusPage.visibility = View.GONE
-                webView.visibility = View.VISIBLE
-            }
-
             override fun onReceivedError(
                 view: WebView?, request: WebResourceRequest?, error: WebResourceError?,
             ) {
-                if (request?.isForMainFrame == true) connect()
+                if (request?.isForMainFrame == true) {
+                    healthy = false
+                    closeWeb()
+                    toast("对话页加载失败，服务可能已停止")
+                }
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -105,271 +1354,180 @@ class MainActivity : Activity() {
                 }
             }
         }
-        root.addView(webView, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-
-        statusPage = buildStatusPage()
-        root.addView(statusPage, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        setContentView(root)
-
-        startHostService()
-        connect()
+        container.addView(webView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return container
     }
 
-    private fun buildStatusPage(): LinearLayout {
-        val density = resources.displayMetrics.density
-        fun dp(v: Int) = (v * density).toInt()
-        val page = LinearLayout(this)
-        page.orientation = LinearLayout.VERTICAL
-        page.gravity = Gravity.CENTER
-        page.setBackgroundColor(bg)
-        page.setPadding(dp(24), dp(24), dp(24), dp(24))
-
-        val card = LinearLayout(this)
-        card.orientation = LinearLayout.VERTICAL
-        val cardBg = android.graphics.drawable.GradientDrawable()
-        cardBg.cornerRadius = dp(16).toFloat()
-        cardBg.setColor(surface)
-        card.background = cardBg
-        card.setPadding(dp(24), dp(24), dp(24), dp(24))
-        card.elevation = dp(2).toFloat()
-
-        val title = TextView(this)
-        title.text = "M·Aigent"
-        title.textSize = 22f
-        title.setTextColor(textColor)
-        title.typeface = android.graphics.Typeface.DEFAULT_BOLD
-        card.addView(title)
-
-        statusText = TextView(this)
-        statusText.text = "正在连接本机服务…"
-        statusText.textSize = 14f
-        statusText.setTextColor(secondary)
-        val statusParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        statusParams.topMargin = dp(8)
-        card.addView(statusText, statusParams)
-
-        urlInput = EditText(this)
-        urlInput.setText(Prefs.serviceUrl(this))
-        urlInput.hint = "http://127.0.0.1:4173"
-        urlInput.textSize = 14f
-        urlInput.setTextColor(textColor)
-        urlInput.setHintTextColor(secondary)
-        val inputBg = android.graphics.drawable.GradientDrawable()
-        inputBg.cornerRadius = dp(12).toFloat()
-        inputBg.setColor(if (dark) Color.parseColor("#282830") else Color.parseColor("#f5f5f9"))
-        urlInput.background = inputBg
-        urlInput.setPadding(dp(14), dp(12), dp(14), dp(12))
-        val inputParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        inputParams.topMargin = dp(16)
-        card.addView(urlInput, inputParams)
-
-        componentText = TextView(this)
-        componentText.textSize = 13f
-        componentText.setTextColor(secondary)
-        val compParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        compParams.topMargin = dp(16)
-        card.addView(componentText, compParams)
-
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        progressBar.max = 100
-        progressBar.visibility = View.GONE
-        val progParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        progParams.topMargin = dp(8)
-        card.addView(progressBar, progParams)
-
-        downloadButton = Button(this)
-        downloadButton.text = "下载运行组件"
-        downloadButton.textSize = 15f
-        downloadButton.setTextColor(Color.WHITE)
-        downloadButton.isAllCaps = false
-        val dlBg = android.graphics.drawable.GradientDrawable()
-        dlBg.cornerRadius = dp(12).toFloat()
-        dlBg.setColor(purple)
-        downloadButton.background = dlBg
-        val dlParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
-        dlParams.topMargin = dp(12)
-        downloadButton.setOnClickListener { downloadComponents() }
-        card.addView(downloadButton, dlParams)
-
-        val retry = Button(this)
-        retry.text = "重试连接"
-        retry.textSize = 15f
-        retry.setTextColor(Color.WHITE)
-        retry.isAllCaps = false
-        val btnBg = android.graphics.drawable.GradientDrawable()
-        btnBg.cornerRadius = dp(12).toFloat()
-        btnBg.setColor(purple)
-        retry.background = btnBg
-        val btnParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
-        btnParams.topMargin = dp(12)
-        retry.setOnClickListener {
-            Prefs.setServiceUrl(this, urlInput.text.toString())
-            connect()
-        }
-        card.addView(retry, btnParams)
-
-        page.addView(card, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        return page
-    }
-
-    private fun showStatus(message: String) {
-        runOnUiThread {
-            pageLoaded = false
-            statusText.text = message
-            statusPage.visibility = View.VISIBLE
-            webView.visibility = View.INVISIBLE
-        }
-    }
-
-    @Volatile private var connecting = false
-
-    private fun refreshComponentText() {
-        val lines = Components.specs.map { spec ->
-            val state = if (spec.check(this)) "已下载" else "未下载"
-            "· ${spec.title}（${spec.approxSize}${if (spec.required) "" else "，可选"}）$state"
-        }
-        componentText.text = "首次使用需下载运行组件到 App 私有目录：\n" +
-            lines.joinToString("\n") +
-            "\n下载源：${Components.baseUrl(this)}"
-        downloadButton.visibility =
-            if (Components.specs.all { it.check(this) }) View.GONE else View.VISIBLE
-    }
-
-    @Volatile private var downloading = false
-
-    private fun downloadComponents() {
-        if (downloading) return
-        downloading = true
-        downloadButton.isEnabled = false
-        progressBar.visibility = View.VISIBLE
-        progressBar.progress = 0
-        io.execute {
-            try {
-                val base = Components.baseUrl(this)
-                val manifest = Components.fetchManifest(base)
-                for (spec in Components.specs) {
-                    if (spec.check(this)) continue
-                    try {
-                        Components.download(this, spec, base, manifest) { done, total ->
-                            runOnUiThread {
-                                statusText.text = "正在下载 ${spec.title}：" +
-                                    "${done / 1048576} MB" +
-                                    if (total > 0) " / ${total / 1048576} MB" else ""
-                                if (total > 0) {
-                                    progressBar.progress = (done * 100 / total).toInt()
-                                }
-                            }
-                        }
-                    } catch (error: Exception) {
-                        if (spec.required) throw error
-                        runOnUiThread {
-                            statusText.text = "${spec.title} 下载失败（可选，已跳过）：${error.message}"
-                        }
-                    }
-                }
-                runOnUiThread {
-                    downloading = false
-                    downloadButton.isEnabled = true
-                    progressBar.visibility = View.GONE
-                    refreshComponentText()
-                    statusText.text = "组件下载完成，正在拉起服务…"
-                    connect()
-                }
-            } catch (error: Exception) {
-                runOnUiThread {
-                    downloading = false
-                    downloadButton.isEnabled = true
-                    downloadButton.text = "重试下载"
-                    progressBar.visibility = View.GONE
-                    refreshComponentText()
-                    statusText.text = "下载失败：${error.message}。检查网络后点重试下载。"
-                }
-            }
-        }
-    }
-
-    private fun connect() {
-        if (connecting) return
-        if (!Components.requiredReady(this)) {
-            showStatus("先下载运行组件，下载完自动拉起服务。")
-            refreshComponentText()
+    private fun openWeb() {
+        if (!healthy) {
+            toast("服务还没起来，先启动服务")
             return
         }
-        connecting = true
-        val url = Prefs.serviceUrl(this)
-        showStatus("正在拉起 Node 服务…")
-        startNodeService()
-        io.execute {
-            // Poll until the embedded server answers; watchdog keeps
-            // restarting it meanwhile. First unpack can take a while.
-            var healthy = false
-            for (attempt in 0 until 120) {
-                if (ServiceProbe.isHealthy(url)) { healthy = true; break }
-                Thread.sleep(1000)
-            }
-            connecting = false
-            runOnUiThread {
-                if (healthy) {
-                    webView.loadUrl(url)
-                } else {
-                    showStatus("服务还没起来（$url）。看 files/logs/node-server.log 排查，或点重试连接。")
-                }
-            }
-        }
+        shell.visibility = View.GONE
+        webContainer.visibility = View.VISIBLE
+        webView.loadUrl(Prefs.serviceUrl(this))
+    }
+
+    private fun closeWeb() {
+        webContainer.visibility = View.GONE
+        shell.visibility = View.VISIBLE
+        refreshHome()
     }
 
     private fun startNodeService() {
         val intent = Intent(this, NodeService::class.java)
         try {
-            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
         } catch (_: Exception) {
         }
     }
 
     private fun startHostService() {
+        // Bridge + watchdog only; Node starts manually from 首页.
         val intent = Intent(this, HostService::class.java)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
+        } catch (_: Exception) {
         }
+    }
+
+    /**
+     * Full-screen immersive: hide the system status bar and
+     * navigation bar in both the host shell and the WebView;
+     * an edge swipe reveals them transiently over the content.
+     */
+    private fun applyImmersive() {
+        // Best-effort only: immersive must never crash the app.
+        // Deferred to decorView.post so the window is attached.
+        try {
+            window.decorView.post {
+                try {
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        val attrs = window.attributes
+                        attrs.layoutInDisplayCutoutMode =
+                            android.view.WindowManager.LayoutParams
+                                .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = attrs
+                    }
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        window.setDecorFitsSystemWindows(false)
+                        window.insetsController?.let { controller ->
+                            controller.hide(
+                                WindowInsets.Type.statusBars() or
+                                    WindowInsets.Type.navigationBars())
+                            controller.systemBarsBehavior =
+                                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        window.decorView.systemUiVisibility =
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                            View.SYSTEM_UI_FLAG_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                            View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    }
+                } catch (t: Throwable) {
+                    try {
+                        BootLog.append(this, "沉浸模式失败（已忽略）：${t.message}")
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersive()
+        // Returning from system settings / permission dialogs:
+        // re-read every permission state so 设置 reflects grants
+        // immediately, whichever page is showing.
+        try { refreshPermissionStates() } catch (_: Throwable) {}
+        if (currentPage == 0) try { refreshHome() } catch (_: Throwable) {}
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Some OEM permission pages return via a translucent overlay
+        // without a full pause/resume cycle; focus regain covers it.
+        if (hasFocus) {
+            // Returning from dialogs/settings can restore the bars.
+            applyImmersive()
+            try { refreshPermissionStates() } catch (_: Throwable) {}
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshPermissionStates()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 42) {
-            val uris = if (resultCode == RESULT_OK && data != null) {
-                val clip = data.clipData
-                if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
-                else data.data?.let { arrayOf(it) }
-            } else null
-            fileCallback?.onReceiveValue(uris)
-            fileCallback = null
+        when (requestCode) {
+            42 -> {
+                val uris = if (resultCode == RESULT_OK && data != null) {
+                    val clip = data.clipData
+                    if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
+                    else data.data?.let { arrayOf(it) }
+                } else null
+                fileCallback?.onReceiveValue(uris)
+                fileCallback = null
+            }
+            44 -> {
+                val uri = if (resultCode == RESULT_OK) data?.data else null
+                if (uri != null) {
+                    io.execute {
+                        val ok = try {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(Components.logTail(this, 200000)
+                                    .toByteArray(Charsets.UTF_8))
+                            }
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                        runOnUiThread { toast(if (ok) "日志已保存" else "日志保存失败") }
+                    }
+                }
+            }
+            43 -> toast(
+                if (resultCode == RESULT_OK) "录屏已授权（本次）" else "录屏未授权",
+            )
         }
+        refreshPermissionStates()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         // Web history first: preview layers push history state, so back
         // closes the preview instead of leaving the app.
-        if (pageLoaded && webView.canGoBack()) webView.goBack()
-        else super.onBackPressed()
+        when {
+            ::webContainer.isInitialized && ::webView.isInitialized &&
+                webContainer.visibility == View.VISIBLE && webView.canGoBack() ->
+                webView.goBack()
+            ::webContainer.isInitialized &&
+                webContainer.visibility == View.VISIBLE -> closeWeb()
+            currentPage != 0 -> showPage(0)
+            else -> super.onBackPressed()
+        }
     }
 
     override fun onDestroy() {
-        webView.destroy()
+        handler.removeCallbacks(pollRunnable)
+        handler.removeCallbacks(logPollRunnable)
+        if (::webView.isInitialized) try { webView.destroy() } catch (_: Throwable) {}
         io.shutdownNow()
         super.onDestroy()
     }

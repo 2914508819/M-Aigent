@@ -14,7 +14,8 @@ object NodeRuntime {
         // Dependencies first so the bridge finds them already loaded.
         for (name in listOf("libc++_shared.so", "libnode.so", "libnodebridge.so")) {
             val lib = File(dir, name)
-            if (lib.isFile) System.load(lib.absolutePath)
+            check(lib.isFile) { "缺少运行库 ${lib.absolutePath}" }
+            System.load(lib.absolutePath)
         }
         loaded = true
     }

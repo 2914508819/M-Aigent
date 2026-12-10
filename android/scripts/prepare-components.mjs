@@ -2,13 +2,17 @@
 // Builds the downloadable runtime components for a GitHub Release:
 //   node-runtime-arm64.zip  (libnode.so + libnodebridge.so + libc++_shared.so)
 //   magpie-arm64.zip        (magpie)
-//   maigent-server.zip      (server bundle, from assets or rebuilt zip)
 //   components.json         ({file: {size, sha256}} for in-app verification)
-// Upload all four to the release tagged v<version>; the APK downloads
+// Upload all three to the release tagged v<version>; the APK downloads
 // from https://github.com/2914508819/M-Aigent/releases/download/v<version>/
 // (configurable in-app via Prefs download_base_url).
+// Since 0.2.5.0 the service code is pulled + built by the APK from a
+// configurable source (git archive or the user's own server), so no
+// server bundle is published here anymore. prepare-native still
+// produces maigent-server.zip, which doubles as a prebuilt source
+// bundle for the own-server pull source (contains dist + deps).
 // Inputs default to the gitignored prepare-native outputs; override with
-// JNILIBS_DIR / SERVER_ZIP / OUT_DIR.
+// JNILIBS_DIR / OUT_DIR.
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,8 +22,6 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const jni = process.env.JNILIBS_DIR ||
   path.join(root, 'android/app/src/main/jniLibs/arm64-v8a');
-const serverZip = process.env.SERVER_ZIP ||
-  path.join(root, 'android/app/src/main/assets/maigent-server.zip');
 const out = process.env.OUT_DIR || path.join(root, 'android/dist-components');
 fs.mkdirSync(out, { recursive: true });
 
@@ -38,11 +40,9 @@ zip(
   path.join(out, 'node-runtime-arm64.zip'),
 );
 zip([[path.join(jni, 'libmagpie.so'), 'magpie']], path.join(out, 'magpie-arm64.zip'));
-if (!fs.existsSync(serverZip)) throw new Error(`missing input: ${serverZip}`);
-fs.copyFileSync(serverZip, path.join(out, 'maigent-server.zip'));
 
 const manifest = {};
-for (const name of ['node-runtime-arm64.zip', 'magpie-arm64.zip', 'maigent-server.zip']) {
+for (const name of ['node-runtime-arm64.zip', 'magpie-arm64.zip']) {
   const file = path.join(out, name);
   const data = fs.readFileSync(file);
   manifest[name] = {

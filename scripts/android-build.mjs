@@ -10,13 +10,13 @@
 //      already present (a prebuilt bundle from the user's server),
 //      skip everything and exit 0.
 //   2. Otherwise resolve the dependency closure from package-lock.json
-//      (production deps + vite + @vitejs/plugin-react), download the
+//      (production deps + esbuild-wasm), download the
 //      locked tarballs from their resolved registry URLs, verify
-//      sha512 integrity, and extract them into node_modules. Native
-//      optional bindings are filtered by os/cpu, so on Android the
-//      *-android-arm64 rolldown/lightningcss bindings are picked.
-//   3. Run `vite build` in-process (no typecheck on device; the
-//      pulled code is expected to have passed CI/desktop checks).
+//      sha512 integrity, and extract them into node_modules.
+//   3. Bundle the frontend with esbuild-wasm in-process (pure
+//      JS/wasm, no native bindings: rolldown/lightningcss .node
+//      addons crash the embedded Android Node with libc++abi
+//      terminating). No typecheck on device.
 //
 // Downloaded tarballs are cached in <parent-of-root>/.deps-cache so
 // repeat pulls only fetch what changed. Env: MAIGENT_DEPS_CACHE,
@@ -72,7 +72,7 @@ function resolveLockPath(name, from) {
 const wanted = new Map(); // lockPath -> entry
 const queue = [];
 for (const name of [...Object.keys(pkg.dependencies || {}),
-  'vite', '@vitejs/plugin-react']) {
+  'esbuild-wasm']) {
   const p = resolveLockPath(name, '');
   if (p) queue.push(p);
   else log(`警告：lock 里找不到 ${name}`);
@@ -215,14 +215,146 @@ for (const [lockPath, entry] of items) {
   }
 }
 
-// ---------- vite build ----------
-log('构建前端（vite build，跳过 typecheck）…');
-const viteEntry = path.join(root, 'node_modules/vite/dist/node/index.js');
-const vite = await import(pathToFileURL(viteEntry).href);
-await vite.build({
-  configFile: path.join(root, 'apps/web/vite.config.ts'),
-  root: path.join(root, 'apps/web'),
-  logLevel: 'warn',
+// ---------- esbuild-wasm build (pure JS/wasm, no native addons) ----------
+log('构建前端（esbuild-wasm，跳过 typecheck）…');
+globalThis.self = globalThis; // browser build expects a worker-ish global
+const esbuild = await import(pathToFileURL(
+  path.join(root, 'node_modules/esbuild-wasm/esm/browser.js')).href);
+await esbuild.initialize({
+  wasmModule: await WebAssembly.compile(fs.readFileSync(
+    path.join(root, 'node_modules/esbuild-wasm/esbuild.wasm'))),
+  worker: false,
 });
+const EXTS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.json', '.css'];
+function tryFile(p) {
+  const cands = [p, ...EXTS.map((e) => p + e),
+    ...EXTS.map((e) => path.join(p, 'index' + e))];
+  for (const c of cands) {
+    try { if (fs.statSync(c).isFile()) return c; } catch { /* next */ }
+  }
+  return null;
+}
+function pickCond(v) {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object') return null;
+  for (const k of ['browser', 'import', 'module', 'default', 'require', 'node']) {
+    if (v[k]) { const r = pickCond(v[k]); if (r) return r; }
+  }
+  return null;
+}
+function pkgEntry(dir, sub) {
+  const pj = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  if (sub) {
+    let t = null;
+    if (pj.exports) {
+      const key = './' + sub;
+      t = pickCond(pj.exports[key]);
+      if (!t) for (const [k, val] of Object.entries(pj.exports)) {
+        if (k.endsWith('/*') && key.startsWith(k.slice(0, -1))) {
+          const s = pickCond(val);
+          if (s) t = s.replace('*', key.slice(k.length - 1));
+        }
+      }
+    }
+    return tryFile(t ? path.join(dir, t) : path.join(dir, sub));
+  }
+  let t = null;
+  if (pj.exports) t = pickCond(pj.exports['.'] || pj.exports);
+  t = t || pj.module || pj.main || 'index.js';
+  return tryFile(path.join(dir, t));
+}
+function resolveBare(spec, fromDir) {
+  const parts = spec.split('/');
+  const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+  const sub = spec.slice(name.length + 1);
+  let dir = fromDir;
+  while (true) {
+    const cand = path.join(dir, 'node_modules', name);
+    if (fs.existsSync(path.join(cand, 'package.json'))) {
+      const r = pkgEntry(cand, sub);
+      if (r) return r;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+const fsPlugin = {
+  name: 'maigent-fs',
+  setup(b) {
+    b.onResolve({ filter: /.*/ }, (a) => {
+      if (a.kind === 'entry-point') return { path: a.path };
+      const from = a.resolveDir || root;
+      let p = null;
+      if (a.path.startsWith('.') || path.isAbsolute(a.path)) {
+        p = tryFile(path.resolve(from, a.path));
+      } else if (a.path.startsWith('#')) {
+        let d = from;
+        while (!fs.existsSync(path.join(d, 'package.json'))
+          && path.dirname(d) !== d) d = path.dirname(d);
+        const pj = JSON.parse(
+          fs.readFileSync(path.join(d, 'package.json'), 'utf8'));
+        const t = pickCond(pj.imports && pj.imports[a.path]);
+        p = t ? tryFile(path.join(d, t)) : null;
+      } else {
+        // bare specifier, or CSS url(fonts/...) relative without ./
+        p = resolveBare(a.path, from) || tryFile(path.resolve(from, a.path));
+      }
+      if (!p) return { errors: [{ text: `无法解析 ${a.path}（来自 ${from}）` }] };
+      return { path: p };
+    });
+    b.onLoad({ filter: /.*/ }, (a) => {
+      const ext = path.extname(a.path).slice(1);
+      const loader = { tsx: 'tsx', ts: 'ts', jsx: 'jsx', js: 'js', mjs: 'js',
+        cjs: 'js', json: 'json', css: 'css', svg: 'file', png: 'file',
+        woff: 'file', woff2: 'file', ttf: 'file' }[ext] || 'js';
+      return {
+        contents: loader === 'file'
+          ? fs.readFileSync(a.path) : fs.readFileSync(a.path, 'utf8'),
+        loader,
+        resolveDir: path.dirname(a.path),
+      };
+    });
+  },
+};
+const distDir = path.join(root, 'apps/web/dist');
+fs.rmSync(distDir, { recursive: true, force: true });
+const result = await esbuild.build({
+  entryPoints: [path.join(root, 'apps/web/src/main.tsx')],
+  bundle: true, splitting: true, format: 'esm', write: false,
+  outdir: distDir,
+  entryNames: 'assets/[name]-[hash]',
+  chunkNames: 'assets/[name]-[hash]',
+  assetNames: 'assets/[name]-[hash]',
+  jsx: 'automatic', target: 'es2022', minify: true,
+  define: { 'process.env.NODE_ENV': '"production"' },
+  plugins: [fsPlugin], logLevel: 'warning', metafile: true,
+});
+for (const f of result.outputFiles) {
+  fs.mkdirSync(path.dirname(f.path), { recursive: true });
+  fs.writeFileSync(f.path, f.contents);
+}
+// index.html from the source template, pointing at hashed assets.
+const outputs = Object.keys(result.metafile.outputs)
+  .map((p) => 'assets/' + path.basename(p));
+const entryJs = outputs.find((p) => /assets\/main-[^/]+\.js$/.test(p));
+const entryCss = outputs.find((p) => /assets\/main-[^/]+\.css$/.test(p));
+if (!entryJs) throw new Error('构建完成但找不到入口 JS');
+let html = fs.readFileSync(path.join(root, 'apps/web/index.html'), 'utf8');
+html = html.replace(/<script type="module" src="[^"]*"><\/script>/,
+  `<script type="module" crossorigin src="/${entryJs.replace('apps/web/dist/', '')}"></script>`);
+if (entryCss) {
+  html = html.replace('</head>',
+    `    <link rel="stylesheet" crossorigin href="/${entryCss.replace('apps/web/dist/', '')}" />\n  </head>`);
+}
+fs.writeFileSync(distIndex, html);
+// public/ assets (favicon etc.)
+const publicDir = path.join(root, 'apps/web/public');
+if (fs.existsSync(publicDir)) {
+  for (const name of fs.readdirSync(publicDir)) {
+    fs.cpSync(path.join(publicDir, name), path.join(distDir, name),
+      { recursive: true });
+  }
+}
 if (!fs.existsSync(distIndex)) throw new Error('构建完成但 dist/index.html 不存在');
-log(`构建完成：apps/web/dist 就绪（v${pkg.version}）。`);
+log(`构建完成：apps/web/dist 就绪（v${pkg.version}，${result.outputFiles.length} 个文件）。`);

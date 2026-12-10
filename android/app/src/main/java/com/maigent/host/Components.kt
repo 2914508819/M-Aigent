@@ -20,8 +20,8 @@ object Components {
     // Component bundle version, decoupled from the app version: bumping
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
-    const val VERSION = "0.2.4.8"
-    const val APP_VERSION = "0.2.5.0"
+    const val VERSION = "0.2.5.1" // bridge RTLD_GLOBAL fix; must redownload
+    const val APP_VERSION = "0.2.5.2"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 

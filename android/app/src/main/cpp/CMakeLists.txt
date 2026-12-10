@@ -8,4 +8,4 @@ set_target_properties(node PROPERTIES IMPORTED_LOCATION
     ${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libnode.so)
 
 add_library(nodebridge SHARED node_bridge.cpp)
-target_link_libraries(nodebridge node log)
+target_link_libraries(nodebridge node log dl)

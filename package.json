@@ -1,6 +1,6 @@
 {
   "name": "m-aigent",
-  "version": "0.2.5.0",
+  "version": "0.2.5.2",
   "private": true,
   "type": "module",
   "description": "UI-first, portable personal agent workspace",
@@ -44,6 +44,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "esbuild-wasm": "^0.28.2",
     "jsdom": "^31.0.1",
     "prettier": "^3.10.2",
     "tsx": "^4.23.15",

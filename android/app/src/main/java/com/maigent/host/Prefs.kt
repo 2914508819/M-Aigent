@@ -13,6 +13,15 @@ object Prefs {
             .putString("service_url", url.trim().trimEnd('/')).apply()
     }
 
+    fun downloadBaseUrl(context: Context): String =
+        context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getString("download_base_url", "") ?: ""
+
+    fun setDownloadBaseUrl(context: Context, url: String) {
+        context.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+            .putString("download_base_url", url.trim()).apply()
+    }
+
     fun bridgeToken(context: Context): String =
         context.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .getString("bridge_token", "") ?: ""

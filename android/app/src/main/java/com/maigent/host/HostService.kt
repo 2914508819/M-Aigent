@@ -12,16 +12,17 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Foreground keep-alive: hosts the bridge server and watches the local
- * M-Aigent service health. If the service is down it reports honestly in
- * the notification and retries probing; pulling the Node service up
- * needs the on-device runtime environment (Termux/container) — the app
- * surfaces that instead of pretending.
+ * Foreground keep-alive + watchdog: hosts the bridge server and keeps the
+ * embedded Node service (NodeService, :node process) alive. If health
+ * checks fail it (re)starts NodeService with backoff — the APK pulls the
+ * service up itself, no DSHA/Termux/external runtime.
  */
 class HostService : Service() {
     private var bridge: BridgeServer? = null
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var serviceHealthy = false
+    @Volatile private var unhealthyStreak = 0
+    @Volatile private var lastNodeStartAt = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -29,7 +30,8 @@ class HostService : Service() {
         super.onCreate()
         startForeground(1, buildNotification("桥通道运行中 · 检测服务…"))
         bridge = BridgeServer(this).also { it.start() }
-        scheduler.scheduleWithFixedDelay({ probe() }, 0, 15, TimeUnit.SECONDS)
+        startNodeService()
+        scheduler.scheduleWithFixedDelay({ probe() }, 0, 5, TimeUnit.SECONDS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -40,14 +42,35 @@ class HostService : Service() {
         super.onDestroy()
     }
 
+    private fun startNodeService() {
+        lastNodeStartAt = System.currentTimeMillis()
+        val intent = Intent(this, NodeService::class.java)
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
+            else startService(intent)
+        } catch (_: Exception) {
+            // Background-start restrictions: MainActivity also starts it.
+        }
+    }
+
     private fun probe() {
         val healthy = ServiceProbe.isHealthy(Prefs.serviceUrl(this))
+        if (healthy) {
+            unhealthyStreak = 0
+        } else {
+            unhealthyStreak += 1
+            // Give a fresh Node process time to unpack/boot before judging;
+            // after that, restart it with capped backoff.
+            val sinceStart = System.currentTimeMillis() - lastNodeStartAt
+            val backoffMs = minOf(60_000L, 5_000L shl minOf(unhealthyStreak, 4))
+            if (sinceStart > 20_000 && sinceStart > backoffMs) startNodeService()
+        }
         if (healthy != serviceHealthy) {
             serviceHealthy = healthy
             val manager = getSystemService(NotificationManager::class.java)
             manager.notify(1, buildNotification(
-                if (healthy) "桥通道运行中 · M-Aigent 服务正常"
-                else "桥通道运行中 · 服务未运行，请在运行环境里拉起服务"
+                if (healthy) "桥通道运行中 · 内嵌 Node 服务正常"
+                else "桥通道运行中 · 正在拉起内嵌 Node 服务…"
             ))
         }
     }

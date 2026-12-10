@@ -547,7 +547,14 @@ export class EmbeddedMagpieRuntime {
           ? { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR }
           : {}),
       };
-      const child = spawn(this.#binaryPath, ['serve', `--web=127.0.0.1:${run.webPort}`], {
+      // Android: a downloaded binary cannot exec from the app private
+      // directory (W^X), so spawn it through the system linker when the
+      // host asks for it (MAIGENT_MAGPIE_LINKER=1).
+      const viaLinker = process.env.MAIGENT_MAGPIE_LINKER === '1';
+      const child = spawn(
+        viaLinker ? '/system/bin/linker64' : this.#binaryPath,
+        [...(viaLinker ? [this.#binaryPath] : []), 'serve', `--web=127.0.0.1:${run.webPort}`],
+        {
         cwd: data,
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1152,7 +1159,10 @@ export class EmbeddedMagpieRuntime {
 }
 
 export function defaultEmbeddedMagpieOptions(dataDirectory = path.join(PROJECT_ROOT, '.data')) {
-  return { binaryPath: DEFAULT_BINARY_PATH, dataDirectory: path.join(dataDirectory, 'magpie') };
+  // Android host app ships Magpie as a native library (only location the
+  // OS lets an app exec from) and points us at it via env.
+  const binaryPath = process.env.MAIGENT_MAGPIE_BINARY || DEFAULT_BINARY_PATH;
+  return { binaryPath, dataDirectory: path.join(dataDirectory, 'magpie') };
 }
 
 export const embeddedMagpiePlatform = `${PLATFORM}-${ARCH}`;

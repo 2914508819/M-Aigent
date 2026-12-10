@@ -22,6 +22,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import java.util.concurrent.Executors
 
@@ -35,6 +36,9 @@ class MainActivity : Activity() {
     private lateinit var statusPage: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var urlInput: EditText
+    private lateinit var componentText: TextView
+    private lateinit var downloadButton: Button
+    private lateinit var progressBar: ProgressBar
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val io = Executors.newSingleThreadExecutor()
     @Volatile private var pageLoaded = false
@@ -67,7 +71,7 @@ class MainActivity : Activity() {
             allowFileAccess = false
             allowContentAccess = true
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            userAgentString = "$userAgentString M-Aigent-Host/0.2.3.0"
+            userAgentString = "$userAgentString M-Aigent-Host/0.2.4.1"
         }
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -79,7 +83,7 @@ class MainActivity : Activity() {
             override fun onReceivedError(
                 view: WebView?, request: WebResourceRequest?, error: WebResourceError?,
             ) {
-                if (request?.isForMainFrame == true) showStatus("服务未连接。确认 M-Aigent 服务已在本机运行，再点重试。")
+                if (request?.isForMainFrame == true) connect()
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -163,6 +167,37 @@ class MainActivity : Activity() {
         inputParams.topMargin = dp(16)
         card.addView(urlInput, inputParams)
 
+        componentText = TextView(this)
+        componentText.textSize = 13f
+        componentText.setTextColor(secondary)
+        val compParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        compParams.topMargin = dp(16)
+        card.addView(componentText, compParams)
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        progressBar.max = 100
+        progressBar.visibility = View.GONE
+        val progParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        progParams.topMargin = dp(8)
+        card.addView(progressBar, progParams)
+
+        downloadButton = Button(this)
+        downloadButton.text = "下载运行组件"
+        downloadButton.textSize = 15f
+        downloadButton.setTextColor(Color.WHITE)
+        downloadButton.isAllCaps = false
+        val dlBg = android.graphics.drawable.GradientDrawable()
+        dlBg.cornerRadius = dp(12).toFloat()
+        dlBg.setColor(purple)
+        downloadButton.background = dlBg
+        val dlParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+        dlParams.topMargin = dp(12)
+        downloadButton.setOnClickListener { downloadComponents() }
+        card.addView(downloadButton, dlParams)
+
         val retry = Button(this)
         retry.text = "重试连接"
         retry.textSize = 15f
@@ -195,18 +230,108 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun connect() {
-        val url = Prefs.serviceUrl(this)
-        showStatus("正在连接本机服务…")
+    @Volatile private var connecting = false
+
+    private fun refreshComponentText() {
+        val lines = Components.specs.map { spec ->
+            val state = if (spec.check(this)) "已下载" else "未下载"
+            "· ${spec.title}（${spec.approxSize}${if (spec.required) "" else "，可选"}）$state"
+        }
+        componentText.text = "首次使用需下载运行组件到 App 私有目录：\n" +
+            lines.joinToString("\n") +
+            "\n下载源：${Components.baseUrl(this)}"
+        downloadButton.visibility =
+            if (Components.specs.all { it.check(this) }) View.GONE else View.VISIBLE
+    }
+
+    @Volatile private var downloading = false
+
+    private fun downloadComponents() {
+        if (downloading) return
+        downloading = true
+        downloadButton.isEnabled = false
+        progressBar.visibility = View.VISIBLE
+        progressBar.progress = 0
         io.execute {
-            val healthy = ServiceProbe.isHealthy(url)
+            try {
+                val base = Components.baseUrl(this)
+                val manifest = Components.fetchManifest(base)
+                for (spec in Components.specs) {
+                    if (spec.check(this)) continue
+                    try {
+                        Components.download(this, spec, base, manifest) { done, total ->
+                            runOnUiThread {
+                                statusText.text = "正在下载 ${spec.title}：" +
+                                    "${done / 1048576} MB" +
+                                    if (total > 0) " / ${total / 1048576} MB" else ""
+                                if (total > 0) {
+                                    progressBar.progress = (done * 100 / total).toInt()
+                                }
+                            }
+                        }
+                    } catch (error: Exception) {
+                        if (spec.required) throw error
+                        runOnUiThread {
+                            statusText.text = "${spec.title} 下载失败（可选，已跳过）：${error.message}"
+                        }
+                    }
+                }
+                runOnUiThread {
+                    downloading = false
+                    downloadButton.isEnabled = true
+                    progressBar.visibility = View.GONE
+                    refreshComponentText()
+                    statusText.text = "组件下载完成，正在拉起服务…"
+                    connect()
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    downloading = false
+                    downloadButton.isEnabled = true
+                    downloadButton.text = "重试下载"
+                    progressBar.visibility = View.GONE
+                    refreshComponentText()
+                    statusText.text = "下载失败：${error.message}。检查网络后点重试下载。"
+                }
+            }
+        }
+    }
+
+    private fun connect() {
+        if (connecting) return
+        if (!Components.requiredReady(this)) {
+            showStatus("先下载运行组件，下载完自动拉起服务。")
+            refreshComponentText()
+            return
+        }
+        connecting = true
+        val url = Prefs.serviceUrl(this)
+        showStatus("正在拉起 Node 服务…")
+        startNodeService()
+        io.execute {
+            // Poll until the embedded server answers; watchdog keeps
+            // restarting it meanwhile. First unpack can take a while.
+            var healthy = false
+            for (attempt in 0 until 120) {
+                if (ServiceProbe.isHealthy(url)) { healthy = true; break }
+                Thread.sleep(1000)
+            }
+            connecting = false
             runOnUiThread {
                 if (healthy) {
                     webView.loadUrl(url)
                 } else {
-                    showStatus("服务未运行（$url）。请先在运行环境里拉起 M-Aigent 服务，桥通道已在后台守护，服务起来后点重试。")
+                    showStatus("服务还没起来（$url）。看 files/logs/node-server.log 排查，或点重试连接。")
                 }
             }
+        }
+    }
+
+    private fun startNodeService() {
+        val intent = Intent(this, NodeService::class.java)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        } catch (_: Exception) {
         }
     }
 

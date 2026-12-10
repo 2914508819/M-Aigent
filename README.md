@@ -51,8 +51,11 @@ M-Aigent 是一个个人 Agent 工作空间：Node.js / TypeScript 后端 + Reac
   默认 `http://127.0.0.1:3190`，只接受回环地址），凭据只走
   `X-M-Aigent-Bridge-Token` header 或本地 token 文件、不进 URL；
   工具以 `host_*` 命名、按同一套授权档位审批。Android 宿主
-  App 在仓库 `android/`（Kotlin 全屏 WebView 壳 + 前台服务保活 +
-  桥宿主通道服务端，构建见 `android/README.md`）：已实现
+  App 在仓库 `android/`（Kotlin 全屏 WebView + **内嵌 Node 26
+  arm64 运行时** + 前台服务守护，构建见 `android/README.md`）：
+  APK 自己解包服务代码、用内嵌 Node 主动拉起服务（崩了看门狗
+  自动拉回），Magpie arm64 一并打包，不依靠 DSHA/Termux 拉起。
+  已实现
   device / notify / 应用列表 / 剪贴板，截屏 / 点击等需无障碍 /
   录屏授权的能力如实返回 `AUTHORIZATION_PENDING` 待授权。
 - **附件与多媒体**：输入框 + 号选文件、粘贴图片、拖拽上传（最多 6 个，
@@ -173,8 +176,8 @@ npm start
 服务在后台运行，日志写到 `.data/logs/server.log`，进程号记录在
 `.data/server.pid`（停止脚本据此精确停止）。端口/地址可用
 `MAIGENT_PORT` / `MAIGENT_HOST` 环境变量调整；设置 `MAIGENT_NO_OPEN=1`
-可不自动打开浏览器。真正的安卓客户端（APK）等脚手架阶段专精安卓端
-时再做，现阶段 Termux 里跑 `start.sh` 即可。
+可不自动打开浏览器。安卓端直接装 `android/` 构建的 APK
+（内嵌 Node 主动拉起服务），或在 Termux 里跑 `start.sh`。
 
 首次使用：在「路由」页的 Magpie 界面里添加供应商与模型，
 然后回到对话页选择模型即可聊天。供应商密钥只保存在本机数据目录，
@@ -201,7 +204,7 @@ npm start
 
 ## 升级
 
-版本号为四段式（当前 **0.2.3.0**），每段 10 进 1：小更新末段
+版本号为四段式（当前 **0.2.4.1**），每段 10 进 1：小更新末段
 +0.0.0.1，任一段满 10 向前一段进 1（如 0.1.10.0 按 10 进 1 应为
 0.2.0.0，段位不写两位数）；大改动 +0.1（第三段进 1）。每次推送前
 先叠版本号。版本号的单一来源是

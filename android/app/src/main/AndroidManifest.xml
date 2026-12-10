@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.maigent.host">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.maigent.host"
+    android:versionCode="241"
+    android:versionName="0.2.4.1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -9,7 +12,8 @@
         android:label="M·Aigent"
         android:theme="@style/Theme.MAigent"
         android:usesCleartextTraffic="true"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:extractNativeLibs="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -20,6 +24,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".NodeService"
+            android:exported="false"
+            android:process=":node"
+            android:foregroundServiceType="dataSync" />
         <service
             android:name=".HostService"
             android:exported="false"

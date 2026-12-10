@@ -280,7 +280,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
             };
         return await new Promise((resolve, reject) => {
           const child = spawn(
-            windows ? process.env.ComSpec || 'cmd.exe' : '/bin/sh',
+            windows ? process.env.ComSpec || 'cmd.exe' : process.platform === 'android' ? '/system/bin/sh' : '/bin/sh',
             windows ? ['/d', '/s', '/c', args.command] : ['-c', args.command],
             {
               cwd: root,

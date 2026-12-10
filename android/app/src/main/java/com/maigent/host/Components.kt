@@ -1,0 +1,166 @@
+package com.maigent.host
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.zip.ZipInputStream
+
+/**
+ * Downloadable runtime components. The APK itself stays small; on first
+ * launch the user downloads these from a configurable base URL (default:
+ * the GitHub Release of this repo) into the app private directory, then
+ * the app pulls the service up itself. An optional components.json at
+ * the base URL provides exact sizes + SHA-256 for verification.
+ */
+object Components {
+    const val VERSION = "0.2.4.1"
+    const val DEFAULT_BASE_URL =
+        "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
+
+    data class Spec(
+        val id: String,
+        val title: String,
+        val file: String,
+        val approxSize: String,
+        val required: Boolean,
+        val check: (Context) -> Boolean,
+    )
+
+    val specs = listOf(
+        Spec("node", "Node 运行时 (arm64)", "node-runtime-arm64.zip", "约 23 MB", true) {
+            nodeDir(it).resolve("libnode.so").isFile &&
+                nodeDir(it).resolve("libnodebridge.so").isFile
+        },
+        Spec("server", "M-Aigent 服务包", "maigent-server.zip", "约 6 MB", true) {
+            serverEntry(it).isFile
+        },
+        Spec("magpie", "Magpie 模型管理 (arm64)", "magpie-arm64.zip", "约 40 MB", false) {
+            magpieFile(it).isFile
+        },
+    )
+
+    fun baseDir(context: Context) = File(context.filesDir, "components")
+    fun nodeDir(context: Context) = File(baseDir(context), "node")
+    fun serverDir(context: Context) = File(baseDir(context), "server/$VERSION")
+    fun serverEntry(context: Context) = File(serverDir(context), "apps/server/server.mjs")
+    fun magpieFile(context: Context) = File(baseDir(context), "magpie/magpie")
+    fun dataDir(context: Context) = File(context.filesDir, "data")
+    fun workspaceDir(context: Context) = File(context.filesDir, "workspace")
+    fun logFile(context: Context) = File(context.filesDir, "logs/node-server.log")
+
+    fun requiredReady(context: Context) =
+        specs.filter { it.required }.all { it.check(context) }
+
+    fun baseUrl(context: Context): String =
+        Prefs.downloadBaseUrl(context).ifBlank { DEFAULT_BASE_URL }
+            .let { if (it.endsWith("/")) it else "$it/" }
+
+    /** Optional manifest: {file: {size, sha256}}. Empty when unavailable. */
+    fun fetchManifest(base: String): Map<String, Pair<Long, String>> = try {
+        val conn = open("$base" + "components.json")
+        if (conn.responseCode != 200) emptyMap() else {
+            val json = JSONObject(conn.inputStream.bufferedReader().readText())
+            json.keys().asSequence().associateWith { name ->
+                val item = json.getJSONObject(name)
+                item.optLong("size", -1L) to item.optString("sha256", "")
+            }
+        }
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+    private fun open(url: String): HttpURLConnection {
+        var current = url
+        repeat(5) {
+            val conn = URL(current).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15000
+            conn.readTimeout = 60000
+            conn.setRequestProperty("User-Agent", "M-Aigent-Host/$VERSION")
+            val code = conn.responseCode
+            if (code in 301..308) {
+                current = conn.getHeaderField("Location") ?: error("重定向无地址")
+                conn.disconnect()
+            } else return conn
+        }
+        error("重定向过多")
+    }
+
+    /**
+     * Downloads + verifies + unpacks one component. Progress is
+     * (downloadedBytes, totalBytes or -1). Throws with a readable message.
+     */
+    fun download(
+        context: Context,
+        spec: Spec,
+        base: String,
+        manifest: Map<String, Pair<Long, String>>,
+        onProgress: (Long, Long) -> Unit,
+    ) {
+        val conn = open(base + spec.file)
+        check(conn.responseCode == 200) { "下载失败 HTTP ${conn.responseCode}：${spec.file}" }
+        val total = conn.contentLengthLong
+        val tmp = File(context.cacheDir, spec.file + ".part")
+        tmp.parentFile?.mkdirs()
+        val digest = MessageDigest.getInstance("SHA-256")
+        var done = 0L
+        conn.inputStream.use { input ->
+            tmp.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    digest.update(buffer, 0, read)
+                    done += read
+                    onProgress(done, total)
+                }
+            }
+        }
+        val expected = manifest[spec.file]
+        if (expected != null) {
+            if (expected.first > 0) check(done == expected.first) {
+                "大小不符：${spec.file} 期望 ${expected.first}，实际 $done"
+            }
+            if (expected.second.isNotBlank()) {
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                check(actual.equals(expected.second, ignoreCase = true)) {
+                    "SHA-256 校验失败：${spec.file}"
+                }
+            }
+        }
+        val target = when (spec.id) {
+            "node" -> nodeDir(context)
+            "server" -> serverDir(context)
+            else -> File(baseDir(context), "magpie")
+        }
+        unpack(tmp, target)
+        tmp.delete()
+        if (spec.id == "magpie") magpieFile(context).setExecutable(true, false)
+        check(spec.check(context)) { "解包后缺文件：${spec.title}" }
+    }
+
+    private fun unpack(zipFile: File, target: File) {
+        val staging = File(target.parentFile, target.name + ".staging")
+        staging.deleteRecursively(); staging.mkdirs()
+        ZipInputStream(zipFile.inputStream().buffered()).use { zip ->
+            while (true) {
+                val item = zip.nextEntry ?: break
+                val out = File(staging, item.name)
+                require(out.canonicalPath.startsWith(staging.canonicalPath + File.separator)) {
+                    "压缩包条目越界：${item.name}"
+                }
+                if (item.isDirectory) out.mkdirs() else {
+                    out.parentFile?.mkdirs()
+                    out.outputStream().use { zip.copyTo(it) }
+                }
+                zip.closeEntry()
+            }
+        }
+        target.deleteRecursively()
+        check(staging.renameTo(target)) { "无法移动解包目录" }
+    }
+}

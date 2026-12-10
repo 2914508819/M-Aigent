@@ -23,3 +23,7 @@ android/app/build/
 android/local.properties
 *.apk
 *.aab
+android/.cache/
+android/app/src/main/jniLibs/
+android/app/src/main/assets/maigent-server.zip
+android/dist-components/

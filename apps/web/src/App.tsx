@@ -56,6 +56,19 @@ import packageJson from '../../../package.json';
 
 const BUNDLED_VERSION = packageJson.version;
 
+// Four-segment versions (segments carry at 10, but numeric comparison per
+// segment still orders them correctly). Only a strictly newer server
+// version means the open page is stale; an older server (rollback or a
+// partial update) must not claim "有新版本".
+function isNewerVersion(candidate: string, current: string): boolean {
+  const a = candidate.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const b = current.split('.').map((part) => Number.parseInt(part, 10) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return false;
+}
+
 const navigation = [
   { id: 'chat', label: '对话', icon: MessageCircle },
   { id: 'status', label: '状态', icon: Activity },
@@ -1192,7 +1205,7 @@ export function App() {
             />
           </div>
         </header>
-        {serverVersion && serverVersion !== BUNDLED_VERSION && (
+        {serverVersion && isNewerVersion(serverVersion, BUNDLED_VERSION) && (
           <div className="runtime-warning" role="alert">
             <span>
               有新版本 {serverVersion}（当前页面 {BUNDLED_VERSION}），刷新即可使用新界面。

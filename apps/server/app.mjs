@@ -662,8 +662,8 @@ export async function createApp(options = {}) {
       error.conversationId = conversationId;
       throw error;
     } finally {
-      run.accepting = false;
-      if (activeRuns.get(conversationId) === run) activeRuns.delete(conversationId);
+      // No activeRuns entry here: scheduled runs have no live append
+      // queue (that `run` object belongs to the chat handler below).
       activeGenerations.delete(generationId);
       runContexts.delete(conversationId);
     }

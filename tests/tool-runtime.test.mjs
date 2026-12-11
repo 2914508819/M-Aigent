@@ -423,6 +423,7 @@ regression(
             operationId: input.callId,
             bridgeId: 'runtime-bridge',
             capability: 'perform',
+            requiresApproval: false,
           });
           const record = f.journal.get(input.callId);
           assert.equal(record.state, state, 'a rejected errorCode must not leave a running record');

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">让 M·Aigent 读取界面结构并执行点击、滑动、输入与截屏（自有桥 host.ui 能力）。仅在你调用工具时动作，不记录屏幕内容。</string>
+</resources>

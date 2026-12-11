@@ -10,7 +10,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -91,6 +90,8 @@ class MainActivity : Activity() {
 
     // 设置 widgets refreshed on resume
     private val permissionStates = mutableListOf<Pair<TextView, () -> Boolean>>()
+    // 能力页权限阶梯 refreshed alongside permission states
+    private val privilegeRefreshers = mutableListOf<() -> Unit>()
     private lateinit var serviceUrlInput: EditText
     private lateinit var downloadUrlInput: EditText
     private lateinit var pullTypeGit: Button
@@ -953,14 +954,84 @@ class MainActivity : Activity() {
         return page
     }
 
-    // ---------- 能力·工具：自有桥能力开关 ----------
+    // ---------- 能力·工具：权限阶梯 + 自有桥能力开关 ----------
+    // Ladder escalates in order: 无障碍 -> ADB (Shizuku/无线调试) -> Root.
+    private fun buildPrivilegeCard(): LinearLayout {
+        val card = card()
+        card.addView(label("权限阶梯", 16f, textColor, bold = true))
+        val tierText = label("", 13f, purple, bold = true)
+            .apply { setPadding(0, dp(6), 0, 0) }
+        card.addView(tierText)
+        val rungViews = mutableMapOf<Privilege.Tier, TextView>()
+        for (rung in Privilege.rungs(this)) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+            row.setPadding(0, dp(14), 0, 0)
+            val texts = LinearLayout(this)
+            texts.orientation = LinearLayout.VERTICAL
+            texts.addView(label(rung.tier.title, 15f, textColor, bold = true))
+            val status = label("", 12f, secondary).apply { setPadding(0, dp(2), 0, 0) }
+            texts.addView(status)
+            rungViews[rung.tier] = status
+            row.addView(texts, LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val action = when (rung.tier) {
+                Privilege.Tier.ACCESSIBILITY -> ghostButton("去开启") {
+                    openSettings(Privilege.accessibilitySettingsIntent())
+                }
+                Privilege.Tier.ADB -> ghostButton("Shizuku") {
+                    val intent = Privilege.shizukuIntent(this)
+                    if (intent != null) openSettings(intent)
+                    else openSettings(Privilege.shizukuStoreIntent())
+                }
+                Privilege.Tier.ROOT -> ghostButton("请求 Root") {
+                    toast("正在请求 Root，留意授权弹窗")
+                    io.execute {
+                        val result = Privilege.requestRoot(this)
+                        runOnUiThread {
+                            toast(result)
+                            refreshPermissionStates()
+                        }
+                    }
+                }
+                Privilege.Tier.NONE -> ghostButton("") {}
+            }
+            row.addView(action, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42),
+            ).apply { leftMargin = dp(12) })
+            card.addView(row)
+            if (rung.tier == Privilege.Tier.ADB) {
+                val dev = ghostButton("开发者选项（无线调试）") {
+                    openSettings(Privilege.developerSettingsIntent())
+                }
+                card.addView(dev, buttonParams(8))
+            }
+        }
+        fun refresh() {
+            val tier = Privilege.currentTier(this)
+            tierText.text = "当前档位：${tier.title}" +
+                if (tier == Privilege.Tier.NONE) "（先开无障碍，host.ui.* 才能用）" else ""
+            for (rung in Privilege.rungs(this)) {
+                rungViews[rung.tier]?.apply {
+                    text = (if (rung.granted) "已授权 · " else "") + rung.status
+                    setTextColor(if (rung.granted) green else secondary)
+                }
+            }
+        }
+        privilegeRefreshers += { refresh() }
+        refresh()
+        return card
+    }
+
     private fun buildToolsSection(): LinearLayout {
         val page = LinearLayout(this)
         page.orientation = LinearLayout.VERTICAL
+        page.addView(buildPrivilegeCard(), cardParams(16))
         page.addView(label(
             "自有桥能力开关，关闭后桥 health 不再声明、invoke 直接拒绝。",
             13f, secondary,
-        ).apply { setPadding(0, dp(8), 0, 0) })
+        ).apply { setPadding(0, dp(14), 0, 0) })
 
         val listCard = card()
         for ((index, spec) in Capabilities.all.withIndex()) {
@@ -977,7 +1048,11 @@ class MainActivity : Activity() {
             val texts = LinearLayout(this)
             texts.orientation = LinearLayout.VERTICAL
             texts.addView(label(
-                spec.title + if (spec.pending) "（待授权）" else "",
+                spec.title + when {
+                    spec.pending -> "（待接入）"
+                    spec.needsAccessibility -> "（无障碍）"
+                    else -> ""
+                },
                 15f, textColor, bold = true,
             ))
             texts.addView(label("${spec.id}\n${spec.description}", 12f, secondary)
@@ -1035,6 +1110,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshPermissionStates() {
+        for (refresh in privilegeRefreshers) try { refresh() } catch (_: Throwable) {}
         for ((view, granted) in permissionStates) {
             val ok = try { granted() } catch (_: Exception) { false }
             view.text = if (ok) "已授权" else "未授权"
@@ -1183,29 +1259,12 @@ class MainActivity : Activity() {
             first = true,
         )
         permissionRow(
-            permCard, "无障碍", "界面结构 / 点击 / 输入等 host.ui 能力",
+            permCard, "无障碍", "界面结构 / 点击 / 输入 / 截屏等 host.ui 能力（权限阶梯第一档）",
             granted = {
-                val enabled = Settings.Secure.getString(
-                    contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                ) ?: ""
-                enabled.contains(packageName)
+                Privilege.accessibilityEnabled(this) && HostAccessibilityService.connected
             },
             actionLabel = "去开启",
-            action = { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-        )
-        permissionRow(
-            permCard, "录屏", "截屏能力；系统每次使用时单独申请，无常驻授权",
-            granted = { false },
-            actionLabel = "试申请",
-            action = {
-                try {
-                    val manager = getSystemService(MediaProjectionManager::class.java)
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(manager.createScreenCaptureIntent(), 43)
-                } catch (_: Exception) {
-                    toast("录屏申请打不开")
-                }
-            },
+            action = { openSettings(Privilege.accessibilitySettingsIntent()) },
         )
         permissionRow(
             permCard, "悬浮窗", "悬浮显示与后台弹窗",

@@ -102,11 +102,29 @@ if (existsSync(path.join(root, 'vendor/magpie/go.mod'))) {
     // through /system/bin/linker64 (W^X), and Android's linker refuses
     // non-PIE executables ("only position independent executables
     // (PIE) are supported") — that was the MAGPIE_EXITED on device.
+    // GOOS=android + CGO external linking is also required: a
+    // GOOS=linux CGO_ENABLED=0 build emits PT_TLS with p_align=8, and
+    // Bionic aborts on load ("executable's TLS segment is
+    // underaligned: alignment is 8, needs to be at least 64 for
+    // ARM64 Bionic"). The NDK-linked android build has no underaligned
+    // PT_TLS (verified with readelf: no TLS segment, LOAD align
+    // 0x4000 via -z max-page-size=16384). Needs NDK clang:
+    // NDK_CLANG=/path/to/aarch64-linux-android26-clang.
+    const ndkClang = process.env.NDK_CLANG ||
+      (process.env.ANDROID_NDK_HOME
+        ? path.join(process.env.ANDROID_NDK_HOME,
+          'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang')
+        : null);
+    if (!ndkClang || !existsSync(ndkClang)) {
+      throw new Error('need NDK clang (NDK_CLANG= or ANDROID_NDK_HOME=) for Magpie android build');
+    }
     run(go, ['build', '-buildmode=pie', '-tags', 'nogui grpcnotrace', '-trimpath', '-buildvcs=false',
-      '-ldflags', '-s -w', '-o', magpieOut, '.'], {
+      '-ldflags', '-s -w -linkmode=external -extldflags "-Wl,-z,max-page-size=16384"',
+      '-o', magpieOut, '.'], {
       cwd: path.join(root, 'vendor/magpie'),
       env: {
-        ...process.env, GOOS: 'linux', GOARCH: 'arm64', CGO_ENABLED: '0',
+        ...process.env, GOOS: 'android', GOARCH: 'arm64', CGO_ENABLED: '1',
+        CC: ndkClang,
         GOTOOLCHAIN: 'local',
         GOCACHE: path.join(cacheDir, 'go-cache'),
         GOPATH: path.join(cacheDir, 'go-path'),

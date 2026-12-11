@@ -431,7 +431,7 @@ const TOOL_SPECS = [
     description: '获取当前页面结构（自有桥）。坐标必须来自最近一次观察，动作后重新观察验证。',
     inputSchema: noArgs,
   },
-  { tool: 'host_screenshot', description: '截取当前屏幕（自有桥）。', inputSchema: noArgs },
+  { tool: 'host_screenshot', description: '截取当前屏幕（自有桥，无障碍截屏 Android 11+；value.image 为 JPEG base64）。未开无障碍返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页开启。', inputSchema: noArgs },
   {
     tool: 'host_click',
     description: '点击控件（自有桥）：优先按 text，坐标来自最近一次 host_ui_dump。',
@@ -444,18 +444,18 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_type',
-    description: '向当前输入框输入文本（自有桥）。',
+    description: '向当前输入框输入文本（自有桥）。默认替换现有内容，append=true 时追加。',
     approvalPrompt: '在手机上输入文本',
     inputSchema: {
       type: 'object',
-      properties: { text: str(4000) },
+      properties: { text: str(4000), append: { type: 'boolean' } },
       required: ['text'],
       additionalProperties: false,
     },
   },
   {
     tool: 'host_key',
-    description: '发送按键（自有桥），如 back / home / enter。',
+    description: '发送全局按键（自有桥）：back / home / recents / notifications / quick_settings / power / lock。',
     approvalPrompt: '在手机上按 {name} 键',
     inputSchema: {
       type: 'object',

@@ -2,9 +2,11 @@ package com.maigent.host
 
 /**
  * Own-bridge host capabilities, shared by the bridge server and the
- * 工具 page switches. `pending` capabilities need system grants
- * (accessibility / screen capture / location) the host does not have
- * yet; invoke answers AUTHORIZATION_PENDING for them honestly.
+ * 工具 page switches. `pending` capabilities are not implemented yet
+ * (ask / location); invoke answers AUTHORIZATION_PENDING for them
+ * honestly. `needsAccessibility` capabilities are implemented by
+ * HostAccessibilityService and only declared in bridge health while
+ * the service is connected.
  */
 object Capabilities {
     data class Spec(
@@ -12,6 +14,7 @@ object Capabilities {
         val title: String,
         val description: String,
         val pending: Boolean,
+        val needsAccessibility: Boolean = false,
     )
 
     val all = listOf(
@@ -20,17 +23,18 @@ object Capabilities {
         Spec("host.app.list", "应用列表", "列出可启动的应用", false),
         Spec("host.clipboard.read", "读剪贴板", "读取剪贴板文本", false),
         Spec("host.clipboard.write", "写剪贴板", "写入剪贴板文本", false),
-        Spec("host.ui.dump", "界面结构", "读取当前界面控件树（需无障碍授权）", true),
-        Spec("host.ui.screenshot", "截屏", "截取当前屏幕（需录屏授权）", true),
-        Spec("host.ui.tap", "点击", "模拟点击屏幕（需无障碍授权）", true),
-        Spec("host.ui.input", "输入文本", "向输入框填文本（需无障碍授权）", true),
-        Spec("host.ui.key", "按键", "模拟系统按键（需无障碍授权）", true),
-        Spec("host.ui.swipe", "滑动", "模拟滑动手势（需无障碍授权）", true),
-        Spec("host.app.launch", "启动应用", "打开指定应用（需授权）", true),
+        Spec("host.ui.dump", "界面结构", "读取当前界面控件树（需无障碍授权）", false, true),
+        Spec("host.ui.screenshot", "截屏", "无障碍截屏，Android 11+（需无障碍授权）", false, true),
+        Spec("host.ui.tap", "点击", "模拟点击屏幕（需无障碍授权）", false, true),
+        Spec("host.ui.input", "输入文本", "向输入框填文本（需无障碍授权）", false, true),
+        Spec("host.ui.key", "按键", "模拟系统按键（需无障碍授权）", false, true),
+        Spec("host.ui.swipe", "滑动", "模拟滑动手势（需无障碍授权）", false, true),
+        Spec("host.app.launch", "启动应用", "按包名打开指定应用", false),
         Spec("host.ask", "询问用户", "弹窗向用户提问（需授权）", true),
         Spec("host.location", "定位", "读取当前位置（需定位授权）", true),
     )
 
     val implemented = all.filter { !it.pending }.map { it.id }
     val pendingAuthorization = all.filter { it.pending }.map { it.id }
+    val accessibility = all.filter { it.needsAccessibility }.map { it.id }
 }

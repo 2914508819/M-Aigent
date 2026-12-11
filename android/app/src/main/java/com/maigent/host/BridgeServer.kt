@@ -21,8 +21,10 @@ import java.util.concurrent.Executors
  *   POST /bridge/v1/invoke -> { ok, state, code, output, value? }
  * Token travels only in the X-M-Aigent-Bridge-Token header. When a token
  * is configured in the app, requests without a matching header get 401.
- * Capabilities needing accessibility / screen-capture grants are declared
- * as pending: invoke returns AUTHORIZATION_PENDING honestly.
+ * host.ui.* run on HostAccessibilityService and are only declared in
+ * health while it is connected; otherwise invoke returns
+ * AUTHORIZATION_PENDING honestly. host.ask / host.location are still
+ * unimplemented pending capabilities.
  */
 class BridgeServer(private val context: Context) {
     @Volatile private var running = false
@@ -109,21 +111,36 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun health(): JSONObject {
-        val enabledPending = pendingAuthorization.filter { enabled(it) }
+        val a11y = HostAccessibilityService.connected
+        // ui.* only count as available while accessibility is connected;
+        // until then they are pending authorization, not declared.
+        val available = implemented.filter {
+            enabled(it) && (a11y || it !in Capabilities.accessibility)
+        }
+        val enabledPending = (pendingAuthorization +
+            if (a11y) emptyList() else Capabilities.accessibility)
+            .filter { enabled(it) }
         val disabled = (implemented + pendingAuthorization).filter { !enabled(it) }
+        val tier = Privilege.currentTier(context)
         val host = JSONObject()
             .put("name", "M-Aigent Android 宿主")
             .put("platform", "android")
             .put("version", Components.APP_VERSION)
             .put("pendingAuthorization", JSONArray(enabledPending))
             .put("disabled", JSONArray(disabled))
+            .put("accessibilityConnected", a11y)
+            .put("privilegeTier", tier.id)
+            .put("privilege", JSONArray(Privilege.rungs(context).map { rung ->
+                JSONObject()
+                    .put("tier", rung.tier.id)
+                    .put("title", rung.tier.title)
+                    .put("granted", rung.granted)
+                    .put("status", rung.status)
+            }))
         return JSONObject()
             .put("protocol", 1)
             .put("host", host)
-            .put(
-                "capabilities",
-                JSONArray(implemented.filter { enabled(it) } + enabledPending),
-            )
+            .put("capabilities", JSONArray(available + enabledPending))
     }
 
     private fun ok(output: String, value: Any? = null): JSONObject {
@@ -160,10 +177,96 @@ class BridgeServer(private val context: Context) {
             "host.app.list" -> appList()
             "host.clipboard.read" -> clipboardRead()
             "host.clipboard.write" -> clipboardWrite(args)
+            "host.app.launch" -> appLaunch(args)
+            in Capabilities.accessibility -> ui(capability, args)
             in pendingAuthorization -> fail(
                 "AUTHORIZATION_PENDING",
-                "能力 $capability 需要无障碍/录屏等系统授权，宿主尚未获得授权；不要重试，先请用户在宿主 App 里开启对应授权。",
+                "能力 $capability 宿主尚未实现（待接入）；不要重试，告诉用户等后续版本。",
             )
+            else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
+        }
+    }
+
+    private fun appLaunch(args: JSONObject): JSONObject {
+        val pkg = args.optString("package")
+        if (pkg.isEmpty()) return fail("INVALID_ARGUMENT", "app.launch 需要 package。")
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return fail("APP_NOT_FOUND", "找不到可启动的应用 $pkg，先 host_apps 核对包名。")
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            context.startActivity(intent)
+            ok("已启动 $pkg")
+        } catch (e: Exception) {
+            fail("LAUNCH_FAILED", "启动 $pkg 失败：${e.message}")
+        }
+    }
+
+    /** host.ui.* via the accessibility service; honest pending state. */
+    private fun ui(capability: String, args: JSONObject): JSONObject {
+        val service = HostAccessibilityService.instance ?: return fail(
+            "AUTHORIZATION_PENDING",
+            "能力 $capability 需要无障碍授权，当前未开启或未连接；不要重试，" +
+                "先请用户在宿主 App「能力」页权限阶梯里开启无障碍。",
+        )
+        return when (capability) {
+            "host.ui.dump" -> {
+                val dump = service.dump()
+                    ?: return fail("DUMP_FAILED", "读不到当前窗口节点树（锁屏或窗口不可见）。")
+                ok(
+                    "界面结构：${dump.optString("package")}，" +
+                        "${dump.optInt("nodeCount")} 个节点" +
+                        if (dump.optBoolean("truncated")) "（已截断）" else "",
+                    dump,
+                )
+            }
+            "host.ui.screenshot" -> when (val shot = service.screenshot()) {
+                is HostAccessibilityService.Shot.Ok -> ok(
+                    "截屏 ${shot.width}x${shot.height}（JPEG base64 在 value.image）",
+                    JSONObject()
+                        .put("format", "jpeg")
+                        .put("encoding", "base64")
+                        .put("width", shot.width)
+                        .put("height", shot.height)
+                        .put("image", shot.jpegBase64),
+                )
+                is HostAccessibilityService.Shot.Err -> fail(shot.code, shot.message)
+            }
+            "host.ui.tap" -> {
+                val text = args.optString("text")
+                val error = when {
+                    text.isNotEmpty() -> service.tapByText(text)
+                    args.has("x") && args.has("y") -> service.tap(
+                        args.optDouble("x").toFloat(), args.optDouble("y").toFloat(),
+                    )
+                    else -> return fail(
+                        "INVALID_ARGUMENT", "tap 需要 text 或 x+y 坐标（来自最近一次 dump）。",
+                    )
+                }
+                if (error == null) ok("已点击${if (text.isNotEmpty()) "「$text」" else "坐标"}")
+                else fail("TAP_FAILED", error)
+            }
+            "host.ui.swipe" -> {
+                if (!args.has("x1") || !args.has("y1") || !args.has("x2") || !args.has("y2"))
+                    return fail("INVALID_ARGUMENT", "swipe 需要 x1/y1/x2/y2。")
+                val error = service.swipe(
+                    args.optDouble("x1").toFloat(), args.optDouble("y1").toFloat(),
+                    args.optDouble("x2").toFloat(), args.optDouble("y2").toFloat(),
+                    args.optLong("ms", 300),
+                )
+                if (error == null) ok("已滑动") else fail("SWIPE_FAILED", error)
+            }
+            "host.ui.input" -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) return fail("INVALID_ARGUMENT", "input 需要 text。")
+                val error = service.inputText(text, args.optBoolean("append", false))
+                if (error == null) ok("已输入文本") else fail("INPUT_FAILED", error)
+            }
+            "host.ui.key" -> {
+                val name = args.optString("name")
+                if (name.isEmpty()) return fail("INVALID_ARGUMENT", "key 需要 name。")
+                val error = service.key(name)
+                if (error == null) ok("已按 $name") else fail("KEY_FAILED", error)
+            }
             else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
         }
     }

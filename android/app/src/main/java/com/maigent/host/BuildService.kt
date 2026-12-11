@@ -1,9 +1,5 @@
 package com.maigent.host
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
@@ -27,7 +23,7 @@ class BuildService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(3, buildNotification())
+        startForeground(ServiceNotification.ID, ServiceNotification.build(this))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -71,25 +67,6 @@ class BuildService : Service() {
         exitProcess(if (code == 0) 0 else code)
     }
 
-    private fun buildNotification(): Notification {
-        val channelId = "maigent_build"
-        if (Build.VERSION.SDK_INT >= 26) {
-            getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(channelId, "M·Aigent 构建", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return Notification.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("M·Aigent")
-            .setContentText("正在构建服务代码…")
-            .setContentIntent(openIntent)
-            .setOngoing(true)
-            .build()
-    }
 
     companion object {
         const val EXTRA_SCRIPT = "script"

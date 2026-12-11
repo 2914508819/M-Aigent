@@ -7764,3 +7764,41 @@ select {
     min-height: 38px;
   }
 }
+
+/* Smaller composer toolbar buttons (0.2.6.8): attachment +, permission
+ * pill, model database+gear (its ^ chevron removed in Chat.tsx),
+ * effort lightning and context ring all step down a notch; the send
+ * button keeps its size as the primary action. */
+.composer-tools {
+  gap: 6px;
+}
+.composer-tools .icon-button {
+  width: 24px;
+  height: 24px;
+}
+.composer-tools .icon-button svg {
+  width: 15px;
+  height: 15px;
+}
+.permission-button {
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+.composer-actions {
+  gap: 2px;
+}
+.composer-icon-button {
+  gap: 2px;
+  padding: 4px 5px;
+  border-radius: 8px;
+  font-size: 10.5px;
+}
+.model-db-gear {
+  right: -4px;
+  bottom: -3px;
+}
+.context-ring {
+  width: 19px;
+  height: 19px;
+}

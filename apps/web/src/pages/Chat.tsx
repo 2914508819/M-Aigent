@@ -2082,18 +2082,18 @@ export function ChatPage({
                     onClick={() => setPermissionMenuOpen((open) => !open)}
                   >
                     {permissionMode === 'full' ? (
-                      <ShieldAlert size={15} aria-hidden="true" />
+                      <ShieldAlert size={13} aria-hidden="true" />
                     ) : permissionMode === 'off' ? (
-                      <ShieldOff size={15} aria-hidden="true" />
+                      <ShieldOff size={13} aria-hidden="true" />
                     ) : permissionMode === 'read-only' ? (
-                      <ShieldCheck size={15} aria-hidden="true" />
+                      <ShieldCheck size={13} aria-hidden="true" />
                     ) : (
-                      <Shield size={15} aria-hidden="true" />
+                      <Shield size={13} aria-hidden="true" />
                     )}
                     <span className="permission-button-label">
                       {PERMISSION_LABEL[permissionMode]}
                     </span>
-                    <ChevronUp size={13} aria-hidden="true" />
+                    <ChevronUp size={11} aria-hidden="true" />
                   </button>
                 </span>
               </div>
@@ -2164,10 +2164,9 @@ export function ChatPage({
                     }
                   >
                     <span className="model-db-icon">
-                      <Database size={19} aria-hidden="true" />
-                      <Settings size={11} aria-hidden="true" className="model-db-gear" />
+                      <Database size={16} aria-hidden="true" />
+                      <Settings size={9} aria-hidden="true" className="model-db-gear" />
                     </span>
-                    <ChevronUp size={12} aria-hidden="true" />
                   </button>
                 </span>
                 <span className="composer-menu-wrap">
@@ -2220,7 +2219,7 @@ export function ChatPage({
                     }
                   >
                     <Zap
-                      size={18}
+                      size={16}
                       aria-hidden="true"
                       style={{
                         color: effortOption.color,

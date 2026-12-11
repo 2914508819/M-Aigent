@@ -1,9 +1,5 @@
 package com.maigent.host
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.os.Build
@@ -34,7 +30,8 @@ class HostService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        startForeground(1, buildNotification("桥通道运行中 · 服务未启动"))
+        ServiceNotification.cleanUpLegacy(this)
+        startForeground(ServiceNotification.ID, ServiceNotification.build(this))
         bridge = BridgeServer(this).also { it.start() }
         // No Node start here: onCreate also runs when the user merely
         // opens the app after the process died, and that must not
@@ -116,16 +113,10 @@ class HostService : Service() {
             )
             lastStateKey = stateKey
             serviceHealthy = healthy
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(1, buildNotification(
-                when {
-                    healthy -> "桥通道运行中 · 内嵌 Node 服务正常"
-                    watchdogArmed && Prefs.serviceDesired(this) ->
-                        "桥通道运行中 · 正在拉起内嵌 Node 服务…"
-                    else -> "桥通道运行中 · 服务未启动（首页手动启动）"
-                }
-            ))
         }
+        // One shared notification for every foreground service; if the
+        // :node / :build process exiting took it down, put it back.
+        ServiceNotification.ensurePosted(this)
     }
 
     companion object {
@@ -140,24 +131,4 @@ class HostService : Service() {
         @Volatile var watchdogArmed = false
     }
 
-    private fun buildNotification(text: String): Notification {
-        val channelId = "maigent_host"
-        if (Build.VERSION.SDK_INT >= 26) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(
-                NotificationChannel(channelId, "M·Aigent 宿主", NotificationManager.IMPORTANCE_LOW)
-            )
-        }
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return Notification.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle("M·Aigent")
-            .setContentText(text)
-            .setContentIntent(openIntent)
-            .setOngoing(true)
-            .build()
-    }
 }

@@ -11,7 +11,7 @@ BT=$TOOLS/sdk/build-tools/34.0.0
 AJAR=$TOOLS/sdk/platforms/android-34/android.jar
 PROJ=${PROJ:-$HOME/workspace/projects/M-Aigent}
 SRC=$PROJ/android/app/src/main
-WORK=$TOOLS/manual-build-0267
+WORK=$TOOLS/manual-build-0268
 rm -rf $WORK; mkdir -p $WORK/gen $WORK/classes $WORK/dex
 $BT/aapt2 compile --dir $SRC/res -o $WORK/res.zip
 $BT/aapt2 link -o $WORK/base.apk -I $AJAR --manifest $SRC/AndroidManifest.xml --java $WORK/gen $WORK/res.zip
@@ -21,8 +21,8 @@ $BT/d8 --lib $AJAR --min-api 26 --output $WORK/dex $WORK/classes.jar $TOOLS/kotl
 cp $WORK/base.apk $WORK/unsigned.apk
 cd $WORK/dex && zip -q $WORK/unsigned.apk classes.dex
 $BT/zipalign -f -p 4 $WORK/unsigned.apk $WORK/aligned.apk
-$BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.7-debug.apk} $WORK/aligned.apk
-$BT/apksigner verify --verbose ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.7-debug.apk} | head -5
-$BT/aapt2 dump badging ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.7-debug.apk} | head -5
-ls -lh ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.7-debug.apk}
-unzip -l ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.7-debug.apk} 
+$BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.8-debug.apk} $WORK/aligned.apk
+$BT/apksigner verify --verbose ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.8-debug.apk} | head -5
+$BT/aapt2 dump badging ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.8-debug.apk} | head -5
+ls -lh ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.8-debug.apk}
+unzip -l ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-0.2.6.8-debug.apk} 

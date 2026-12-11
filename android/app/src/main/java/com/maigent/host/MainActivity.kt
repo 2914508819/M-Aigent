@@ -66,6 +66,13 @@ class MainActivity : Activity() {
     private val pages = mutableListOf<View>()
     private val navItems = mutableListOf<TextView>()
     private var currentPage = 0
+    // Set by openWeb(): each entry into the workbench loads the root
+    // page afresh, which would stack another history entry under the
+    // current one; clear the back stack once that load finishes so
+    // back at a root page returns to the host shell in one press.
+    // Overlay layers push their own entries after load and are
+    // unaffected.
+    private var clearWebHistoryOnLoad = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val io = Executors.newCachedThreadPool()
     private val handler = Handler(Looper.getMainLooper())
@@ -1408,6 +1415,13 @@ class MainActivity : Activity() {
             userAgentString = "$userAgentString M-Aigent-Host/${Components.APP_VERSION}"
         }
         webView.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (clearWebHistoryOnLoad) {
+                    clearWebHistoryOnLoad = false
+                    view?.clearHistory()
+                }
+            }
+
             override fun onReceivedError(
                 view: WebView?, request: WebResourceRequest?, error: WebResourceError?,
             ) {
@@ -1538,6 +1552,7 @@ class MainActivity : Activity() {
         }
         shell.visibility = View.GONE
         webContainer.visibility = View.VISIBLE
+        clearWebHistoryOnLoad = true
         webView.loadUrl(Prefs.serviceUrl(this))
     }
 

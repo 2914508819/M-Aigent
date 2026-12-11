@@ -309,7 +309,17 @@ export function App() {
     };
   }, []);
   useEffect(() => {
-    location.hash = page;
+    // Bottom-nav pages are peers, not a stack: replace the current
+    // history entry instead of pushing one per switch, so the system
+    // back key at a root page leaves the WebView for the host app
+    // instead of walking back through every tab visited. Preserve
+    // history.state so an open overlay's marker survives.
+    try {
+      window.history.replaceState(window.history.state, '', `#${page}`);
+    } catch {
+      // History unavailable (rare embedded webviews): page state
+      // still drives the UI, the hash just won't reflect it.
+    }
     document.title = `M·Aigent · ${page === 'chat' ? activeProject.name : pageLabel}`;
   }, [page, activeProject.name, pageLabel]);
   useEffect(() => {

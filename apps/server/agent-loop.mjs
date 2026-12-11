@@ -240,6 +240,7 @@ export async function runAgentLoop({
   conversationId,
   history,
   model,
+  reasoningEffort = null,
   toolsEnabled,
   permissionMode,
   signal,
@@ -359,6 +360,7 @@ export async function runAgentLoop({
       const input = {
         channel: inferenceChannel,
         ...(model ? { model } : {}),
+        ...(reasoningEffort && reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
         messages: overrideMessages ?? messages,
         ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
       };

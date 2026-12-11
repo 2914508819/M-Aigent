@@ -611,6 +611,8 @@ globalThis.fetch = async (input, options) => {
       bootId: 'test-boot',
     });
   }
+  if (path === '/api/context-estimate' && method === 'GET')
+    return json({ systemTokens: 8300, toolTokens: 9300, toolsEnabled: 40 });
   if (path === '/api/health' && method === 'GET')
     return json({ service: 'm-aigent', version: '0.2.2.0', bootId: healthBootId });
   if (path === '/api/workspace') return json({ rootDirectory: '/root', projects: serverProjects });
@@ -1299,9 +1301,13 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
     exact: true,
   }) as HTMLTextAreaElement;
   assert.equal(textbox.disabled, false);
-  const modelPicker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
-  assert.equal((modelPicker as HTMLSelectElement).value, 'fake/fake-model-1');
-  assert.ok(within(modelPicker).getByRole('option', { name: /fake\/fake-model-2/ }));
+  const modelPicker = await screen.findByRole('button', {
+    name: '选择模型，当前fake/fake-model-1',
+    exact: true,
+  });
+  await user.click(modelPicker);
+  assert.ok(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
+  await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   // Chat topbar is one clean row: drawer + folder/project name on the left,
   // new conversation + theme toggle on the right. No help (?), no 已连接,
   // and no second row.
@@ -1319,9 +1325,11 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
     exact: true,
   });
   assert.equal(pickerButton.querySelectorAll('svg').length, 1);
-  // Model picker has a single expand arrow (custom icon; native hidden
-  // via appearance:none in styles.css).
-  assert.equal(modelPicker.closest('.model-picker')?.querySelectorAll('svg').length, 1);
+  // Model picker is the database+gear icon button (DSHA-style), with
+  // the lightning effort button and context ring beside it.
+  assert.ok(modelPicker.querySelector('.model-db-icon'));
+  assert.ok(screen.getByRole('button', { name: /推理等级，当前默认 Auto/ }));
+  assert.ok(screen.getByRole('button', { name: /上下文用量/ }));
   // Composer footnote is dsh-style stat pills, not the old hint text.
   assert.equal(screen.queryByText(/会话保存在服务端/), null);
   const sessionPill = screen.getByRole('button', { name: '会话统计', exact: true });
@@ -2982,33 +2990,47 @@ test('损坏本地缓存恢复默认，页面不白屏', async () => {
 
 test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型', async () => {
   const user = await start();
-  const picker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
-  assert.equal((picker as HTMLSelectElement).value, 'fake/fake-model-1');
+  const picker = await screen.findByRole('button', {
+    name: '选择模型，当前fake/fake-model-1',
+    exact: true,
+  });
   assert.ok(
     fetchRequests.some(
       ({ url, method }) => url === '/api/model-gateway/models' && method === 'GET',
     ),
   );
-  await user.selectOptions(picker, 'fake/fake-model-2');
+  await user.click(picker);
+  await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
+  // Lightning effort menu: pick 极高 Max, persisted and sent along.
+  await user.click(screen.getByRole('button', { name: /推理等级，当前默认 Auto/ }));
+  await user.click(screen.getByRole('menuitemradio', { name: /极高 · Max/ }));
+  assert.equal(localStorage.getItem('m-aigent.reasoning-effort'), 'max');
   await sendMessage(user, '你好');
   await waitFor(() => assert.equal(messagePosts.length, 1));
   assert.equal(messagePosts[0].model, 'fake/fake-model-2');
+  assert.equal(messagePosts[0].reasoningEffort, 'max');
   // A fresh mount restores the persisted choice.
   cleanup();
   await start();
-  const restored = await screen.findByRole('combobox', { name: '选择模型', exact: true });
-  assert.equal((restored as HTMLSelectElement).value, 'fake/fake-model-2');
+  await screen.findByRole('button', {
+    name: '选择模型，当前fake/fake-model-2',
+    exact: true,
+  });
 });
 
 test('切模型后发送不丢会话，流式回复落库', async () => {
   const user = await start();
-  const picker = await screen.findByRole('combobox', { name: '选择模型', exact: true });
+  const picker = await screen.findByRole('button', {
+    name: '选择模型，当前fake/fake-model-1',
+    exact: true,
+  });
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第一句');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitForSaved('第一句');
   const conversationId = state().activeConversationId;
-  await user.selectOptions(picker, 'fake/fake-model-2');
+  await user.click(picker);
+  await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(state().activeConversationId, conversationId);
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '切模型后第二句');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));

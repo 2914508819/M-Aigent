@@ -100,6 +100,7 @@ export interface ConversationInput {
   projectId: string;
   title?: string;
 }
+export type ReasoningEffort = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'max';
 export interface UserMessageInput {
   id: string;
   text: string;
@@ -110,6 +111,8 @@ export interface UserMessageInput {
   toolsEnabled?: boolean;
   /** DSH-style permission tier for this call; not stored with the message. */
   permissionMode?: 'read-only' | 'workspace' | 'full' | 'auto-review' | 'off';
+  /** Thinking level for this call; auto = upstream default. Not stored. */
+  reasoningEffort?: ReasoningEffort;
 }
 export interface ImportMessageInput extends UserMessageInput {
   role: MessageRole;
@@ -145,7 +148,7 @@ export function validateRenameInput(value: unknown): { title: string };
 export function validatePinInput(value: unknown): { pinned: boolean };
 export function validateUserMessageInput(
   value: unknown,
-): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled' | 'permissionMode'>>;
+): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled' | 'permissionMode' | 'reasoningEffort'>>;
 export function validateImportInput(value: unknown): {
   migrationId: string;
   conversations: Array<

@@ -1271,8 +1271,14 @@ export function App() {
                 void chats.decideApproval(activeConversation.id, approvalId, decision)
               }
               retryMessage={chats.retry}
-              regenerateMessage={(messageId, model, permissionMode) =>
-                void chats.regenerate(activeConversation.id, messageId, model, permissionMode)
+              regenerateMessage={(messageId, model, permissionMode, reasoningEffort) =>
+                void chats.regenerate(
+                  activeConversation.id,
+                  messageId,
+                  model,
+                  permissionMode,
+                  reasoningEffort,
+                )
               }
               selectMessageVersion={(messageId, index) =>
                 void chats.selectVersion(activeConversation.id, messageId, index)
@@ -1281,7 +1287,7 @@ export function App() {
               rollbackMessage={(messageId) =>
                 chats.rollbackMessage(activeConversation.id, messageId)
               }
-              editMessage={(messageId, text, attachments, model, permissionMode) =>
+              editMessage={(messageId, text, attachments, model, permissionMode, reasoningEffort) =>
                 chats.editMessage(
                   activeConversation.id,
                   messageId,
@@ -1289,6 +1295,7 @@ export function App() {
                   attachments,
                   model,
                   permissionMode,
+                  reasoningEffort,
                 )
               }
               openMigration={() => navigate('settings')}

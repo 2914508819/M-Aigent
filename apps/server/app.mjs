@@ -69,6 +69,13 @@ const GATEWAY_MUTATIONS = new Map([
   ['/api/model-gateway/redact-rules', 'saveRedactRules'],
 ]);
 
+// Same CJK-aware token heuristic as the web UI (Chat.tsx).
+function estimateTokens(text) {
+  let cjk = 0;
+  for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
+  return Math.ceil(cjk + (text.length - cjk) / 4);
+}
+
 function sendJson(response, status, value) {
   if (response.destroyed || response.writableEnded) return;
   const body = JSON.stringify(value);
@@ -873,6 +880,7 @@ export async function createApp(options = {}) {
     conversationId,
     history,
     model,
+    reasoningEffort,
     toolsEnabled,
     permissionMode,
     initialConversation,
@@ -951,6 +959,7 @@ export async function createApp(options = {}) {
           conversationId,
           history: await withPersonaContext(conversationId, turnHistory),
           model,
+          reasoningEffort,
           toolsEnabled,
           permissionMode,
           signal: controller.signal,
@@ -1414,6 +1423,35 @@ export async function createApp(options = {}) {
                 );
             sendJson(response, 200, { file });
           }
+        } else if (pathname === '/api/context-estimate') {
+          // Context-window breakdown for the composer ring: system
+          // prompt (persona/memory injection) and enabled tool
+          // definitions, estimated from their real text with the same
+          // CJK-aware heuristic the UI uses for dialogue. Estimates,
+          // labelled as such client-side; never invented constants.
+          allowMethod(request, response, ['GET']);
+          const params = new URL(request.url, origin).searchParams;
+          let projectId = params.get('projectId') ?? ROOT_PROJECT_ID;
+          let context;
+          try {
+            context = await capabilities.personaMemory.contextMessages(projectId);
+          } catch {
+            projectId = ROOT_PROJECT_ID;
+            context = await capabilities.personaMemory.contextMessages(projectId);
+          }
+          const catalog = await capabilities.toolCatalog();
+          const toolText = catalog
+            .filter((tool) => tool.enabled)
+            .map(
+              (tool) =>
+                `${tool.name}\n${tool.description ?? ''}\n${JSON.stringify(tool.inputSchema ?? {})}`,
+            )
+            .join('\n');
+          sendJson(response, 200, {
+            systemTokens: estimateTokens(context.map((m) => m.content).join('\n')),
+            toolTokens: estimateTokens(toolText),
+            toolsEnabled: catalog.filter((tool) => tool.enabled).length,
+          });
         } else if (pathname === '/api/capabilities') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, await capabilities.catalog(conversationId()));
@@ -1736,7 +1774,7 @@ export async function createApp(options = {}) {
           const payload = await readJson(request, bodyLimit);
           fields(
             payload,
-            ['text', 'attachments', 'model', 'toolsEnabled', 'permissionMode'],
+            ['text', 'attachments', 'model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
             '编辑消息请求',
           );
           if (typeof modelGateway.chat !== 'function')
@@ -1762,6 +1800,7 @@ export async function createApp(options = {}) {
                 ? payload.model
                 : process.env.MAIGENT_MODEL,
             toolsEnabled: payload.toolsEnabled,
+            reasoningEffort: payload.reasoningEffort,
             permissionMode: payload.permissionMode,
             initialConversation: edited.conversation,
             doneExtras: () =>
@@ -1784,7 +1823,7 @@ export async function createApp(options = {}) {
           requireMutationHeaders(request);
           const [, , , id, , messageId] = pathname.split('/');
           const payload = await readJson(request, bodyLimit);
-          fields(payload, ['model', 'toolsEnabled', 'permissionMode'], '重新生成请求');
+          fields(payload, ['model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'], '重新生成请求');
           if (
             payload.model !== undefined &&
             (typeof payload.model !== 'string' ||
@@ -1804,6 +1843,15 @@ export async function createApp(options = {}) {
               400,
               'INVALID_PERMISSION_MODE',
               'permissionMode 不是有效的授权档位。',
+            );
+          if (
+            payload.reasoningEffort !== undefined &&
+            !['auto', 'off', 'low', 'medium', 'high', 'max'].includes(payload.reasoningEffort)
+          )
+            throw new AppError(
+              400,
+              'INVALID_REASONING_EFFORT',
+              'reasoningEffort 不是有效的推理等级。',
             );
           const { conversation } = await chatStore.getConversation(id);
           const assistantIndex = conversation.messages.findIndex(
@@ -1831,6 +1879,7 @@ export async function createApp(options = {}) {
                 ? payload.model
                 : process.env.MAIGENT_MODEL,
             toolsEnabled: payload.toolsEnabled,
+            reasoningEffort: payload.reasoningEffort,
             permissionMode: payload.permissionMode,
             initialConversation: conversation,
             persist: (reply) => chatStore.addAssistantVersion(id, messageId, reply),
@@ -1916,6 +1965,7 @@ export async function createApp(options = {}) {
                   ? payload.model
                   : process.env.MAIGENT_MODEL,
               toolsEnabled: payload.toolsEnabled,
+            reasoningEffort: payload.reasoningEffort,
               permissionMode: payload.permissionMode,
               initialConversation: saved.conversation,
               replayed: saved.replayed,
@@ -1958,6 +2008,9 @@ export async function createApp(options = {}) {
                       ? 'gateway'
                       : 'direct',
                   ...(selectedModel ? { model: selectedModel } : {}),
+                  ...(payload.reasoningEffort && payload.reasoningEffort !== 'auto'
+                    ? { reasoningEffort: payload.reasoningEffort }
+                    : {}),
                   messages: await withPersonaContext(id, history),
                 });
                 const result = await chatStore.appendAssistantMessage(id, {
@@ -2017,7 +2070,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|scheduled-tasks|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|context-estimate|scheduled-tasks|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

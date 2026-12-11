@@ -361,7 +361,22 @@ function upstreamError(status, parsed, key) {
   );
 }
 
-function directRequest(entry, modelName, messages, stream, tools = null) {
+// Thinking level -> upstream parameter. auto sends nothing (upstream
+// default); off asks for no reasoning; max maps to xhigh (the top
+// effort OpenAI-style APIs accept). Chat protocol uses the flat
+// reasoning_effort field, Responses nests reasoning.effort.
+export function reasoningParams(useResponses, reasoningEffort) {
+  if (!reasoningEffort || reasoningEffort === 'auto') return {};
+  const effort =
+    reasoningEffort === 'off'
+      ? 'none'
+      : reasoningEffort === 'max'
+        ? 'xhigh'
+        : reasoningEffort;
+  return useResponses ? { reasoning: { effort } } : { reasoning_effort: effort };
+}
+
+function directRequest(entry, modelName, messages, stream, tools = null, reasoningEffort = null) {
   const useResponses = typeof entry.responses === 'string' && entry.responses;
   const base = useResponses ? entry.responses : entry.chat;
   if (!base || !entry.key) {
@@ -384,6 +399,7 @@ function directRequest(entry, modelName, messages, stream, tools = null) {
         model: modelName,
         input: responsesInput(messages),
         ...(stream ? { stream: true } : {}),
+        ...reasoningParams(true, reasoningEffort),
         ...(withTools ? { tools: responsesTools(tools), tool_choice: 'auto' } : {}),
       }
     : {
@@ -391,6 +407,7 @@ function directRequest(entry, modelName, messages, stream, tools = null) {
         messages: chatMessages(messages),
         stream: !!stream,
         ...(stream ? { stream_options: { include_usage: true } } : {}),
+        ...reasoningParams(false, reasoningEffort),
         ...(withTools ? { tools: chatTools(tools), tool_choice: 'auto' } : {}),
       };
   return { useResponses, url, headers, payload };
@@ -461,6 +478,7 @@ export async function directChat(entry, modelName, messages, env = process.env, 
     messages,
     false,
     options.tools ?? null,
+    options.reasoningEffort ?? null,
   );
   let result;
   try {
@@ -495,6 +513,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
     signal,
     idleTimeoutMs,
     tools = null,
+    reasoningEffort = null,
   } = options;
   const idleMs = idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   const { useResponses, url, headers, payload } = directRequest(
@@ -503,6 +522,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
     messages,
     true,
     tools,
+    reasoningEffort,
   );
   const controller = new AbortController();
   let idleTimer = null;

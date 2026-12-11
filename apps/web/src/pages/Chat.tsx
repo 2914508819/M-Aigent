@@ -39,8 +39,10 @@ import {
   ChevronUp,
   Smartphone,
   ShieldAlert,
+  Settings,
   Sparkles,
   Wrench,
+  Zap,
   X,
 } from 'lucide-react';
 import { Badge, IconButton } from '../components';
@@ -55,7 +57,11 @@ import type {
   ReplySegment,
   ToolStepSummary,
 } from '../domain/types';
-import { attachmentUrl, uploadAttachment } from '../conversation-runtime';
+import {
+  attachmentUrl,
+  uploadAttachment,
+  type ReasoningEffort,
+} from '../conversation-runtime';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
 import {
@@ -82,6 +88,25 @@ const FilePreviewCard = lazy(() =>
 );
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
+export const REASONING_EFFORT_KEY = 'm-aigent.reasoning-effort';
+
+// Thinking levels (DSHA-style lightning): colour carries the level.
+// auto sends no parameter (upstream default); the rest map server-side
+// to reasoning_effort / reasoning.effort (max -> xhigh, off -> none).
+export const EFFORT_OPTIONS: Array<{
+  id: ReasoningEffort;
+  label: string;
+  en: string;
+  color: string;
+  filled: boolean;
+}> = [
+  { id: 'auto', label: '默认', en: 'Auto', color: '#22c55e', filled: true },
+  { id: 'off', label: '关', en: 'Off', color: '#ef4444', filled: true },
+  { id: 'low', label: '低', en: 'Low', color: 'currentColor', filled: false },
+  { id: 'medium', label: '中', en: 'Medium', color: '#3b82f6', filled: true },
+  { id: 'high', label: '高', en: 'High', color: '#eab308', filled: true },
+  { id: 'max', label: '极高', en: 'Max', color: '#d946ef', filled: true },
+];
 
 function messageTime(message: ChatMessage) {
   if (!message.createdAt) return '';
@@ -656,6 +681,7 @@ export function ChatPage({
     attachments: MessageAttachment[],
     model?: string,
     permissionMode?: PermissionMode,
+    reasoningEffort?: ReasoningEffort,
   ) => Promise<boolean>;
   // Mid-generation append (纠偏) while the AI is working.
   appendMessage?: (
@@ -664,9 +690,15 @@ export function ChatPage({
     attachments: MessageAttachment[],
     model?: string,
     permissionMode?: PermissionMode,
+    reasoningEffort?: ReasoningEffort,
   ) => Promise<boolean>;
   retryMessage: (id: string) => void;
-  regenerateMessage?: (messageId: string, model?: string, permissionMode?: PermissionMode) => void;
+  regenerateMessage?: (
+    messageId: string,
+    model?: string,
+    permissionMode?: PermissionMode,
+    reasoningEffort?: ReasoningEffort,
+  ) => void;
   selectMessageVersion?: (messageId: string, index: number) => void;
   // Long-press user message menu: 分支 / 编辑 / 删除（回退）.
   branchMessage?: (messageId: string) => Promise<boolean>;
@@ -677,6 +709,7 @@ export function ChatPage({
     attachments: MessageAttachment[],
     model?: string,
     permissionMode?: PermissionMode,
+    reasoningEffort?: ReasoningEffort,
   ) => Promise<boolean>;
   openMigration: () => void;
   openStatus: () => void;
@@ -699,6 +732,55 @@ export function ChatPage({
   const [selectedModel, setSelectedModel] = useState(
     () => localStorage.getItem(SELECTED_MODEL_KEY) ?? '',
   );
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
+    const stored = localStorage.getItem(REASONING_EFFORT_KEY);
+    return EFFORT_OPTIONS.some((option) => option.id === stored)
+      ? (stored as ReasoningEffort)
+      : 'auto';
+  });
+  const chooseEffort = (id: ReasoningEffort) => {
+    setReasoningEffort(id);
+    localStorage.setItem(REASONING_EFFORT_KEY, id);
+    setComposerMenu(null);
+  };
+  // One composer popover at a time: model / effort / context ring.
+  const [composerMenu, setComposerMenu] = useState<'model' | 'effort' | 'context' | null>(null);
+  useEffect(() => {
+    setComposerMenu(null);
+  }, [conversation.id]);
+  useEffect(() => {
+    if (!composerMenu) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setComposerMenu(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [composerMenu]);
+  // System/tool context sizes come from the server estimate (real
+  // persona text + enabled tool definitions); dialogue is estimated
+  // locally from the visible messages. All labelled 约 in the UI.
+  const [contextEstimate, setContextEstimate] = useState<{
+    systemTokens: number;
+    toolTokens: number;
+  } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    fetch(`/api/context-estimate?projectId=${encodeURIComponent(project.id)}`, {
+      cache: 'no-store',
+    })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((result) => {
+        if (alive && result && typeof result.systemTokens === 'number')
+          setContextEstimate({
+            systemTokens: result.systemTokens,
+            toolTokens: result.toolTokens ?? 0,
+          });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [project.id, conversation.id]);
   useEffect(() => {
     let alive = true;
     modelGatewayClient
@@ -1050,6 +1132,7 @@ export function ChatPage({
         files,
         selectedModel || undefined,
         permissionMode,
+        reasoningEffort,
       );
     } finally {
       sendLock.current = false;
@@ -1074,6 +1157,7 @@ export function ChatPage({
           appendFiles.map((item) => item.ref),
           selectedModel || undefined,
           permissionMode,
+          reasoningEffort,
         );
         if (ok) {
           setAppendedNotes((notes) => [...notes, appendText || '附件']);
@@ -1107,6 +1191,7 @@ export function ChatPage({
           editingFiles.map((item) => item.ref),
           selectedModel || undefined,
           permissionMode,
+          reasoningEffort,
         );
         if (ok) {
           textarea.current?.focus();
@@ -1194,7 +1279,7 @@ export function ChatPage({
   // version of this assistant reply, switchable with <1/2>.
   function regenerate(message: ChatMessage) {
     if (sending || !writable) return;
-    regenerateMessage?.(message.id, selectedModel || undefined, permissionMode);
+    regenerateMessage?.(message.id, selectedModel || undefined, permissionMode, reasoningEffort);
   }
 
   async function addFiles(files: FileList | File[]) {
@@ -1258,6 +1343,24 @@ export function ChatPage({
   const tps = modelMs > 0 && outputTokens > 0 ? outputTokens / (modelMs / 1000) : null;
   const ttftAvgMs =
     usageStats && usageStats.ttftCount > 0 ? usageStats.ttftTotalMs / usageStats.ttftCount : null;
+  // Context-window ring: dialogue estimated from visible messages,
+  // system/tools from the server estimate; window from the selected
+  // model's declared contextWindow (unknown -> ring shows usage only).
+  const dialogueTokens = visibleMessages.reduce(
+    (sum, m) => sum + estimateTokens(m.text ?? ''),
+    0,
+  );
+  const systemTokens = contextEstimate?.systemTokens ?? 0;
+  const toolTokens = permissionMode === 'off' ? 0 : (contextEstimate?.toolTokens ?? 0);
+  const contextUsed = systemTokens + toolTokens + dialogueTokens;
+  const contextWindow =
+    models?.find((model) => model.id === selectedModel)?.contextWindow ?? null;
+  const contextPercent =
+    contextWindow && contextWindow > 0
+      ? Math.min(100, Math.round((contextUsed / contextWindow) * 100))
+      : null;
+  const effortOption =
+    EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ?? EFFORT_OPTIONS[0];
 
   // Streaming reply body (reasoning fold + interleaved timeline),
   // shared by the bottom streaming article for a fresh send and by
@@ -1993,40 +2096,222 @@ export function ChatPage({
                     <ChevronUp size={13} aria-hidden="true" />
                   </button>
                 </span>
-                {models === null ? (
-                  <span className="model-placeholder" title="正在从 Magpie 读取模型列表">
-                    <span className="model-dot" />
-                    读取模型中…
-                  </span>
-                ) : models.length === 0 ? (
-                  <span className="model-placeholder model-empty">
-                    <span className="model-dot" />
-                    {modelError ? '模型列表不可用' : '尚无可用模型'}
-                    <a href="/magpie/" target="_blank" rel="noreferrer">
-                      去 Magpie 添加供应商
-                    </a>
-                  </span>
-                ) : (
-                  <label className="model-picker" title="模型来自内置 Magpie 服务接口">
-                    <span className="model-dot" />
-                    <select
-                      aria-label="选择模型"
-                      value={selectedModel}
-                      onChange={(event) => chooseModel(event.target.value)}
-                    >
-                      {models.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.id}
-                          {model.contextWindow
-                            ? ` · ${Math.round(model.contextWindow / 1000)}K`
-                            : ''}
-                        </option>
-                      ))}
-                    </select>
-                    <ChevronDown size={12} />
-                  </label>
-                )}
               </div>
+              <div className="composer-actions">
+                {composerMenu && (
+                  <button
+                    type="button"
+                    className="composer-menu-backdrop"
+                    aria-label="关闭菜单"
+                    onClick={() => setComposerMenu(null)}
+                  />
+                )}
+                <span className="composer-menu-wrap">
+                  {composerMenu === 'model' && (
+                    <span className="composer-menu composer-menu-model" role="menu" aria-label="选择模型">
+                      <span className="composer-menu-head">
+                        <span>模型</span>
+                        <small>{selectedModel || '未选择'}</small>
+                      </span>
+                      {models === null ? (
+                        <span className="composer-menu-note">读取模型中…</span>
+                      ) : models.length === 0 ? (
+                        <span className="composer-menu-note">
+                          {modelError ? '模型列表不可用' : '尚无可用模型'}
+                          <a href="/magpie/" target="_blank" rel="noreferrer">
+                            去 Magpie 添加供应商
+                          </a>
+                        </span>
+                      ) : (
+                        models.map((model) => (
+                          <button
+                            type="button"
+                            key={model.id}
+                            role="menuitemradio"
+                            aria-checked={selectedModel === model.id}
+                            className={`composer-menu-item${selectedModel === model.id ? ' selected' : ''}`}
+                            onClick={() => {
+                              chooseModel(model.id);
+                              setComposerMenu(null);
+                            }}
+                          >
+                            <span className="composer-menu-item-main">
+                              <span className="composer-menu-item-name">
+                                {model.name || model.id}
+                              </span>
+                              <small>
+                                {model.id}
+                                {model.contextWindow
+                                  ? ` · ${formatCompactTokens(model.contextWindow)} 上下文`
+                                  : ''}
+                              </small>
+                            </span>
+                            {selectedModel === model.id && <Check size={17} aria-hidden="true" />}
+                          </button>
+                        ))
+                      )}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="composer-icon-button"
+                    aria-haspopup="menu"
+                    aria-expanded={composerMenu === 'model'}
+                    aria-label={`选择模型，当前${selectedModel || '未选择'}`}
+                    title={selectedModel ? `模型：${selectedModel}` : '选择模型'}
+                    onClick={() =>
+                      setComposerMenu(composerMenu === 'model' ? null : 'model')
+                    }
+                  >
+                    <span className="model-db-icon">
+                      <Database size={19} aria-hidden="true" />
+                      <Settings size={11} aria-hidden="true" className="model-db-gear" />
+                    </span>
+                    <ChevronUp size={12} aria-hidden="true" />
+                  </button>
+                </span>
+                <span className="composer-menu-wrap">
+                  {composerMenu === 'effort' && (
+                    <span className="composer-menu" role="menu" aria-label="推理等级">
+                      <span className="composer-menu-head">
+                        <span>推理等级</span>
+                        <small>
+                          {effortOption.label} · {effortOption.en}
+                        </small>
+                      </span>
+                      {EFFORT_OPTIONS.map((option) => (
+                        <button
+                          type="button"
+                          key={option.id}
+                          role="menuitemradio"
+                          aria-checked={reasoningEffort === option.id}
+                          className={`composer-menu-item${reasoningEffort === option.id ? ' selected' : ''}`}
+                          onClick={() => chooseEffort(option.id)}
+                        >
+                          <Zap
+                            size={17}
+                            aria-hidden="true"
+                            style={{
+                              color: option.color,
+                              fill: option.filled ? option.color : 'none',
+                            }}
+                          />
+                          <span className="composer-menu-item-main">
+                            <span className="composer-menu-item-name">
+                              {option.label} · {option.en}
+                            </span>
+                          </span>
+                          {reasoningEffort === option.id && (
+                            <Check size={17} aria-hidden="true" />
+                          )}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="composer-icon-button effort-button"
+                    aria-haspopup="menu"
+                    aria-expanded={composerMenu === 'effort'}
+                    aria-label={`推理等级，当前${effortOption.label} ${effortOption.en}`}
+                    title={`推理等级：${effortOption.label} · ${effortOption.en}`}
+                    onClick={() =>
+                      setComposerMenu(composerMenu === 'effort' ? null : 'effort')
+                    }
+                  >
+                    <Zap
+                      size={18}
+                      aria-hidden="true"
+                      style={{
+                        color: effortOption.color,
+                        fill: effortOption.filled ? effortOption.color : 'none',
+                      }}
+                    />
+                    <span>{effortOption.en}</span>
+                  </button>
+                </span>
+                <span className="composer-menu-wrap">
+                  {composerMenu === 'context' && (
+                    <span
+                      className="composer-menu composer-menu-context"
+                      role="dialog"
+                      aria-label="上下文用量"
+                    >
+                      <span className="context-head">
+                        <span>
+                          上下文已用{' '}
+                          <strong>
+                            {contextPercent != null ? `${contextPercent}%` : '—'}
+                          </strong>
+                        </span>
+                        <span>
+                          ~{formatCompactTokens(contextUsed)}
+                          {contextWindow ? ` / ${formatCompactTokens(contextWindow)}` : ''}
+                        </span>
+                      </span>
+                      <span className="context-bar" aria-hidden="true">
+                        <span
+                          className="context-bar-system"
+                          style={{
+                            width: `${contextWindow ? Math.min(100, (systemTokens / contextWindow) * 100) : 0}%`,
+                          }}
+                        />
+                        <span
+                          className="context-bar-tools"
+                          style={{
+                            width: `${contextWindow ? Math.min(100, (toolTokens / contextWindow) * 100) : 0}%`,
+                          }}
+                        />
+                        <span
+                          className="context-bar-dialogue"
+                          style={{
+                            width: `${contextWindow ? Math.min(100, (dialogueTokens / contextWindow) * 100) : 0}%`,
+                          }}
+                        />
+                      </span>
+                      <span className="context-row">
+                        <i className="context-dot context-dot-system" />
+                        系统提示词
+                        <strong>~{formatCompactTokens(systemTokens)}</strong>
+                      </span>
+                      <span className="context-row">
+                        <i className="context-dot context-dot-tools" />
+                        工具定义
+                        <strong>~{formatCompactTokens(toolTokens)}</strong>
+                      </span>
+                      <span className="context-row">
+                        <i className="context-dot context-dot-dialogue" />
+                        对话消息
+                        <strong>~{formatCompactTokens(dialogueTokens)}</strong>
+                      </span>
+                      <span className="composer-menu-note">
+                        按文本估算{contextWindow ? '' : '；当前模型未声明上下文窗口'}。
+                      </span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="composer-icon-button context-ring-button"
+                    aria-haspopup="dialog"
+                    aria-expanded={composerMenu === 'context'}
+                    aria-label={`上下文用量${contextPercent != null ? ` ${contextPercent}%` : ''}`}
+                    title="上下文用量"
+                    onClick={() =>
+                      setComposerMenu(composerMenu === 'context' ? null : 'context')
+                    }
+                  >
+                    <svg viewBox="0 0 36 36" className="context-ring" aria-hidden="true">
+                      <circle className="context-ring-track" cx="18" cy="18" r="15.5" />
+                      <circle
+                        className="context-ring-value"
+                        cx="18"
+                        cy="18"
+                        r="15.5"
+                        strokeDasharray={`${((contextPercent ?? 0) / 100) * 97.4} 97.4`}
+                      />
+                    </svg>
+                  </button>
+                </span>
               {sending ? (
                 <span className="composer-send-actions">
                   <button
@@ -2068,6 +2353,7 @@ export function ChatPage({
                   <ArrowUp size={19} strokeWidth={2} />
                 </button>
               )}
+              </div>
             </div>
           </form>
           <div className="composer-footnote">

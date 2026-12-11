@@ -33,6 +33,7 @@ import {
   type ApprovalRequestEvent,
   type LegacyArchive,
   type PendingMessage,
+  type ReasoningEffort,
   type ServerConversation,
   type StreamHandlers,
 } from './conversation-runtime';
@@ -790,6 +791,9 @@ export function useConversations({
               ...(pending.permissionMode !== undefined
                 ? { permissionMode: pending.permissionMode }
                 : {}),
+              ...(pending.reasoningEffort !== undefined
+                ? { reasoningEffort: pending.reasoningEffort }
+                : {}),
             },
             stream.handlers,
           );
@@ -936,6 +940,7 @@ export function useConversations({
       attachments: import('./domain/types').MessageAttachment[],
       model?: string,
       permissionMode?: PermissionMode,
+      reasoningEffort?: ReasoningEffort,
     ) => {
       if (project.kind !== 'project' && project.kind !== 'root') {
         context.current.notify('旧版记录只读，可在设置中迁移后继续发送。');
@@ -957,6 +962,7 @@ export function useConversations({
         attachments,
         ...(model ? { model } : {}),
         ...(permissionMode !== undefined ? { permissionMode } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         createdAt: new Date().toISOString(),
         status: 'sending',
       };
@@ -984,6 +990,7 @@ export function useConversations({
       attachments: import('./domain/types').MessageAttachment[],
       model?: string,
       permissionMode?: PermissionMode,
+      reasoningEffort?: ReasoningEffort,
     ) => {
       try {
         const result = await appendDuringGeneration(conversation.id, {
@@ -992,6 +999,7 @@ export function useConversations({
           ...(attachments.length ? { attachments } : {}),
           ...(model ? { model } : {}),
           ...(permissionMode !== undefined ? { permissionMode } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
         });
         apply([result.conversation]);
         context.current.notify(result.note ?? '已追加：模型会在下一轮看到你的纠偏。');
@@ -1032,6 +1040,7 @@ export function useConversations({
       messageId: string,
       model?: string,
       permissionMode?: PermissionMode,
+      reasoningEffort?: ReasoningEffort,
     ) => {
       const key = `regen:${messageId}`;
       if (inflight.current.has(key)) return;
@@ -1055,6 +1064,7 @@ export function useConversations({
             {
               ...(model ? { model } : {}),
               ...(permissionMode !== undefined ? { permissionMode } : {}),
+              ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
             },
             stream.handlers,
           );
@@ -1167,6 +1177,7 @@ export function useConversations({
       attachments: import('./domain/types').MessageAttachment[],
       model?: string,
       permissionMode?: PermissionMode,
+      reasoningEffort?: ReasoningEffort,
     ) => {
       const key = `edit:${messageId}`;
       if (inflight.current.has(key)) return false;
@@ -1208,6 +1219,7 @@ export function useConversations({
               attachments,
               ...(model ? { model } : {}),
               ...(permissionMode !== undefined ? { permissionMode } : {}),
+              ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
             },
             stream.handlers,
           );

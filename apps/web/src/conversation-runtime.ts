@@ -6,12 +6,14 @@ import type {
   ConversationSnapshot,
   UserMessageInput as MessageInput,
   ImportInput as LegacyImport,
+  ReasoningEffort,
 } from '../../shared/chat-contract.mjs';
 export type {
   ServerConversation,
   ConversationSnapshot,
   UserMessageInput as MessageInput,
   ImportInput as LegacyImport,
+  ReasoningEffort,
 } from '../../shared/chat-contract.mjs';
 export interface LegacyArchive {
   version: 1;
@@ -504,7 +506,7 @@ export async function appendMessageStream(
 export async function regenerateMessageStream(
   conversationId: string,
   messageId: string,
-  input: { model?: string; permissionMode?: PermissionMode },
+  input: { model?: string; permissionMode?: PermissionMode; reasoningEffort?: ReasoningEffort },
   handlers: StreamHandlers = {},
 ) {
   return streamReply(
@@ -525,6 +527,7 @@ export async function editMessageStream(
     attachments: MessageInput['attachments'];
     model?: string;
     permissionMode?: PermissionMode;
+    reasoningEffort?: ReasoningEffort;
   },
   handlers: StreamHandlers = {},
 ) {
@@ -539,12 +542,13 @@ async function streamReply(
   path: string,
   input:
     | MessageInput
-    | { model?: string; permissionMode?: PermissionMode }
+    | { model?: string; permissionMode?: PermissionMode; reasoningEffort?: ReasoningEffort }
     | {
         text: string;
         attachments: MessageInput['attachments'];
         model?: string;
         permissionMode?: PermissionMode;
+        reasoningEffort?: ReasoningEffort;
       },
   handlers: StreamHandlers = {},
 ): Promise<{

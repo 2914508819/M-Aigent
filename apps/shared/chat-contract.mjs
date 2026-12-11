@@ -137,7 +137,7 @@ export function validatePinInput(value) {
 export function validateUserMessageInput(value) {
   object(
     value,
-    ['id', 'text', 'attachments', 'model', 'toolsEnabled', 'permissionMode'],
+    ['id', 'text', 'attachments', 'model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
     '发送消息请求',
   );
   // model selects the Magpie provider/model for this call only, and
@@ -158,6 +158,11 @@ export function validateUserMessageInput(value) {
     !['read-only', 'workspace', 'full', 'auto-review', 'off'].includes(value.permissionMode)
   )
     fail('INVALID_PERMISSION_MODE', 'permissionMode 不是有效的授权档位。');
+  if (
+    value.reasoningEffort !== undefined &&
+    !['auto', 'off', 'low', 'medium', 'high', 'max'].includes(value.reasoningEffort)
+  )
+    fail('INVALID_REASONING_EFFORT', 'reasoningEffort 不是有效的推理等级。');
   return messageContent(value, CHAT_LIMITS.text);
 }
 

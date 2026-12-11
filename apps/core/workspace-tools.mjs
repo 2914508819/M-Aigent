@@ -18,59 +18,59 @@ export const SHELL_DEFAULT_TIMEOUT_MS = 60_000;
 export const SHELL_MAX_TIMEOUT_MS = 110_000;
 export const SHELL_OUTPUT_MAX_BYTES = 64 * 1024;
 
-const known = (status, code, message) =>
+export const knownToolError = (status, code, message) =>
   new AppError(status, code, message, { knownFailure: true });
 const inside = (root, target) => target === root || target.startsWith(`${root}${path.sep}`);
 
-async function projectRoot(resolveProjectDirectory, context) {
+export async function projectRoot(resolveProjectDirectory, context) {
   if (!context?.projectId)
-    throw known(
+    throw knownToolError(
       500,
       'PROJECT_CONTEXT_MISSING',
       '工具上下文缺少 projectId，无法确定项目目录，已拒绝执行（不会回落到工作根）。',
     );
   const directory = await resolveProjectDirectory(context.projectId);
   if (typeof directory !== 'string' || !directory)
-    throw known(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前会话所属项目目录不存在。');
+    throw knownToolError(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前会话所属项目目录不存在。');
   let root;
   try {
     root = await realpath(directory);
     const stat = await lstat(root);
     if (!stat.isDirectory()) throw new Error('not a directory');
   } catch {
-    throw known(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前会话所属项目目录不存在。');
+    throw knownToolError(404, 'PROJECT_DIRECTORY_NOT_FOUND', '当前会话所属项目目录不存在。');
   }
   return root;
 }
 
-function lexicalTarget(root, relative) {
+export function lexicalTarget(root, relative) {
   if (typeof relative !== 'string' || relative.includes('\0'))
-    throw known(400, 'INVALID_TOOL_PATH', '路径应为项目目录内的相对路径。');
+    throw knownToolError(400, 'INVALID_TOOL_PATH', '路径应为项目目录内的相对路径。');
   const value = relative.trim() === '' ? '.' : relative;
   if (path.isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\'))
-    throw known(403, 'PATH_OUTSIDE_PROJECT', '仅接受项目目录内的相对路径，不接受绝对路径。');
+    throw knownToolError(403, 'PATH_OUTSIDE_PROJECT', '仅接受项目目录内的相对路径，不接受绝对路径。');
   const target = path.resolve(root, value);
   if (!inside(root, target))
-    throw known(403, 'PATH_OUTSIDE_PROJECT', '路径超出当前项目目录，已拒绝。');
+    throw knownToolError(403, 'PATH_OUTSIDE_PROJECT', '路径超出当前项目目录，已拒绝。');
   return target;
 }
 
-async function existingTarget(root, relative) {
+export async function existingTarget(root, relative) {
   const target = lexicalTarget(root, relative);
   let actual;
   try {
     actual = await realpath(target);
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code))
-      throw known(404, 'TOOL_PATH_NOT_FOUND', `项目内不存在该路径：${relative}`);
-    throw known(400, 'TOOL_PATH_INVALID', '路径无法解析。');
+      throw knownToolError(404, 'TOOL_PATH_NOT_FOUND', `项目内不存在该路径：${relative}`);
+    throw knownToolError(400, 'TOOL_PATH_INVALID', '路径无法解析。');
   }
   if (!inside(root, actual))
-    throw known(403, 'PATH_OUTSIDE_PROJECT', '路径经符号链接指向项目目录外，已拒绝。');
+    throw knownToolError(403, 'PATH_OUTSIDE_PROJECT', '路径经符号链接指向项目目录外，已拒绝。');
   return actual;
 }
 
-const display = (root, target) => path.relative(root, target) || '.';
+export const displayPath = (root, target) => path.relative(root, target) || '.';
 
 /**
  * Builtin definitions for file_read / file_list / file_write / shell_exec.
@@ -100,20 +100,20 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
         const root = await projectRoot(resolveProjectDirectory, context);
         const target = await existingTarget(root, args.path);
         const stat = await lstat(target);
-        if (!stat.isFile()) throw known(400, 'TOOL_PATH_NOT_FILE', '该路径不是文件。');
+        if (!stat.isFile()) throw knownToolError(400, 'TOOL_PATH_NOT_FILE', '该路径不是文件。');
         const maxBytes = args.maxBytes ?? 64 * 1024;
         const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
         try {
           const opened = await handle.stat();
           if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino)
-            throw known(409, 'TOOL_PATH_CHANGED', '文件在读取时发生变化，请重试。');
+            throw knownToolError(409, 'TOOL_PATH_CHANGED', '文件在读取时发生变化，请重试。');
           const buffer = Buffer.alloc(Math.min(maxBytes, opened.size));
           const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
           const slice = buffer.subarray(0, bytesRead);
           if (slice.includes(0))
-            throw known(415, 'TOOL_BINARY_FILE', '该文件疑似二进制，file_read 仅读取文本。');
+            throw knownToolError(415, 'TOOL_BINARY_FILE', '该文件疑似二进制，file_read 仅读取文本。');
           return {
-            path: display(root, target),
+            path: displayPath(root, target),
             projectRoot: root,
             content: new TextDecoder('utf-8').decode(slice),
             size: opened.size,
@@ -144,7 +144,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
         const root = await projectRoot(resolveProjectDirectory, context);
         const target = await existingTarget(root, args.path ?? '.');
         const stat = await lstat(target);
-        if (!stat.isDirectory()) throw known(400, 'TOOL_PATH_NOT_DIRECTORY', '该路径不是目录。');
+        if (!stat.isDirectory()) throw knownToolError(400, 'TOOL_PATH_NOT_DIRECTORY', '该路径不是目录。');
         const maxEntries = args.maxEntries ?? 200;
         const entries = [];
         let truncated = false;
@@ -172,7 +172,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
           entries.push({ name: entry.name, type, ...(size === null ? {} : { size }) });
         }
         entries.sort((a, b) => a.name.localeCompare(b.name));
-        return { path: display(root, target), projectRoot: root, entries, truncated };
+        return { path: displayPath(root, target), projectRoot: root, entries, truncated };
       },
     },
     {
@@ -196,7 +196,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
       async execute(args, context) {
         const bytes = Buffer.byteLength(args.content, 'utf8');
         if (bytes > FILE_WRITE_MAX_BYTES)
-          throw known(
+          throw knownToolError(
             413,
             'TOOL_WRITE_TOO_LARGE',
             `写入内容超过 ${FILE_WRITE_MAX_BYTES} 字节上限。`,
@@ -204,21 +204,21 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
         const root = await projectRoot(resolveProjectDirectory, context);
         const target = lexicalTarget(root, args.path);
         if (target === root)
-          throw known(400, 'TOOL_PATH_NOT_FILE', '不能把项目根目录当作文件写入。');
+          throw knownToolError(400, 'TOOL_PATH_NOT_FILE', '不能把项目根目录当作文件写入。');
         const parent = path.dirname(target);
         await mkdir(parent, { recursive: true });
         const actualParent = await realpath(parent).catch(() => null);
         if (!actualParent || !inside(root, actualParent))
-          throw known(403, 'PATH_OUTSIDE_PROJECT', '父目录经符号链接指向项目目录外，已拒绝。');
+          throw knownToolError(403, 'PATH_OUTSIDE_PROJECT', '父目录经符号链接指向项目目录外，已拒绝。');
         const finalTarget = path.join(actualParent, path.basename(target));
         const existing = await lstat(finalTarget).catch((error) => {
           if (error.code === 'ENOENT') return null;
           throw error;
         });
         if (existing?.isSymbolicLink())
-          throw known(403, 'PATH_OUTSIDE_PROJECT', '目标是符号链接，已拒绝写入。');
+          throw knownToolError(403, 'PATH_OUTSIDE_PROJECT', '目标是符号链接，已拒绝写入。');
         if (existing && !existing.isFile())
-          throw known(400, 'TOOL_PATH_NOT_FILE', '该路径不是文件。');
+          throw knownToolError(400, 'TOOL_PATH_NOT_FILE', '该路径不是文件。');
         const flags =
           constants.O_WRONLY |
           constants.O_CREAT |
@@ -229,7 +229,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
           await handle.write(args.content, null, 'utf8');
           const stat = await handle.stat();
           return {
-            path: display(root, finalTarget),
+            path: displayPath(root, finalTarget),
             projectRoot: root,
             bytesWritten: bytes,
             size: stat.size,
@@ -335,7 +335,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
             clearTimeout(timer);
             clearTimeout(killTimer);
             context.signal?.removeEventListener('abort', onAbort);
-            reject(known(500, 'SHELL_SPAWN_FAILED', `命令启动失败：${error.message}`));
+            reject(knownToolError(500, 'SHELL_SPAWN_FAILED', `命令启动失败：${error.message}`));
           });
           child.on('close', (exitCode, signal) => {
             if (settled) return;
@@ -353,6 +353,12 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
               stderr: stderr.toString('utf8'),
               truncated,
               timedOut,
+              ...(exitCode === 126 && /permission denied/i.test(stderr.toString('utf8'))
+                ? {
+                    hint: 'exit 126 + Permission denied：Android 上多为 SELinux W^X 禁止执行 App 数据目录文件（非 chmod 问题）。改用注册工具（http_fetch/json_query/script_run/sqlite_*）或系统命令，不要往数据目录丢二进制。',
+                    likelySelinux: process.platform === 'android',
+                  }
+                : {}),
               ...(timedOut ? { timeoutMs } : {}),
             });
           });

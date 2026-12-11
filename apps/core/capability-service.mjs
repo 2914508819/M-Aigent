@@ -12,6 +12,7 @@ import { ToolJournal } from './tool-journal.mjs';
 import { SkillRegistry } from './skills.mjs';
 import { McpConnections } from './mcp-client.mjs';
 import { workspaceToolDefinitions } from './workspace-tools.mjs';
+import { computeToolDefinitions } from './compute-tools.mjs';
 import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
 import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
@@ -233,6 +234,12 @@ export async function createCapabilityService(options) {
       execute: (args, context) => skills.readResource(args, context),
     });
     for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
+      runtime.registerBuiltin(definition);
+    // Compute tools (http/json/script/sqlite): registered capabilities
+    // instead of bundled native binaries — Android SELinux W^X forbids
+    // executing from the app data directory. Contract:
+    // docs/tool-plugin-contract.md.
+    for (const definition of computeToolDefinitions(resolveProjectDirectory))
       runtime.registerBuiltin(definition);
     // Persona/memory files (SYSTEM/SOUL/MEMORY.md). The memory tools are
     // confined to MEMORY.md; persona files are user-edited only.

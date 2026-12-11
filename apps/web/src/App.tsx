@@ -1145,66 +1145,81 @@ export function App() {
         </div>
       </aside>
       <div className="workspace">
-        <header className={`topbar ${page === 'chat' ? 'chat-topbar' : ''}`}>
-          <div className="topbar-left">
-            <IconButton
-              icon={Menu}
-              label="展开导航"
-              className="mobile-menu"
-              onClick={() => setSidebarOpen(true)}
-            />
-            {page === 'chat' ? (
+        {/* Topbar belongs to the chat page only: the other pages open
+            with their own tab toolbar / sections, and a shared bar
+            (breadcrumb + new chat + theme) was dead weight there. */}
+        {page === 'chat' && (
+          <>
+            <header className="topbar chat-topbar">
+              <div className="topbar-left">
+                <IconButton
+                  icon={Menu}
+                  label="展开导航"
+                  className="mobile-menu"
+                  onClick={() => setSidebarOpen(true)}
+                />
+                <button
+                  type="button"
+                  className="chat-topbar-picker"
+                  aria-label="选择项目会话"
+                  aria-haspopup="dialog"
+                  onClick={() => {
+                    setPickerExpanded(new Set([activeProject.id]));
+                    setPickerOpen(true);
+                  }}
+                >
+                  <span className="chat-topbar-folder" aria-hidden="true">
+                    <Folder size={17} className={`folder-${activeProject.color}`} />
+                  </span>
+                  <span className="chat-topbar-project">{activeProject.name}</span>
+                  <span className="chat-topbar-conversation">{activeConversation.title}</span>
+                </button>
+              </div>
+              <div className="topbar-right">
+                <IconButton
+                  icon={MessageCirclePlus}
+                  label="新建会话"
+                  onClick={() => newConversation()}
+                />
+                <IconButton
+                  icon={state.settings.theme === 'dark' ? Moon : Sun}
+                  label="切换明暗主题"
+                  onClick={() =>
+                    update((current) => ({
+                      ...current,
+                      settings: {
+                        ...current.settings,
+                        theme:
+                          document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
+                      },
+                    }))
+                  }
+                />
+              </div>
+            </header>
+            {/* Secondary chat bar: where this conversation lives
+                (project directory), how much is in it, and a direct
+                branch action without opening the drawer menu. */}
+            <div className="chat-subbar" aria-label="当前会话信息">
+              <span className="chat-subbar-directory" title={activeProject.directory}>
+                <Folder size={12} aria-hidden="true" />
+                <span>{activeProject.directory}</span>
+              </span>
+              <span className="chat-subbar-meta">
+                {activeConversation.messages.length} 条消息
+              </span>
               <button
                 type="button"
-                className="chat-topbar-picker"
-                aria-label="选择项目会话"
-                aria-haspopup="dialog"
-                onClick={() => {
-                  setPickerExpanded(new Set([activeProject.id]));
-                  setPickerOpen(true);
-                }}
+                className="chat-subbar-branch"
+                aria-label="分支当前会话"
+                onClick={() => branchConversation(activeProject, activeConversation)}
               >
-                <span className="chat-topbar-folder" aria-hidden="true">
-                  <Folder size={17} className={`folder-${activeProject.color}`} />
-                </span>
-                <span className="chat-topbar-project">{activeProject.name}</span>
-                <span className="chat-topbar-conversation">{activeConversation.title}</span>
+                <GitBranch size={12} aria-hidden="true" />
+                分支
               </button>
-            ) : (
-              <>
-                <span className="breadcrumb-home">
-                  <Layers3 size={15} />
-                  工作空间
-                </span>
-                <ChevronRight size={13} className="breadcrumb-separator" />
-                <span className="breadcrumb-current">{pageLabel}</span>
-              </>
-            )}
-          </div>
-          <div className="topbar-right">
-            <IconButton
-              icon={MessageCirclePlus}
-              label="新建会话"
-              onClick={() => {
-                navigate('chat');
-                newConversation();
-              }}
-            />
-            <IconButton
-              icon={state.settings.theme === 'dark' ? Moon : Sun}
-              label="切换明暗主题"
-              onClick={() =>
-                update((current) => ({
-                  ...current,
-                  settings: {
-                    ...current.settings,
-                    theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
-                  },
-                }))
-              }
-            />
-          </div>
-        </header>
+            </div>
+          </>
+        )}
         {serverVersion && isNewerVersion(serverVersion, BUNDLED_VERSION) && (
           <div className="runtime-warning" role="alert">
             <span>

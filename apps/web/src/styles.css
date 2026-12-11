@@ -4971,6 +4971,51 @@ select {
   text-overflow: ellipsis;
   min-width: 0;
 }
+/* Secondary chat bar under the chat topbar (chat page only). */
+.chat-subbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: calc(30px * var(--ui-scale, 1));
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+  min-width: 0;
+}
+.chat-subbar-directory {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.chat-subbar-directory > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-subbar-meta {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.chat-subbar-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.chat-subbar-branch:hover {
+  background: var(--soft);
+  color: var(--text);
+}
 .project-row {
   display: flex;
   align-items: center;

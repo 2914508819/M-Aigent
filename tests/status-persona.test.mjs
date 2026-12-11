@@ -62,7 +62,7 @@ test('状态页真实数据：任务/授权/设备来自后端，含定时任务
   assert.ok(status.permissions.toolsByKind.bridge.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '0.2.6.5');
+  assert.equal(status.device.version, '0.2.6.6');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.ownBridge.configured, 'boolean');

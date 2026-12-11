@@ -1481,17 +1481,28 @@ test('dsh 样式统计药丸：会话统计与 Token 用量弹窗、TTFT/TPS 与
   assert.equal(screen.queryByRole('dialog', { name: 'Token 用量详情' }), null);
 });
 
-test('非对话页顶栏同样无 ? 与已连接，右侧为新建会话加日月模式', async () => {
+test('顶栏只在对话页：二级栏在对话页，非对话页无顶栏', async () => {
   const user = await start();
-  await navigate(user, '状态');
-  const topbar = document.querySelector('header.topbar')!;
-  assert.ok(within(topbar as HTMLElement).getByRole('button', { name: '新建会话', exact: true }));
+  // Chat page: primary topbar plus the secondary bar (directory,
+  // message count, branch action).
+  const subbar = document.querySelector('.chat-subbar')!;
+  assert.ok(subbar);
+  assert.match(subbar.textContent ?? '', /条消息/);
   assert.ok(
-    within(topbar as HTMLElement).getByRole('button', { name: '切换明暗主题', exact: true }),
+    within(subbar as HTMLElement).getByRole('button', { name: '分支当前会话', exact: true }),
   );
-  assert.equal(screen.queryByRole('button', { name: '原型说明', exact: true }), null);
-  assert.equal(topbar.textContent?.includes('已连接'), false);
   assert.equal(document.querySelectorAll('header.topbar').length, 1);
+  // Other pages open with their own toolbar/sections: no shared
+  // topbar and no secondary bar.
+  for (const name of ['状态', '工具', '路由', '设置'] as const) {
+    await navigate(user, name);
+    assert.equal(document.querySelector('header.topbar'), null, `${name} 不应有顶栏`);
+    assert.equal(document.querySelector('.chat-subbar'), null, `${name} 不应有二级栏`);
+    assert.equal(screen.queryByRole('button', { name: '原型说明', exact: true }), null);
+  }
+  await navigate(user, '对话');
+  assert.equal(document.querySelectorAll('header.topbar').length, 1);
+  assert.ok(document.querySelector('.chat-subbar'));
 });
 
 test('功能页以页签工具栏或设置分区开场，保留真实状态与操作', async () => {

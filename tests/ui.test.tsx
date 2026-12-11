@@ -1483,10 +1483,12 @@ test('dsh 样式统计药丸：会话统计与 Token 用量弹窗、TTFT/TPS 与
 
 test('顶栏只在对话页：二级栏在对话页，非对话页无顶栏', async () => {
   const user = await start();
-  // Chat page: primary topbar plus the secondary bar (directory,
-  // message count, branch action).
+  // Chat page: primary topbar plus the secondary AI-status bar
+  // (idle before sending, message count, branch action).
   const subbar = document.querySelector('.chat-subbar')!;
   assert.ok(subbar);
+  assert.equal(subbar.getAttribute('data-ai-status'), 'idle');
+  assert.match(subbar.textContent ?? '', /空闲/);
   assert.match(subbar.textContent ?? '', /条消息/);
   assert.ok(
     within(subbar as HTMLElement).getByRole('button', { name: '分支当前会话', exact: true }),

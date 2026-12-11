@@ -48,6 +48,7 @@ import {
 } from './runtime';
 import type { Conversation, Page, Project, StatusTab } from './domain/types';
 import { ChatPage } from './pages/Chat';
+import { deriveAiStatus } from './ai-status';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
 import { RoutingPage } from './pages/Routing';
@@ -278,6 +279,31 @@ export function App() {
     (conversation) => conversation.id === state.activeConversationId,
   )!;
   const pageLabel = navigation.find((item) => item.id === page)!.label;
+  // Live AI activity for the chat secondary bar, from real stream
+  // state of the active conversation (approvals / tool steps /
+  // reasoning / text), plus how long this turn has been running.
+  const chatSending =
+    chats.outbox.some((message) => message.conversationId === activeConversation.id) ||
+    chats.regenerating.has(activeConversation.id);
+  const aiStatus = deriveAiStatus(chatSending, chats.streaming[activeConversation.id]);
+  const [aiStatusSince, setAiStatusSince] = useState<{ id: string; at: number } | null>(null);
+  const [aiStatusNow, setAiStatusNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!chatSending) {
+      setAiStatusSince(null);
+      return;
+    }
+    setAiStatusSince((since) =>
+      since?.id === activeConversation.id ? since : { id: activeConversation.id, at: Date.now() },
+    );
+    setAiStatusNow(Date.now());
+    const timer = window.setInterval(() => setAiStatusNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [chatSending, activeConversation.id]);
+  const aiStatusElapsed =
+    chatSending && aiStatusSince?.id === activeConversation.id
+      ? Math.max(0, Math.floor((aiStatusNow - aiStatusSince.at) / 1000))
+      : null;
   const rootDirectory =
     runtime?.rootDirectory ??
     state.projects.find((project) => project.id === ROOT_PROJECT_ID)!.directory;
@@ -1197,14 +1223,33 @@ export function App() {
                 />
               </div>
             </header>
-            {/* Secondary chat bar: where this conversation lives
-                (project directory), how much is in it, and a direct
-                branch action without opening the drawer menu. */}
-            <div className="chat-subbar" aria-label="当前会话信息">
-              <span className="chat-subbar-directory" title={activeProject.directory}>
-                <Folder size={12} aria-hidden="true" />
-                <span>{activeProject.directory}</span>
-              </span>
+            {/* Secondary chat bar: what the AI is doing right now
+                (thinking / asking permission / writing a file / running
+                a tool / replying / idle), derived from the live stream
+                state, with turn elapsed time; message count and the
+                branch action stay on the right. */}
+            <div
+              className="chat-subbar"
+              aria-label="AI 当前状态"
+              data-ai-status={aiStatus.kind}
+              role="status"
+            >
+              <span
+                className={`chat-subbar-status-dot chat-subbar-status-${aiStatus.kind}`}
+                aria-hidden="true"
+              />
+              <span className="chat-subbar-status-label">{aiStatus.label}</span>
+              {aiStatus.detail && (
+                <span className="chat-subbar-status-detail" title={aiStatus.detail}>
+                  {aiStatus.detail}
+                </span>
+              )}
+              {aiStatusElapsed != null && (
+                <span className="chat-subbar-elapsed">
+                  {Math.floor(aiStatusElapsed / 60)}:
+                  {String(aiStatusElapsed % 60).padStart(2, '0')}
+                </span>
+              )}
               <span className="chat-subbar-meta">
                 {activeConversation.messages.length} 条消息
               </span>
@@ -1273,10 +1318,7 @@ export function App() {
               enterBehavior={state.settings.enterBehavior ?? 'auto'}
               connected={!!runtime}
               chatReady={chats.ready}
-              sending={
-                chats.outbox.some((message) => message.conversationId === activeConversation.id) ||
-                chats.regenerating.has(activeConversation.id)
-              }
+              sending={chatSending}
               sendMessage={chats.send}
               appendMessage={chats.appendDuring}
               streaming={chats.streaming[activeConversation.id]}

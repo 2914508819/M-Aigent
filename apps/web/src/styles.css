@@ -7669,3 +7669,98 @@ select {
     min-width: min(280px, calc(100vw - 24px));
   }
 }
+
+/* AI status secondary bar + tighter composer (0.2.6.7).
+ * The subbar now shows what the AI is doing (derived from live stream
+ * state): pulsing dot while active, amber while waiting on approval,
+ * gray when idle. The composer sat too high above the floating nav:
+ * bottom clearance was nav height + 34px; now the stats row clears
+ * the nav top edge by 6px, and the input box itself is shorter. */
+.chat-subbar-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.chat-subbar-status-thinking,
+.chat-subbar-status-replying,
+.chat-subbar-status-tool {
+  background: #22c55e;
+  animation: chat-subbar-pulse 1.2s ease-in-out infinite;
+}
+.chat-subbar-status-approval {
+  background: #f59e0b;
+  animation: chat-subbar-pulse 0.8s ease-in-out infinite;
+}
+@keyframes chat-subbar-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.78);
+  }
+}
+.chat-subbar-status-label {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.chat-subbar[data-ai-status='idle'] .chat-subbar-status-label {
+  font-weight: 400;
+  color: var(--muted);
+}
+.chat-subbar-status-detail {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-subbar-elapsed {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.chat-subbar-meta {
+  margin-left: auto;
+}
+.chat-subbar-status-detail + .chat-subbar-meta,
+.chat-subbar-elapsed + .chat-subbar-meta {
+  margin-left: 0;
+}
+.composer-area {
+  padding-top: 4px;
+  padding-bottom: calc(
+    var(--floating-nav-height) + 19px + env(safe-area-inset-bottom)
+  );
+}
+.composer textarea {
+  height: 42px;
+  min-height: 38px;
+  padding: 11px 16px 2px;
+}
+.composer-toolbar {
+  padding: 2px 10px 8px;
+}
+.composer-footnote {
+  margin-top: 5px;
+}
+.composer-stats .stat-pill {
+  padding: 4px 10px;
+}
+@media (max-width: 760px) {
+  .composer-area {
+    padding-bottom: calc(
+      var(--floating-nav-height) + 19px + env(safe-area-inset-bottom)
+    );
+  }
+  .composer textarea {
+    height: 42px;
+    min-height: 38px;
+  }
+}

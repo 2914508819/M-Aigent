@@ -100,7 +100,7 @@ export class ToolRuntime {
     const conversationId = identifier(payload.conversationId, 'conversationId');
     const tool = reference(payload.tool);
     const args = freeze(snapshot(payload.arguments));
-    // timeoutMs: null means uncapped (blocking tools like DSHA device.ask);
+    // timeoutMs: null means uncapped (blocking tools like host ask);
     // numbers stay within the 120s ceiling.
     const timeoutMs = payload.timeoutMs === undefined ? this.timeoutMs : payload.timeoutMs;
     if (

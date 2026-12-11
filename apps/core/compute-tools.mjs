@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
 import { createWriteStream } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
@@ -24,6 +25,9 @@ import {
 export const HTTP_RESPONSE_MAX_BYTES = 1024 * 1024;
 export const HTTP_DOWNLOAD_MAX_BYTES = 10 * 1024 * 1024;
 export const SCRIPT_MAX_TIMEOUT_MS = 60_000;
+export const SCRIPT_MAX_FILES = 20;
+export const SCRIPT_READ_TOTAL_MAX_BYTES = 8 * 1024 * 1024;
+export const SCRIPT_EMIT_MAX_BYTES = 256 * 1024;
 export const SQLITE_MAX_ROWS = 500;
 
 // --- HTTP ---------------------------------------------------------------
@@ -44,7 +48,10 @@ function isPrivateHost(hostname) {
       (a === 100 && b >= 64 && b <= 127)
     );
   }
-  if (kind === 6) return host === '::1' || host.startsWith('fe8') || host.startsWith('fc') || host.startsWith('fd');
+  if (kind === 6)
+    return (
+      host === '::1' || host.startsWith('fe8') || host.startsWith('fc') || host.startsWith('fd')
+    );
   return false;
 }
 
@@ -135,9 +142,7 @@ async function readCapped(response, maxBytes) {
 }
 
 const headerView = (response) =>
-  Object.fromEntries(
-    [...response.headers.entries()].filter(([name]) => name !== 'set-cookie'),
-  );
+  Object.fromEntries([...response.headers.entries()].filter(([name]) => name !== 'set-cookie'));
 
 // --- JSON ---------------------------------------------------------------
 
@@ -160,27 +165,353 @@ function parseJsonPath(query) {
 
 // --- Script -------------------------------------------------------------
 
+// Bootstrap source runs INSIDE the vm context, so every constructor it
+// defines (TextEncoder/TextDecoder/Buffer/crypto/console/emit) belongs
+// to the context realm — no host object or host function is handed in,
+// only a JSON string (input/files/writeFiles/random pool). That keeps
+// `constructor.constructor` from reaching the host realm and keeps
+// require/process/fetch undefined (contract §4.6 red line, regression
+// tested). Encoding APIs are pure JS implementations: the embedded
+// Node is jitless and the vm realm ships none of these globals.
+const SCRIPT_BOOTSTRAP = String.raw`
+(() => {
+  const data = JSON.parse(globalThis.__dataJson);
+  delete globalThis.__dataJson;
+  const logs = [];
+  const emits = new Map();
+  const declaredWrites = new Set(data.writeFiles);
+
+  // ---- byte helpers ----
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  function bytesToBase64(bytes, urlSafe) {
+    const table = urlSafe ? B64URL : B64;
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i], b = bytes[i + 1], c = bytes[i + 2];
+      out += table[a >> 2];
+      out += table[((a & 3) << 4) | ((b ?? 0) >> 4)];
+      out += b === undefined ? '=' : table[((b & 15) << 2) | ((c ?? 0) >> 6)];
+      out += c === undefined ? '=' : table[c & 63];
+    }
+    return urlSafe ? out.replace(/=+$/, '') : out;
+  }
+  function base64ToBytes(text) {
+    const clean = String(text).replace(/[\t\n\f\r ]/g, '');
+    if (/[^A-Za-z0-9+/_-]/.test(clean.replace(/=+$/, '')))
+      throw new Error('Invalid base64 string');
+    const body = clean.replace(/=+$/, '');
+    const out = [];
+    let acc = 0, bits = 0;
+    for (const ch of body) {
+      let value = B64.indexOf(ch);
+      if (value < 0) value = B64URL.indexOf(ch);
+      if (value < 0) throw new Error('Invalid base64 string');
+      acc = (acc << 6) | value;
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((acc >> bits) & 255); }
+    }
+    return new Uint8Array(out);
+  }
+  function encodeUtf8(text) {
+    const out = [];
+    for (let i = 0; i < text.length; i++) {
+      let cp = text.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        } else cp = 0xfffd;
+      } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
+      if (cp < 0x80) out.push(cp);
+      else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+      else if (cp < 0x10000)
+        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+      else
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    }
+    return new Uint8Array(out);
+  }
+  function decodeUtf8(bytes, fatal) {
+    let out = '';
+    let i = 0;
+    const fail = () => { if (fatal) throw new TypeError('The encoded data was not valid UTF-8'); return '�'; };
+    while (i < bytes.length) {
+      const a = bytes[i];
+      if (a < 0x80) { out += String.fromCharCode(a); i++; continue; }
+      let cp, extra, min;
+      if ((a & 0xe0) === 0xc0) { cp = a & 31; extra = 1; min = 0x80; }
+      else if ((a & 0xf0) === 0xe0) { cp = a & 15; extra = 2; min = 0x800; }
+      else if ((a & 0xf8) === 0xf0) { cp = a & 7; extra = 3; min = 0x10000; }
+      else { out += fail(); i++; continue; }
+      let ok = i + extra < bytes.length;
+      if (ok) {
+        for (let j = 1; j <= extra; j++) {
+          const b = bytes[i + j];
+          if ((b & 0xc0) !== 0x80) { ok = false; break; }
+          cp = (cp << 6) | (b & 63);
+        }
+      }
+      if (!ok || cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        out += fail(); i++; continue;
+      }
+      out += String.fromCodePoint(cp);
+      i += extra + 1;
+    }
+    return out;
+  }
+  function encodeUtf16le(text) {
+    const out = new Uint8Array(text.length * 2);
+    for (let i = 0; i < text.length; i++) {
+      const cp = text.charCodeAt(i);
+      out[i * 2] = cp & 255;
+      out[i * 2 + 1] = cp >> 8;
+    }
+    return out;
+  }
+  function decodeUtf16le(bytes, fatal) {
+    let out = '';
+    const even = bytes.length - (bytes.length % 2);
+    for (let i = 0; i < even; i += 2)
+      out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+    if (bytes.length % 2) {
+      if (fatal) throw new TypeError('The encoded data was not valid UTF-16LE');
+      out += '�';
+    }
+    return out;
+  }
+  const decodeLatin1 = (bytes) => {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 8192)
+      out += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return out;
+  };
+  const encodeLatin1 = (text) => {
+    const out = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i) & 255;
+    return out;
+  };
+  function normalizeEncoding(label) {
+    const name = String(label ?? 'utf-8').trim().toLowerCase();
+    if (['utf-8', 'utf8', 'unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'x-unicode20utf8'].includes(name)) return 'utf-8';
+    if (['utf-16le', 'utf-16', 'ucs-2', 'ucs2'].includes(name)) return 'utf-16le';
+    if (['latin1', 'iso-8859-1', 'iso8859-1', 'iso88591', 'binary', 'windows-1252', 'ascii', 'us-ascii'].includes(name)) return 'latin1';
+    if (['base64'].includes(name)) return 'base64';
+    if (['base64url'].includes(name)) return 'base64url';
+    if (['hex'].includes(name)) return 'hex';
+    return null;
+  }
+  function toBytes(input) {
+    if (input === undefined) return new Uint8Array(0);
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    throw new TypeError('Expected ArrayBuffer or TypedArray');
+  }
+
+  class TextEncoder {
+    get encoding() { return 'utf-8'; }
+    encode(text = '') { return encodeUtf8(String(text)); }
+    encodeInto(text, destination) {
+      const bytes = encodeUtf8(String(text));
+      const written = Math.min(bytes.length, destination.length);
+      destination.set(bytes.subarray(0, written));
+      return { read: String(text).length, written };
+    }
+  }
+  class TextDecoder {
+    #encoding; #fatal; #ignoreBOM;
+    constructor(label = 'utf-8', options = {}) {
+      const encoding = normalizeEncoding(label);
+      if (!encoding || encoding === 'base64' || encoding === 'base64url' || encoding === 'hex')
+        throw new RangeError('Unsupported encoding: ' + label);
+      this.#encoding = encoding;
+      this.#fatal = Boolean(options && options.fatal);
+      this.#ignoreBOM = Boolean(options && options.ignoreBOM);
+    }
+    get encoding() { return this.#encoding; }
+    get fatal() { return this.#fatal; }
+    get ignoreBOM() { return this.#ignoreBOM; }
+    decode(input) {
+      let bytes = toBytes(input);
+      if (!this.#ignoreBOM) {
+        if (this.#encoding === 'utf-8' && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+          bytes = bytes.subarray(3);
+        else if (this.#encoding === 'utf-16le' && bytes[0] === 0xff && bytes[1] === 0xfe)
+          bytes = bytes.subarray(2);
+      }
+      if (this.#encoding === 'utf-8') return decodeUtf8(bytes, this.#fatal);
+      if (this.#encoding === 'utf-16le') return decodeUtf16le(bytes, this.#fatal);
+      return decodeLatin1(bytes);
+    }
+  }
+
+  function invalidChar() {
+    const error = new Error('The string to be encoded contains characters outside of the Latin1 range.');
+    error.name = 'InvalidCharacterError';
+    return error;
+  }
+  function btoa(text) {
+    const value = String(text);
+    const bytes = new Uint8Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const cp = value.charCodeAt(i);
+      if (cp > 255) throw invalidChar();
+      bytes[i] = cp;
+    }
+    return bytesToBase64(bytes, false);
+  }
+  function atob(text) {
+    return decodeLatin1(base64ToBytes(text));
+  }
+
+  // Read-only Buffer subset: from/toString/length/slice/equals/concat/
+  // isBuffer (+ alloc/byteLength/compare). No allocUnsafe, no fs/memory
+  // accessors — bytes only ever come from values the script already has.
+  class Buffer extends Uint8Array {
+    static from(value, encodingOrOffset, length) {
+      if (typeof value === 'string') {
+        const encoding = normalizeEncoding(encodingOrOffset ?? 'utf-8') ?? 'utf-8';
+        if (encoding === 'base64' || encoding === 'base64url') return new Buffer(base64ToBytes(value));
+        if (encoding === 'hex') {
+          const clean = value.replace(/[^0-9a-fA-F]/g, '');
+          const bytes = new Uint8Array(Math.floor(clean.length / 2));
+          for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+          return new Buffer(bytes);
+        }
+        if (encoding === 'utf-16le') return new Buffer(encodeUtf16le(value));
+        if (encoding === 'latin1') return new Buffer(encodeLatin1(value));
+        return new Buffer(encodeUtf8(value));
+      }
+      if (value instanceof ArrayBuffer) {
+        const offset = encodingOrOffset ?? 0;
+        return new Buffer(new Uint8Array(value, offset, length));
+      }
+      if (ArrayBuffer.isView(value)) return new Buffer(toBytes(value));
+      if (Array.isArray(value)) return new Buffer(Uint8Array.from(value));
+      throw new TypeError('Buffer.from: unsupported value');
+    }
+    static alloc(size, fill = 0) {
+      const buffer = new Buffer(size);
+      if (fill) buffer.fill(typeof fill === 'number' ? fill & 255 : 0);
+      return buffer;
+    }
+    static concat(list, totalLength) {
+      const parts = list.map((item) => toBytes(item));
+      const total = totalLength ?? parts.reduce((sum, part) => sum + part.length, 0);
+      const out = new Buffer(total);
+      let offset = 0;
+      for (const part of parts) {
+        if (offset >= total) break;
+        out.set(part.subarray(0, total - offset), offset);
+        offset += part.length;
+      }
+      return out;
+    }
+    static isBuffer(value) { return value instanceof Buffer; }
+    static byteLength(text, encoding = 'utf-8') { return Buffer.from(String(text), encoding).length; }
+    static isEncoding(name) { return normalizeEncoding(name) !== null; }
+    toString(encoding = 'utf-8', start = 0, end = this.length) {
+      const bytes = new Uint8Array(this.buffer, this.byteOffset, this.byteLength)
+        .subarray(Math.max(0, start), Math.max(0, end));
+      const name = normalizeEncoding(encoding) ?? 'utf-8';
+      if (name === 'base64') return bytesToBase64(bytes, false);
+      if (name === 'base64url') return bytesToBase64(bytes, true);
+      if (name === 'hex') return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      if (name === 'utf-16le') return decodeUtf16le(bytes, false);
+      if (name === 'latin1') return decodeLatin1(bytes);
+      return decodeUtf8(bytes, false);
+    }
+    slice(start = 0, end = this.length) {
+      const from = start < 0 ? Math.max(0, this.length + start) : Math.min(start, this.length);
+      const to = end < 0 ? Math.max(0, this.length + end) : Math.min(end, this.length);
+      return new Buffer(this.buffer, this.byteOffset + from, Math.max(0, to - from));
+    }
+    equals(other) {
+      const bytes = toBytes(other);
+      if (bytes.length !== this.length) return false;
+      for (let i = 0; i < this.length; i++) if (this[i] !== bytes[i]) return false;
+      return true;
+    }
+    compare(other) {
+      const bytes = toBytes(other);
+      const shared = Math.min(this.length, bytes.length);
+      for (let i = 0; i < shared; i++) if (this[i] !== bytes[i]) return this[i] < bytes[i] ? -1 : 1;
+      return this.length === bytes.length ? 0 : this.length < bytes.length ? -1 : 1;
+    }
+    toJSON() { return { type: 'Buffer', data: [...this] }; }
+  }
+
+  // Randomness: host seeds a byte pool per run (data only); crypto
+  // consumes it inside the context. Exhaustion is an honest error.
+  const pool = base64ToBytes(data.randomPool);
+  let poolOffset = 0;
+  function randomFill(bytes) {
+    if (poolOffset + bytes.length > pool.length)
+      throw new Error('crypto random pool exhausted for this script run');
+    bytes.set(pool.subarray(poolOffset, poolOffset + bytes.length));
+    poolOffset += bytes.length;
+    return bytes;
+  }
+  const crypto = Object.freeze({
+    randomUUID() {
+      const bytes = randomFill(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+    },
+    getRandomValues(view) {
+      if (!ArrayBuffer.isView(view) || view instanceof DataView)
+        throw new TypeError('getRandomValues expects an integer TypedArray');
+      if (view.byteLength > 65536) throw new Error('getRandomValues quota exceeded (65536 bytes)');
+      randomFill(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+      return view;
+    },
+  });
+
+  const push = (level) => (...items) => {
+    if (logs.length < 200)
+      logs.push(level + ': ' + items.map((item) =>
+        typeof item === 'string' ? item : JSON.stringify(item)).join(' ').slice(0, 2000));
+  };
+
+  globalThis.input = data.input;
+  globalThis.files = Object.freeze(data.files);
+  globalThis.emit = (path, content) => {
+    if (!declaredWrites.has(path))
+      throw new Error('emit path not declared in writeFiles: ' + path);
+    if (typeof content !== 'string') throw new TypeError('emit content must be a string');
+    const bytes = encodeUtf8(content).length;
+    if (bytes > 262144) throw new Error('emit content exceeds 256KB limit: ' + path);
+    emits.set(path, content);
+    return bytes;
+  };
+  globalThis.console = { log: push('log'), info: push('info'), warn: push('warn'), error: push('error') };
+  globalThis.TextEncoder = TextEncoder;
+  globalThis.TextDecoder = TextDecoder;
+  globalThis.atob = atob;
+  globalThis.btoa = btoa;
+  globalThis.Buffer = Buffer;
+  globalThis.crypto = crypto;
+
+  return () => JSON.stringify({
+    logs,
+    emits: [...emits.entries()].map(([path, content]) => ({ path, content })),
+  });
+})()
+`;
+
 const SCRIPT_WORKER = `
 const { parentPort, workerData } = require('node:worker_threads');
 const vm = require('node:vm');
 (async () => {
-  const logs = [];
   const context = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
   });
-  context.__inputJson = workerData.inputJson;
-  context.__logs = logs;
-  const bootstrap = new vm.Script(\`
-    globalThis.input = JSON.parse(globalThis.__inputJson);
-    delete globalThis.__inputJson;
-    const push = (level) => (...items) => {
-      if (globalThis.__logs.length < 200)
-        globalThis.__logs.push(level + ': ' + items.map((i) =>
-          typeof i === 'string' ? i : JSON.stringify(i)).join(' ').slice(0, 2000));
-    };
-    globalThis.console = { log: push('log'), info: push('info'), warn: push('warn'), error: push('error') };
-  \`);
-  bootstrap.runInContext(context);
+  context.__dataJson = workerData.dataJson;
+  const collect = new vm.Script(workerData.bootstrap, { filename: 'script_bootstrap.js' })
+    .runInContext(context);
   const script = new vm.Script('(async () => {\\n' + workerData.code + '\\n})()', {
     filename: 'script_run.js',
   });
@@ -191,20 +522,156 @@ const vm = require('node:vm');
     if (resultJson === undefined) throw new Error('返回值不可 JSON 序列化');
     if (resultJson.length > 262144) throw new Error('返回值超过 256KB 上限');
   }
-  parentPort.postMessage({ ok: true, resultJson, logs });
+  parentPort.postMessage({ ok: true, resultJson, collectedJson: collect() });
 })().catch((error) => {
   parentPort.postMessage({ ok: false, error: String(error && error.message || error) });
 });
 `;
 
-function runScript(args, context) {
+function declaredPaths(value, field) {
+  const paths = value ?? [];
+  if (!Array.isArray(paths) || paths.length > SCRIPT_MAX_FILES)
+    throw known(
+      400,
+      'SCRIPT_FILES_INVALID',
+      `${field} 应为不超过 ${SCRIPT_MAX_FILES} 项的路径数组。`,
+    );
+  const seen = new Set();
+  for (const entry of paths) {
+    if (typeof entry !== 'string' || !entry || entry.length > 1024)
+      throw known(400, 'SCRIPT_FILES_INVALID', `${field} 每项应为 1–1024 字符的相对路径。`);
+    if (seen.has(entry)) throw known(400, 'SCRIPT_FILES_INVALID', `${field} 路径重复：${entry}`);
+    seen.add(entry);
+  }
+  return paths;
+}
+
+// Pre-read declared files host-side (worker only receives contents).
+// Same confinement as file_read: existingTarget realpath check, NOFOLLOW
+// open, dev/ino re-check, binary rejection. Total cap protects the
+// tight-memory phone from one giant preload.
+async function readDeclaredFiles(root, readFiles) {
+  const files = {};
+  let total = 0;
+  for (const relative of readFiles) {
+    const target = await existingTarget(root, relative);
+    const stat = await lstat(target);
+    if (!stat.isFile()) throw known(400, 'TOOL_PATH_NOT_FILE', `该路径不是文件：${relative}`);
+    total += stat.size;
+    if (total > SCRIPT_READ_TOTAL_MAX_BYTES)
+      throw known(
+        413,
+        'SCRIPT_READ_TOO_LARGE',
+        `readFiles 总大小超过 ${SCRIPT_READ_TOTAL_MAX_BYTES} 字节上限。`,
+      );
+    const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino)
+        throw known(409, 'TOOL_PATH_CHANGED', `文件在读取时发生变化，请重试：${relative}`);
+      const buffer = await handle.readFile();
+      if (buffer.includes(0))
+        throw known(415, 'TOOL_BINARY_FILE', `该文件疑似二进制，readFiles 仅读取文本：${relative}`);
+      try {
+        files[relative] = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+      } catch {
+        throw known(415, 'TOOL_BINARY_FILE', `该文件不是 UTF-8 文本：${relative}`);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+  return files;
+}
+
+// Validate declared write targets before the script runs, so a bad path
+// fails fast and the approval card shows exactly what may be written.
+function validateWriteTargets(root, writeFiles) {
+  const targets = new Map();
+  for (const relative of writeFiles) {
+    const target = lexicalTarget(root, relative);
+    if (target === root) throw known(400, 'TOOL_PATH_NOT_FILE', '不能把项目根目录当作文件写入。');
+    if (targets.has(target))
+      throw known(400, 'SCRIPT_FILES_INVALID', `writeFiles 路径指向同一文件：${relative}`);
+    targets.set(target, relative);
+  }
+  return targets;
+}
+
+// Host-side write-back for emit(): only pre-declared paths, same
+// confinement as file_write (parent realpath inside project, symlink
+// target refused, NOFOLLOW). All targets are preflighted before any
+// byte is written.
+async function writeEmittedFiles(root, emits) {
+  const prepared = [];
+  for (const { path: relative, content } of emits) {
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > SCRIPT_EMIT_MAX_BYTES)
+      throw known(
+        413,
+        'TOOL_WRITE_TOO_LARGE',
+        `emit 内容超过 ${SCRIPT_EMIT_MAX_BYTES} 字节上限：${relative}`,
+      );
+    const target = lexicalTarget(root, relative);
+    const parent = path.dirname(target);
+    await mkdir(parent, { recursive: true });
+    const actualParent = await realpath(parent).catch(() => null);
+    if (!actualParent || !(actualParent === root || actualParent.startsWith(`${root}${path.sep}`)))
+      throw known(403, 'PATH_OUTSIDE_PROJECT', '父目录经符号链接指向项目目录外，已拒绝。');
+    const finalTarget = path.join(actualParent, path.basename(target));
+    const existing = await lstat(finalTarget).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (existing?.isSymbolicLink())
+      throw known(403, 'PATH_OUTSIDE_PROJECT', '目标是符号链接，已拒绝写入。');
+    if (existing && !existing.isFile())
+      throw known(400, 'TOOL_PATH_NOT_FILE', `该路径不是文件：${relative}`);
+    prepared.push({ relative, content, bytes, finalTarget });
+  }
+  const written = [];
+  for (const item of prepared) {
+    const flags =
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+    const handle = await open(item.finalTarget, flags, 0o644);
+    try {
+      await handle.write(item.content, null, 'utf8');
+      const stat = await handle.stat();
+      written.push({
+        path: displayPath(root, item.finalTarget),
+        bytesWritten: item.bytes,
+        size: stat.size,
+      });
+    } finally {
+      await handle.close();
+    }
+  }
+  return written;
+}
+
+async function runScript(args, context, resolveProjectDirectory) {
   const timeoutMs = args.timeoutMs ?? 10_000;
-  return new Promise((resolve, reject) => {
+  const readFiles = declaredPaths(args.readFiles, 'readFiles');
+  const writeFiles = declaredPaths(args.writeFiles, 'writeFiles');
+  let root = null;
+  let files = {};
+  if (readFiles.length || writeFiles.length) {
+    root = await projectRoot(resolveProjectDirectory, context);
+    validateWriteTargets(root, writeFiles);
+    files = await readDeclaredFiles(root, readFiles);
+  }
+  const outcome = await new Promise((resolve, reject) => {
     const worker = new Worker(SCRIPT_WORKER, {
       eval: true,
       workerData: {
         code: args.code,
-        inputJson: JSON.stringify(args.input ?? null),
+        bootstrap: SCRIPT_BOOTSTRAP,
+        dataJson: JSON.stringify({
+          input: args.input ?? null,
+          files,
+          writeFiles,
+          randomPool: randomBytes(256 * 1024).toString('base64'),
+        }),
         timeoutMs,
       },
       resourceLimits: { maxOldGenerationSizeMb: 64, maxYoungGenerationSizeMb: 16 },
@@ -235,8 +702,7 @@ function runScript(args, context) {
         return finish(reject, known(400, 'SCRIPT_FAILED', `脚本执行失败：${message.error}`));
       finish(resolve, {
         result: message.resultJson === null ? null : JSON.parse(message.resultJson),
-        logs: message.logs,
-        timeoutMs,
+        collected: JSON.parse(message.collectedJson),
       });
     });
     worker.once('error', (error) =>
@@ -246,10 +712,26 @@ function runScript(args, context) {
       if (code !== 0)
         finish(
           reject,
-          known(500, 'SCRIPT_WORKER_EXITED', `脚本 worker 异常退出（code=${code}，可能内存超限）。`),
+          known(
+            500,
+            'SCRIPT_WORKER_EXITED',
+            `脚本 worker 异常退出（code=${code}，可能内存超限）。`,
+          ),
         );
     });
   });
+  // Writes land only after the script succeeded; a failed script emits
+  // nothing to disk.
+  const writtenFiles = outcome.collected.emits.length
+    ? await writeEmittedFiles(root, outcome.collected.emits)
+    : [];
+  return {
+    result: outcome.result,
+    logs: outcome.collected.logs,
+    timeoutMs,
+    ...(readFiles.length ? { readFiles } : {}),
+    ...(writtenFiles.length ? { writtenFiles } : {}),
+  };
 }
 
 // --- SQLite -------------------------------------------------------------
@@ -315,10 +797,7 @@ export function computeToolDefinitions(resolveProjectDirectory) {
         const { response, finalUrl, redirects } = await httpExchange(args, context, {
           methods: ['GET', 'HEAD'],
         });
-        const { buffer, truncated } = await readCapped(
-          response,
-          args.maxBytes ?? 256 * 1024,
-        );
+        const { buffer, truncated } = await readCapped(response, args.maxBytes ?? 256 * 1024);
         const contentType = response.headers.get('content-type') ?? '';
         const text = buffer.toString('utf8');
         let json = null;
@@ -404,7 +883,10 @@ export function computeToolDefinitions(resolveProjectDirectory) {
         const parent = path.dirname(target);
         await mkdir(parent, { recursive: true });
         const actualParent = await realpath(parent).catch(() => null);
-        if (!actualParent || !(actualParent === root || actualParent.startsWith(`${root}${path.sep}`)))
+        if (
+          !actualParent ||
+          !(actualParent === root || actualParent.startsWith(`${root}${path.sep}`))
+        )
           throw known(403, 'PATH_OUTSIDE_PROJECT', '父目录经符号链接指向项目目录外，已拒绝。');
         const finalTarget = path.join(actualParent, path.basename(target));
         const existing = await lstat(finalTarget).catch(() => null);
@@ -428,11 +910,14 @@ export function computeToolDefinitions(resolveProjectDirectory) {
             total += chunk.length;
             if (total > maxBytes) {
               await response.body.cancel().catch(() => {});
-              throw known(413, 'HTTP_DOWNLOAD_TOO_LARGE', `下载超过 ${maxBytes} 字节上限，已中止并删除半成品。`);
+              throw known(
+                413,
+                'HTTP_DOWNLOAD_TOO_LARGE',
+                `下载超过 ${maxBytes} 字节上限，已中止并删除半成品。`,
+              );
             }
             hash.update(chunk);
-            if (!stream.write(chunk))
-              await new Promise((resolve) => stream.once('drain', resolve));
+            if (!stream.write(chunk)) await new Promise((resolve) => stream.once('drain', resolve));
           }
           await new Promise((resolve, reject) => stream.end((e) => (e ? reject(e) : resolve())));
         } catch (error) {
@@ -489,7 +974,11 @@ export function computeToolDefinitions(resolveProjectDirectory) {
         }
         for (const part of parseJsonPath(args.query ?? '.')) {
           if (value === null || typeof value !== 'object' || !(part in value))
-            throw known(404, 'JSON_PATH_NOT_FOUND', `路径不存在：${args.query}（断在 ${String(part)}）`);
+            throw known(
+              404,
+              'JSON_PATH_NOT_FOUND',
+              `路径不存在：${args.query}（断在 ${String(part)}）`,
+            );
           value = value[part];
         }
         const op = args.op ?? 'get';
@@ -519,7 +1008,7 @@ export function computeToolDefinitions(resolveProjectDirectory) {
       id: 'script.run',
       name: 'script_run',
       description:
-        '在受控 worker 里跑一段 JavaScript（等价解释器）：无 require/process/fs/网络，input 为传入 JSON，console.log 收集到 logs，return 返回 JSON 值。支持 async/await、JSON/Math/Date/RegExp 等标准库。超时与内存有上限，崩了只死 worker。',
+        '在受控 worker 里跑一段 JavaScript（等价解释器）：无 require/process/fs/网络，input 为传入 JSON，console.log 收集到 logs，return 返回 JSON 值。含 TextEncoder/TextDecoder（utf-8/utf-16le/latin1）、atob/btoa、Buffer 只读子集（from/toString/slice/equals/concat/isBuffer）、crypto.randomUUID/getRandomValues。readFiles 预声明项目内相对路径（≤20 项、总计 ≤8MB），内容以 files[路径] 注入；writeFiles 预声明输出路径，脚本内 emit(路径, 内容) 提交、宿主校验后落盘（单文件 ≤256KB）。超时与内存有上限，崩了只死 worker。',
       sideEffects: 'execute',
       risk: 'execute',
       inputSchema: {
@@ -527,13 +1016,23 @@ export function computeToolDefinitions(resolveProjectDirectory) {
         properties: {
           code: { type: 'string', minLength: 1, maxLength: 64 * 1024 },
           input: {},
+          readFiles: {
+            type: 'array',
+            maxItems: SCRIPT_MAX_FILES,
+            items: { type: 'string', minLength: 1, maxLength: 1024 },
+          },
+          writeFiles: {
+            type: 'array',
+            maxItems: SCRIPT_MAX_FILES,
+            items: { type: 'string', minLength: 1, maxLength: 1024 },
+          },
           timeoutMs: { type: 'integer', minimum: 100, maximum: SCRIPT_MAX_TIMEOUT_MS },
         },
         required: ['code'],
         additionalProperties: false,
       },
       outputSchema: { type: 'object' },
-      execute: (args, context) => runScript(args, context),
+      execute: (args, context) => runScript(args, context, resolveProjectDirectory),
     },
     {
       id: 'sqlite.query',
@@ -556,7 +1055,11 @@ export function computeToolDefinitions(resolveProjectDirectory) {
       outputSchema: { type: 'object' },
       async execute(args, context) {
         if (!/^\s*(select|with|pragma|explain)\b/i.test(args.sql) || /;\s*\S/.test(args.sql))
-          throw known(400, 'SQLITE_READONLY', 'sqlite_query 仅接受单条 SELECT/WITH/PRAGMA/EXPLAIN；写操作用 sqlite_exec。');
+          throw known(
+            400,
+            'SQLITE_READONLY',
+            'sqlite_query 仅接受单条 SELECT/WITH/PRAGMA/EXPLAIN；写操作用 sqlite_exec。',
+          );
         const root = await projectRoot(resolveProjectDirectory, context);
         const target = await existingTarget(root, args.path);
         const db = await openSqlite(target, { readOnly: true });
@@ -602,7 +1105,10 @@ export function computeToolDefinitions(resolveProjectDirectory) {
         const parent = path.dirname(target);
         await mkdir(parent, { recursive: true });
         const actualParent = await realpath(parent).catch(() => null);
-        if (!actualParent || !(actualParent === root || actualParent.startsWith(`${root}${path.sep}`)))
+        if (
+          !actualParent ||
+          !(actualParent === root || actualParent.startsWith(`${root}${path.sep}`))
+        )
           throw known(403, 'PATH_OUTSIDE_PROJECT', '父目录经符号链接指向项目目录外，已拒绝。');
         const finalTarget = path.join(actualParent, path.basename(target));
         const existing = await lstat(finalTarget).catch(() => null);

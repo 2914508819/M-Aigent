@@ -29,7 +29,7 @@ Android 上 SELinux W^X 禁止执行 App 数据目录里的文件（`untrusted_a
 | `requiresApproval` | 否 | `true` 时即使 read 也走审批卡。 |
 | `timeoutMs` | 否 | 工具自带超时上限提示；运行时硬上限 120s。 |
 | `defaultEnabled` | 否 | 工具页默认开关，缺省开。 |
-| `group` | 否 | `dsha` / `bridge` 等分组，未配置时工具页显示不可用原因。 |
+| `group` | 否 | `bridge` 等分组，未配置时工具页显示不可用原因。 |
 | `execute(args, context)` | 是 | 执行入口，返回 JSON 对象或抛 `AppError`。 |
 
 `context` 由宿主注入，模型不可伪造：`{ projectId, conversationId, callId,
@@ -82,7 +82,9 @@ signal, timeoutMs }`。项目目录只能经宿主的 `resolveProjectDirectory(p
    SSRF 打桥与本地服务），重定向逐跳复检。
 6. **隔离执行**：跑任意代码必须进 worker/子进程并设资源上限
    （`script_run`：worker_threads + vm，无 require/process/fs/网络，
-   codeGeneration 关闭）。注意 vm 不是安全沙箱，真正的边界是审批档位；
+   codeGeneration 关闭；编码 API 在 context 内实现，不注入宿主对象；
+   文件只经 readFiles/writeFiles + emit 窄通道，宿主侧校验落盘）。
+   注意 vm 不是安全沙箱，真正的边界是审批档位；
    文档与 description 不得宣称「沙箱安全」。
 7. **不放宽系统安全**：不改 SELinux、不请求多余 Android 权限、不把
    任意用户内容当可执行输入绕过审批。
@@ -126,7 +128,7 @@ signal, timeoutMs }`。项目目录只能经宿主的 `resolveProjectDirectory(p
 | `http_request` | write | `curl -X` | POST/PUT/PATCH/DELETE |
 | `http_download` | write | `curl -o` | 落项目目录，sha256，上限 10MB |
 | `json_query` | read | `jq` | `.a.b[0]` 路径，keys/length/type |
-| `script_run` | execute | 解释器 | JS worker+vm，input/logs/return |
+| `script_run` | execute | 解释器 | JS worker+vm，input/logs/return，编码 API，readFiles/writeFiles+emit 窄通道 |
 | `sqlite_query` | read | `sqlite3` 只读 | SELECT/WITH/PRAGMA/EXPLAIN，readOnly 打开 |
 | `sqlite_exec` | write | `sqlite3` 写 | CREATE/INSERT/UPDATE/DELETE，参数化 |
 

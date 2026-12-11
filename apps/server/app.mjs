@@ -1326,7 +1326,6 @@ export async function createApp(options = {}) {
               toolsByKind: byKind,
               toolsTotal: catalog.length,
               toolsEnabled: catalog.filter((tool) => tool.enabled).length,
-              dsha: settings.dsha,
               ownBridge: settings.ownBridge,
             },
             device: {
@@ -1337,7 +1336,6 @@ export async function createApp(options = {}) {
               uptimeSeconds: Math.floor((Date.now() - bootAt) / 1000),
               rootDirectory: adapter.rootDirectory,
               dataDirectory: adapter.dataDirectory ?? dataDirectory,
-              dsha: await capabilities.dshaStatus(false),
               ownBridge: await capabilities.ownBridgeStatus(false),
               service: await serviceStatus(supervisorCfg(), supervisorDeps),
             },
@@ -1441,10 +1439,6 @@ export async function createApp(options = {}) {
               await capabilities.updateToolSettings(await readJson(request, bodyLimit)),
             );
           }
-        } else if (pathname === '/api/tools/dsha/status') {
-          allowMethod(request, response, ['GET']);
-          const force = new URL(request.url, origin).searchParams.get('force') === '1';
-          sendJson(response, 200, await capabilities.dshaStatus(force));
         } else if (pathname === '/api/tools/bridge/status') {
           allowMethod(request, response, ['GET']);
           const force = new URL(request.url, origin).searchParams.get('force') === '1';

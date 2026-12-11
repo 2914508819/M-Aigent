@@ -28,7 +28,6 @@ import { LEGACY_KEY, STORAGE_KEY } from '../store';
 import { OUTBOX_KEY } from '../useConversations';
 import {
   PERMISSION_OPTIONS,
-  loadDshaStatus,
   loadOwnBridgeStatus,
   loadToolSettings,
   updateToolSettings,
@@ -558,20 +557,10 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [settings, setSettings] = useState<ToolSettings | null>(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
-  const [dshaUrl, setDshaUrl] = useState('');
-  const [dshaToken, setDshaToken] = useState('');
-  const [dshaTokenFile, setDshaTokenFile] = useState('');
-  const [dshaMessage, setDshaMessage] = useState('');
   const [bridgeUrl, setBridgeUrl] = useState('');
   const [bridgeToken, setBridgeToken] = useState('');
   const [bridgeTokenFile, setBridgeTokenFile] = useState('');
   const [bridgeMessage, setBridgeMessage] = useState('');
-  useEffect(() => {
-    if (settings) setDshaUrl(settings.dsha.baseUrl);
-  }, [settings?.dsha.baseUrl]);
-  useEffect(() => {
-    if (settings) setDshaTokenFile(settings.dsha.tokenFile ?? '');
-  }, [settings?.dsha.tokenFile]);
   useEffect(() => {
     if (settings) setBridgeUrl(settings.ownBridge.baseUrl);
   }, [settings?.ownBridge.baseUrl]);
@@ -590,7 +579,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   async function save(patch: Parameters<typeof updateToolSettings>[0], label: string) {
     if (!settings || saving) return;
     const previous = settings;
-    setSettings({ ...settings, ...patch, dsha: settings.dsha, ownBridge: settings.ownBridge });
+    setSettings({ ...settings, ...patch, ownBridge: settings.ownBridge });
     setSaving(true);
     try {
       const saved = await updateToolSettings(patch);
@@ -761,7 +750,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 </p>
               </div>
             </div>
-            <div className="setting-row dsha-fields-row">
+            <div className="setting-row bridge-fields-row">
               <label className="setting-description">
                 <h3>宿主地址</h3>
                 <input
@@ -795,7 +784,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 />
               </label>
             </div>
-            <div className="setting-row dsha-actions-row">
+            <div className="setting-row bridge-actions-row">
               <div className="setting-description">
                 {bridgeMessage && <p role="status">{bridgeMessage}</p>}
               </div>
@@ -833,90 +822,6 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                   className="button button-secondary button-small"
                   disabled={saving}
                   onClick={() => void save({ ownBridge: { token: null } }, '自有桥 token 清除')}
-                >
-                  清除 token
-                </button>
-              )}
-            </div>
-            <div className="setting-row">
-              <div className="setting-description">
-                <h3>DSHA 桥（过渡）</h3>
-                <p>
-                  HTTP 桥地址与 token（token 只存后端私有文件、不回显，留空保持不变；也可填
-                  bridge_headers 文件路径二选一，默认 /root/.dsh/.bridge_headers）。保存后自动检测
-                  /app/version；未配置时 DSHA 工具不可用。
-                  {settings.dsha.configured
-                    ? ` 当前已配置${settings.dsha.tokenConfigured ? '（token 已保存）' : '（无 token）'}。`
-                    : ' 当前未配置。'}
-                </p>
-              </div>
-            </div>
-            <div className="setting-row dsha-fields-row">
-              <label className="setting-description">
-                <h3>桥地址</h3>
-                <input
-                  className="text-input"
-                  aria-label="DSHA 桥地址"
-                  placeholder="http://127.0.0.1:3090"
-                  value={dshaUrl}
-                  onChange={(event) => setDshaUrl(event.target.value)}
-                />
-              </label>
-              <label className="setting-description">
-                <h3>桥 token</h3>
-                <input
-                  className="text-input"
-                  aria-label="DSHA 桥 token"
-                  type="password"
-                  autoComplete="off"
-                  placeholder={settings.dsha.tokenConfigured ? '已保存，留空不改' : 'X-Token'}
-                  value={dshaToken}
-                  onChange={(event) => setDshaToken(event.target.value)}
-                />
-              </label>
-              <label className="setting-description">
-                <h3>bridge_headers 文件（可选）</h3>
-                <input
-                  className="text-input"
-                  aria-label="DSHA bridge_headers 文件路径"
-                  placeholder="/root/.dsh/.bridge_headers"
-                  value={dshaTokenFile}
-                  onChange={(event) => setDshaTokenFile(event.target.value)}
-                />
-              </label>
-            </div>
-            <div className="setting-row dsha-actions-row">
-              <div className="setting-description">
-                {dshaMessage && <p role="status">{dshaMessage}</p>}
-              </div>
-              <button
-                type="button"
-                className="button button-secondary button-small"
-                disabled={saving}
-                onClick={() => {
-                  void (async () => {
-                    await save(
-                      { dsha: { baseUrl: dshaUrl, token: dshaToken, tokenFile: dshaTokenFile } },
-                      'DSHA 桥配置',
-                    );
-                    setDshaToken('');
-                    try {
-                      const status = await loadDshaStatus(true);
-                      setDshaMessage(status.message);
-                    } catch {
-                      setDshaMessage('DSHA 桥状态检测失败。');
-                    }
-                  })();
-                }}
-              >
-                保存并检测 DSHA 桥
-              </button>
-              {settings.dsha.tokenConfigured && (
-                <button
-                  type="button"
-                  className="button button-secondary button-small"
-                  disabled={saving}
-                  onClick={() => void save({ dsha: { token: null } }, 'DSHA 桥 token 清除')}
                 >
                   清除 token
                 </button>

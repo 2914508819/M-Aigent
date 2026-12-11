@@ -3,8 +3,7 @@ import os from 'node:os';
 import { AppError } from '../server/errors.mjs';
 import { SYSTEM_BRIDGE_PROTOCOL_VERSION } from './validation.mjs';
 
-// M-Aigent own bridge (自有桥): the replacement for the transitional
-// DSHA adapter. Two halves:
+// M-Aigent own bridge (自有桥). Two halves:
 //
 // 1. Host channel (this file): a loopback-only HTTP protocol a future
 //    host app (Android shell / desktop shell) implements:
@@ -22,8 +21,7 @@ import { SYSTEM_BRIDGE_PROTOCOL_VERSION } from './validation.mjs';
 //    it. That half works today, no host app needed.
 //
 // Tool naming is M-Aigent's own (host_*), approval follows the same
-// permission tiers as every other tool group. DSHA stays as an
-// isolated transitional adapter until the host app lands.
+// permission tiers as every other tool group.
 
 export const OWN_BRIDGE_ID = 'm-aigent-bridge';
 export const OWN_BRIDGE_PROTOCOL = 1;
@@ -65,7 +63,7 @@ export function normalizeOwnBridgeBaseUrl(value) {
 // Capability contract the host app will implement. sideEffects uses
 // the bridge three-state; requiresApproval marks privacy/action
 // capabilities that need a card even in read-leaning tiers (risk
-// still drives the tier decision, same as DSHA tools).
+// still drives the tier decision, same as every other tool).
 export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
   {
     capability: 'host.device.describe',
@@ -188,7 +186,7 @@ function failureEnvelope(state, code, output, hint) {
 }
 
 const HOST_PENDING_HINT =
-  '自有桥宿主 App 尚未接入，这项真机能力还不能用；不要重试，也不要改走其他通道冒充。告诉用户等宿主接入，或先用 DSHA 过渡通道（若已配置）。';
+  '自有桥宿主 App 尚未接入，这项真机能力还不能用；不要重试，也不要改走其他通道冒充。告诉用户等宿主接入。';
 
 export class OwnBridgeClient {
   #resolveConfig;
@@ -572,8 +570,8 @@ export function ownBridgeToolDefinitions(client) {
 
 /**
  * BridgeRegistry descriptor for the own bridge, so /api/bridges and
- * the status page see it beside local-system (and DSHA stays a tool
- * group, not a registry bridge). Execution goes through the client;
+ * the status page see it beside local-system. Execution goes through
+ * the client;
  * service supervision is exposed separately by the app layer.
  */
 export function createOwnBridge({ client }) {

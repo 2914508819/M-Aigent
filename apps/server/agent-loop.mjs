@@ -576,14 +576,14 @@ export async function runAgentLoop({
 
     const needsApproval = risk !== 'read' || tool.requiresApproval === true;
     // Permission tiers:
-    //  read-only   non-read / approval-flagged / DSHA actions are denied
+    //  read-only   non-read / approval-flagged actions are denied
     //  workspace   file_write (confined to the project directory) runs
-    //              automatically; execute, out-of-workspace writes and
-    //              DSHA actions still ask
+    //              automatically; execute and out-of-workspace writes
+    //              still ask
     //  full        everything runs without asking (high risk)
     //  auto-review write/execute ask per call (the former ask mode)
     const workspaceAuto =
-      permission === 'workspace' && displayName === 'file_write' && tool.kind !== 'dsha';
+      permission === 'workspace' && displayName === 'file_write';
     if (needsApproval && permission === 'read-only') {
       announceTool('running');
       return finish(
@@ -696,8 +696,8 @@ export async function runAgentLoop({
     }
 
     if (signal?.aborted) throw stoppedError();
-    // Per-tool timeout tier (DSHA capability table); null = uncapped
-    // (blocking device.ask), shell keeps its argument-derived budget.
+    // Per-tool timeout tier; null = uncapped (blocking host ask),
+    // shell keeps its argument-derived budget.
     const timeoutMs =
       displayName === 'shell_exec'
         ? Math.min(

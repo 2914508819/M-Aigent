@@ -287,19 +287,6 @@ globalThis.fetch = async (input, options) => {
         toolFixture('builtin', 'shell_exec', 'shell_exec', 'execute', '在本机执行命令'),
         toolFixture('skill', 'skill.load', 'skill.load', 'read', '加载技能说明'),
         {
-          ...toolFixture(
-            'dsha',
-            'android_get_state',
-            'android_get_state',
-            'read',
-            '获取当前页面结构',
-          ),
-          enabled: false,
-          enabledPreference: true,
-          available: false,
-          unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
-        },
-        {
           ...toolFixture('bridge', 'host_screenshot', 'host_screenshot', 'read', '截取当前屏幕'),
           enabled: false,
           enabledPreference: true,
@@ -332,7 +319,6 @@ globalThis.fetch = async (input, options) => {
       toolRoundLimit: toolSettingsState.toolRoundLimit,
       subagentLimit: toolSettingsState.subagentLimit,
       agentLoopConnected: true,
-      dsha: toolSettingsState.dsha,
       ownBridge: toolSettingsState.ownBridge,
     });
   }
@@ -352,15 +338,6 @@ globalThis.fetch = async (input, options) => {
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
-    if (body.dsha)
-      toolSettingsState.dsha = {
-        baseUrl: body.dsha.baseUrl ?? toolSettingsState.dsha.baseUrl,
-        configured: true,
-        tokenConfigured:
-          body.dsha.token === null
-            ? false
-            : Boolean(body.dsha.token) || toolSettingsState.dsha.tokenConfigured,
-      };
     if (body.ownBridge)
       toolSettingsState.ownBridge = {
         baseUrl: body.ownBridge.baseUrl ?? toolSettingsState.ownBridge.baseUrl,
@@ -399,17 +376,6 @@ globalThis.fetch = async (input, options) => {
     const body = JSON.parse(String(options?.body));
     return json({ ok: true, action: body.action, message: `桥操作 ${body.action} 完成（测试）。` });
   }
-  if (path.startsWith('/api/tools/dsha/status') && method === 'GET')
-    return json({
-      ...toolSettingsState.dsha,
-      reachable: toolSettingsState.dsha.configured,
-      protocol: toolSettingsState.dsha.configured ? 3 : null,
-      compatible: toolSettingsState.dsha.configured,
-      message: toolSettingsState.dsha.configured
-        ? 'DSHA 桥已连接。'
-        : 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
-    });
-
   if (path.startsWith('/api/status') && method === 'GET')
     return json({
       tasks: {
@@ -429,11 +395,9 @@ globalThis.fetch = async (input, options) => {
         toolsByKind: {
           builtin: { total: 3, enabled: 3 },
           bridge: { total: 1, enabled: 0 },
-          dsha: { total: 1, enabled: 0 },
         },
         toolsTotal: 4,
         toolsEnabled: 3,
-        dsha: toolSettingsState.dsha,
         ownBridge: toolSettingsState.ownBridge,
       },
       device: {
@@ -444,12 +408,6 @@ globalThis.fetch = async (input, options) => {
         uptimeSeconds: 3661,
         rootDirectory: '/root',
         dataDirectory: '/root/.data',
-        dsha: {
-          ...toolSettingsState.dsha,
-          reachable: false,
-          protocol: null,
-          message: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。',
-        },
         ownBridge: {
           ...toolSettingsState.ownBridge,
           reachable: false,
@@ -1302,7 +1260,6 @@ beforeEach(() => {
     toolRoundLimit: 50,
     subagentLimit: 3,
     tools: {},
-    dsha: { baseUrl: 'http://127.0.0.1:3090', configured: false, tokenConfigured: false },
     ownBridge: { baseUrl: 'http://127.0.0.1:3190', configured: false, tokenConfigured: false },
   };
   toolSettingsPuts = [];
@@ -2288,7 +2245,7 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
   assert.equal(messagePosts.length, 1);
 });
 
-test('状态页四页签真实数据：任务日志、授权档位、设备本机与过渡桥', async () => {
+test('状态页四页签真实数据：任务日志、授权档位、设备本机与自有桥', async () => {
   subagentsState = [
     {
       id: 'subagent-1',
@@ -2330,8 +2287,7 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
   assert.ok(screen.getByRole('heading', { name: '自有桥', exact: true }));
   assert.ok(screen.getByRole('button', { name: '拉起服务' }));
   assert.ok(screen.getByRole('button', { name: '开启守护' }));
-  assert.ok(screen.getByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
-  assert.match(document.body.textContent ?? '', /过渡通道，后续移除/);
+  assert.equal(screen.queryByRole('heading', { name: /设备桥（过渡）/ }), null);
 });
 
 test('定时任务：新建、立即运行、暂停、删除都在状态页任务页签完成', async () => {
@@ -2444,7 +2400,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await navigate(user, '工具');
   assert.equal(
     within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
-    6,
+    5,
   );
   // Builtin list from /api/capabilities with risk badges, no demo tools.
   assert.ok(await screen.findByText('file_read', { exact: true }));
@@ -2490,12 +2446,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await user.click(screen.getByRole('tab', { name: /^自有桥/ }));
   assert.ok(await screen.findByText('host_screenshot', { exact: true }));
   assert.ok(await screen.findByText('自有桥宿主待接入', { exact: true }));
-  assert.match(document.body.textContent ?? '', /真机能力（截屏\/点击等）待宿主 App 接入/);
-  // DSHA tab: unconfigured bridge is explained, tools listed but unavailable.
-  await user.click(screen.getByRole('tab', { name: /^DSHA/ }));
-  assert.ok(await screen.findByText('android_get_state', { exact: true }));
-  assert.ok(await screen.findByText('DSHA 桥未配置', { exact: true }));
-  assert.match(document.body.textContent ?? '', /填桥地址与 token/);
+  assert.match(document.body.textContent ?? '', /真机能力（截屏\/点击等）由宿主 App 提供/);
   // MCP empty state: config lives in trusted local config, no command form.
   await user.click(screen.getByRole('tab', { name: /^MCP/ }));
   assert.ok(screen.getByText('尚未连接 MCP 服务', { exact: true }));
@@ -3008,7 +2959,7 @@ test('项目概览可直接进入设备状态', async () => {
     screen.getByRole('tab', { name: '设备', exact: true }).getAttribute('aria-selected'),
     'true',
   );
-  assert.ok(await screen.findByRole('heading', { name: 'DSHA 设备桥（过渡）', exact: true }));
+  assert.ok(await screen.findByRole('heading', { name: '自有桥', exact: true }));
 });
 
 test('字段损坏但 JSON 有效的缓存也能恢复默认', async () => {
@@ -3108,7 +3059,7 @@ test('设置行布局：说明全宽、控件在下，移动端不一字一行',
   assert.match(mobile, /\.setting-row \{[^}]*flex-direction:\s*column;/s);
   assert.match(mobile, /\.setting-description \{[^}]*width:\s*100%;/s);
   assert.match(mobile, /\.ui-scale-options \{[^}]*width:\s*100%;/s);
-  assert.match(styles, /\.dsha-fields-row \{[^}]*flex-direction:\s*column;/s);
+  assert.match(styles, /\.bridge-fields-row \{[^}]*flex-direction:\s*column;/s);
   assert.match(styles, /\.update-overlay \{[^}]*position:\s*fixed;[^}]*inset:\s*0;/s);
 });
 

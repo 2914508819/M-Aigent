@@ -30,8 +30,8 @@ import type { StatusTab } from '../domain/types';
 
 // Real status page (no demo data): tasks = in-flight generations +
 // tool-call logs, permissions = live permission tier / tool switches /
-// DSHA capability state, devices = this host + DSHA bridge, memory =
-// the actual SYSTEM/SOUL/MEMORY.md files that get injected on send.
+// own-bridge capability state, devices = this host + own bridge,
+// memory = the actual SYSTEM/SOUL/MEMORY.md files injected on send.
 
 interface ToolLog {
   at?: string;
@@ -126,7 +126,6 @@ interface StatusData {
     toolsByKind: Record<string, { total: number; enabled: number }>;
     toolsTotal: number;
     toolsEnabled: number;
-    dsha: { baseUrl: string; configured: boolean; tokenConfigured: boolean };
     ownBridge?: { baseUrl: string; configured: boolean; tokenConfigured: boolean };
   };
   device: {
@@ -137,14 +136,6 @@ interface StatusData {
     uptimeSeconds: number;
     rootDirectory: string;
     dataDirectory: string;
-    dsha: {
-      configured: boolean;
-      reachable: boolean;
-      protocol: number | null;
-      compatible?: boolean;
-      baseUrl?: string;
-      message?: string;
-    };
     ownBridge?: {
       configured: boolean;
       reachable: boolean;
@@ -172,7 +163,6 @@ const PERSONA_SCOPES = [
 const KIND_LABEL: Record<string, string> = {
   builtin: '内置工具',
   bridge: '自有桥工具',
-  dsha: 'DSHA 设备工具（过渡）',
   skill: '技能工具',
   mcp: 'MCP 工具',
 };
@@ -882,15 +872,11 @@ export function StatusPage({
                       <h3>{KIND_LABEL[kind] ?? kind}</h3>
                       <p>
                         已开启 {counts.enabled} / 共 {counts.total}
-                        {kind === 'dsha'
-                          ? data.permissions.dsha.configured
-                            ? ' · DSHA 桥已配置（过渡）'
-                            : ' · DSHA 桥未配置，设备工具不可用'
-                          : kind === 'bridge'
-                            ? data.permissions.ownBridge?.configured
-                              ? ' · 自有桥宿主已配置'
-                              : ' · 自有桥宿主待接入，真机能力不可用'
-                            : ''}
+                        {kind === 'bridge'
+                          ? data.permissions.ownBridge?.configured
+                            ? ' · 自有桥宿主已配置'
+                            : ' · 自有桥宿主待接入，真机能力不可用'
+                          : ''}
                       </p>
                     </div>
                     <Badge tone={counts.enabled > 0 ? 'green' : 'gray'}>
@@ -1025,39 +1011,6 @@ export function StatusPage({
                     </button>
                   )}
                 </div>
-              </article>
-              <article className="device-card">
-                <div className="card-topline">
-                  <span className="device-icon teal">
-                    <Smartphone size={25} strokeWidth={1.5} />
-                  </span>
-                  <Badge tone={data.device.dsha.reachable ? 'green' : 'gray'}>
-                    {data.device.dsha.reachable
-                      ? '桥已连接'
-                      : data.device.dsha.configured
-                        ? '已配置未连通'
-                        : '未配置'}
-                  </Badge>
-                </div>
-                <span className="card-eyebrow">过渡通道 · 可移除</span>
-                <h3>DSHA 设备桥（过渡）</h3>
-                <p>
-                  {data.device.dsha.message ??
-                    (data.device.dsha.reachable
-                      ? `协议 BRIDGE_PROTOCOL=${data.device.dsha.protocol ?? '未知'}`
-                      : '在设置「工具与审批」填桥地址与 token 后可用。')}
-                </p>
-                <div className="capability-tags">
-                  <span>{data.device.dsha.baseUrl ?? 'http://127.0.0.1:3090'}</span>
-                  <span>过渡通道，后续移除</span>
-                  <span>
-                    协议 {data.device.dsha.protocol ?? '未知'}
-                    {data.device.dsha.compatible ? ' · 兼容' : ''}
-                  </span>
-                </div>
-                <button type="button" className="card-footer-button" onClick={onOpenSettings}>
-                  去设置配置
-                </button>
               </article>
               {[
                 {

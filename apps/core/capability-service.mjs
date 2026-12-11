@@ -15,7 +15,6 @@ import { workspaceToolDefinitions } from './workspace-tools.mjs';
 import { computeToolDefinitions } from './compute-tools.mjs';
 import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
-import { DshaBridgeClient, dshaToolDefinitions } from './dsha-bridge.mjs';
 import {
   OWN_BRIDGE_ID,
   OwnBridgeClient,
@@ -87,7 +86,6 @@ export async function createCapabilityService(options) {
   const mcp = new McpConnections();
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
   let runtime;
-  let dshaClient;
   let ownBridgeClient;
   let personaMemory;
   const failures = [];
@@ -254,23 +252,8 @@ export async function createCapabilityService(options) {
     if (options.subagentHandler)
       for (const definition of subagentToolDefinitions(options.subagentHandler))
         runtime.registerBuiltin(definition);
-    // DSHA is a TRANSITIONAL HTTP-bridge adapter, kept as an isolated
-    // module (dsha-bridge.mjs) under M-Aigent's own tool contract. The
-    // end state is direct-to-host with our own bridge: swap this adapter
-    // and drop the DSHA status surface, core stays untouched. The MCP
-    // layer stays on the official SDK definitions and is not reshaped
-    // after DSHA's hand-rolled MCP surface.
-    dshaClient =
-      options.dshaClient ??
-      new DshaBridgeClient({
-        resolveConfig: async () => (await toolSettings.get()).dsha,
-        fetchImpl: options.dshaFetch,
-      });
-    for (const definition of dshaToolDefinitions(dshaClient)) runtime.registerBuiltin(definition);
     for (const definition of ownBridgeToolDefinitions(ownBridgeClient))
       runtime.registerBuiltin(definition);
-    // Feature detection at startup when configured; never blocks boot.
-    dshaClient.status().catch(() => {});
     for (const server of options.mcpServers ?? config.mcpServers ?? []) {
       try {
         await mcp.connect(server);
@@ -293,12 +276,6 @@ export async function createCapabilityService(options) {
   // (read/write/execute), enabled state and the model-facing input schema.
   async function toolCatalog() {
     const settings = await toolSettings.get();
-    const dshaConfigured = Boolean(
-      settings.dsha?.configured ||
-      process.env.MAIGENT_DSHA_BRIDGE_URL ||
-      process.env.MAIGENT_DSHA_BRIDGE_TOKEN ||
-      process.env.MAIGENT_DSHA_BRIDGE_HEADERS_FILE,
-    );
     const ownBridgeConfigured = Boolean(
       settings.ownBridge?.configured ||
       process.env.MAIGENT_BRIDGE_URL ||
@@ -311,7 +288,6 @@ export async function createCapabilityService(options) {
       const isSkill =
         tool.reference.kind === 'builtin' &&
         ['skill.load', 'skill.resource.read'].includes(tool.reference.toolId);
-      const isDsha = definition.group === 'dsha';
       const isBridge = definition.group === 'bridge';
       const key = isMcp
         ? `mcp:${tool.reference.connectionId}/${tool.reference.remoteName}`
@@ -325,7 +301,7 @@ export async function createCapabilityService(options) {
         : (definition.risk ?? (definition.sideEffects === 'none' ? 'read' : 'write'));
       return {
         ...tool,
-        kind: isMcp ? 'mcp' : isDsha ? 'dsha' : isBridge ? 'bridge' : isSkill ? 'skill' : 'builtin',
+        kind: isMcp ? 'mcp' : isBridge ? 'bridge' : isSkill ? 'skill' : 'builtin',
         key,
         name: definition.name,
         description: typeof definition.description === 'string' ? definition.description : '',
@@ -336,21 +312,18 @@ export async function createCapabilityService(options) {
         ...(definition.capability ? { capability: definition.capability } : {}),
         ...(definition.timeoutMs !== undefined ? { timeoutMs: definition.timeoutMs } : {}),
         ...(definition.approvalPrompt ? { approvalPrompt: definition.approvalPrompt } : {}),
-        // DSHA tools are unavailable until the bridge is configured; the
-        // stored enable preference is preserved separately for the UI.
-        available: isDsha ? dshaConfigured : isBridge ? ownBridgeConfigured : true,
-        ...(isDsha && !dshaConfigured
-          ? { unavailableReason: 'DSHA 桥未配置：在设置「工具与审批」填桥地址与 token 后可用。' }
-          : isBridge && !ownBridgeConfigured
-            ? {
-                unavailableReason:
-                  '自有桥宿主尚未接入：真机能力待宿主 App，配置宿主地址与 token 后检测。',
-              }
-            : {}),
+        // Own-bridge tools are unavailable until the host is configured;
+        // the stored enable preference is preserved separately for the UI.
+        available: isBridge ? ownBridgeConfigured : true,
+        ...(isBridge && !ownBridgeConfigured
+          ? {
+              unavailableReason:
+                '自有桥宿主尚未接入：真机能力待宿主 App，配置宿主地址与 token 后检测。',
+            }
+          : {}),
         enabledPreference: settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true,
         enabled:
           (settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true) &&
-          (!isDsha || dshaConfigured) &&
           (!isBridge || ownBridgeConfigured),
       };
     });
@@ -394,9 +367,6 @@ export async function createCapabilityService(options) {
       await toolSettings.update(patch);
       return mergedToolSettings();
     },
-    dshaStatus(force = false) {
-      return dshaClient.status({ force });
-    },
     ownBridgeStatus(force = false) {
       return ownBridgeClient.status({ force });
     },
@@ -420,7 +390,6 @@ export async function createCapabilityService(options) {
         skills: await skills.list(context),
         mcpConnections: mcp.listConnections(),
         diagnostics: failures,
-        dsha: publicToolSettings(settings).dsha,
         ownBridge: publicToolSettings(settings).ownBridge,
         approvalMode: settings.approvalMode,
         permissionMode: settings.permissionMode,

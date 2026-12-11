@@ -6288,26 +6288,26 @@ select {
 .settings-section-heading {
   flex-wrap: wrap;
 }
-.dsha-fields-row {
+.bridge-fields-row {
   flex-direction: column;
   align-items: stretch;
   gap: 14px;
 }
-.dsha-fields-row .setting-description {
+.bridge-fields-row .setting-description {
   width: 100%;
   flex: none;
 }
-.dsha-fields-row .text-input {
+.bridge-fields-row .text-input {
   width: 100%;
   box-sizing: border-box;
   margin-top: 6px;
 }
-.dsha-actions-row {
+.bridge-actions-row {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
 }
-.dsha-actions-row > .button {
+.bridge-actions-row > .button {
   align-self: flex-start;
 }
 @media (max-width: 640px) {

@@ -24,22 +24,19 @@ import {
   TOOL_STEP_STATUS_LABEL,
   formatToolDuration,
   loadCapabilities,
-  loadDshaStatus,
   loadOwnBridgeStatus,
   loadToolLogs,
   updateToolSettings,
   type Capabilities,
   type CatalogTool,
-  type DshaStatus,
   type OwnBridgeStatus,
   type ToolLogEntry,
 } from '../tools-runtime';
 
-type ToolTab = 'builtin' | 'bridge' | 'dsha' | 'mcp' | 'skill' | 'logs';
+type ToolTab = 'builtin' | 'bridge' | 'mcp' | 'skill' | 'logs';
 const tabs = [
   { id: 'builtin' as const, label: '内置', icon: Layers3 },
   { id: 'bridge' as const, label: '自有桥', icon: Smartphone },
-  { id: 'dsha' as const, label: 'DSHA（过渡）', icon: Smartphone },
   { id: 'mcp' as const, label: 'MCP', icon: Plug },
   { id: 'skill' as const, label: '技能', icon: Brain },
   { id: 'logs' as const, label: '调用日志', icon: History },
@@ -47,15 +44,13 @@ const tabs = [
 const tabNames: Record<ToolTab, string> = {
   builtin: '内置工具',
   bridge: '自有桥工具',
-  dsha: 'DSHA 桥工具（过渡）',
   mcp: 'MCP 工具',
   skill: '技能',
   logs: '调用日志',
 };
 
 function toolIcon(name: string) {
-  if (name.startsWith('android_') || name.startsWith('app_') || name.startsWith('host_'))
-    return Smartphone;
+  if (name.startsWith('host_')) return Smartphone;
   if (name.startsWith('file_') || name.includes('workspace')) return Folder;
   if (name.startsWith('shell') || name.includes('exec')) return Terminal;
   if (name.startsWith('skill')) return Brain;
@@ -88,7 +83,6 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const [logsLoading, setLogsLoading] = useState(false);
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [toggling, setToggling] = useState<Set<string>>(new Set());
-  const [dshaStatus, setDshaStatus] = useState<DshaStatus | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<OwnBridgeStatus | null>(null);
 
   const load = useCallback(async () => {
@@ -121,11 +115,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
     if (tab === 'logs' && logs === null && !logsLoading) void loadLogs();
   }, [tab, logs, logsLoading, loadLogs]);
   useEffect(() => {
-    // Feature detection: opening the DSHA tab probes /app/version.
-    if (tab === 'dsha')
-      loadDshaStatus(true)
-        .then(setDshaStatus)
-        .catch(() => setDshaStatus(null));
+    // Feature detection: opening the bridge tab probes host health.
     if (tab === 'bridge')
       loadOwnBridgeStatus(true)
         .then(setBridgeStatus)
@@ -137,7 +127,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const detail = tools.find((tool) => tool.key === detailKey) ?? null;
   const matches = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase());
   const selectedTools =
-    tab === 'builtin' || tab === 'bridge' || tab === 'dsha' || tab === 'mcp'
+    tab === 'builtin' || tab === 'bridge' || tab === 'mcp'
       ? tools.filter((tool) => tool.kind === tab && matches(`${tool.name}${tool.description}`))
       : [];
   // Skill-kind tools (skill.load / skill.resource.read) belong with the
@@ -147,7 +137,6 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
   const counts: Record<ToolTab, number | undefined> = {
     builtin: capabilities ? tools.filter((tool) => tool.kind === 'builtin').length : undefined,
     bridge: capabilities ? tools.filter((tool) => tool.kind === 'bridge').length : undefined,
-    dsha: capabilities ? tools.filter((tool) => tool.kind === 'dsha').length : undefined,
     mcp: capabilities ? tools.filter((tool) => tool.kind === 'mcp').length : undefined,
     skill: capabilities ? skills.length : undefined,
     logs: logs ? logs.length : undefined,
@@ -402,25 +391,6 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
                 />
               </label>
             </div>
-            {tab === 'dsha' && (
-              <div className="empty-list">
-                <Smartphone size={28} />
-                <h3>
-                  {!dshaStatus
-                    ? '正在检测 DSHA 桥…'
-                    : !dshaStatus.configured
-                      ? 'DSHA 桥未配置'
-                      : dshaStatus.reachable && dshaStatus.compatible
-                        ? 'DSHA 桥已连接'
-                        : 'DSHA 桥不可用'}
-                </h3>
-                <p>
-                  {dshaStatus
-                    ? `${dshaStatus.message}（${dshaStatus.baseUrl}${dshaStatus.protocol !== null ? ` · BRIDGE_PROTOCOL=${dshaStatus.protocol}` : ''}）在设置「工具与审批」填写桥地址与 token；只读工具默认开启，动作类需审批。`
-                    : '通过 /app/version 做特性检测。'}
-                </p>
-              </div>
-            )}
             {tab === 'bridge' && (
               <div className="empty-list">
                 <Smartphone size={28} />
@@ -437,7 +407,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
                         bridgeStatus.service?.guardian.running
                           ? `运行中（进程 ${bridgeStatus.service.guardian.pid}），服务被杀会自动拉回`
                           : '未运行，可在状态页设备页签开启'
-                      }。真机能力（截屏/点击等）待宿主 App 接入，接入前工具如实不可用；DSHA 为过渡通道。`
+                      }。真机能力（截屏/点击等）由宿主 App 提供，未接入前工具如实不可用。`
                     : '通过 /bridge/v1/health 做特性检测。'}
                 </p>
               </div>

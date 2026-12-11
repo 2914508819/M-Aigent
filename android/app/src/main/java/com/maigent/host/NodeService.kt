@@ -18,7 +18,7 @@ import kotlin.system.exitProcess
  *
  * The APK actively builds/pulls up the service itself: unpack the server
  * bundle from assets, start Node via JNI, serve 127.0.0.1:4173. No
- * DSHA/Termux/external runtime involved. Node can only start once per
+ * external runtime involved. Node can only start once per
  * process, so when it returns this process exits and the watchdog in
  * HostService (main process) starts a fresh one.
  */

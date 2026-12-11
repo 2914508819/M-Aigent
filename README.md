@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **0.2.6.0**（四段式，单一来源 `package.json`）。
+当前版本 **0.2.6.2**（四段式，单一来源 `package.json`）。
 
 ## 架构
 
@@ -19,7 +19,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
   会话 SQLite、Agent 工具循环、权限档位、子代理、定时任务
   ├─ 推理直连供应商（Responses / Chat Completions，不经代理转发）
   ├─ 内嵌 Magpie 子进程（模型/供应商/账号池管理，路由页全幅内嵌原生界面）
-  └─ 工具层：builtin / 自有桥 host_* / DSHA（过渡）/ MCP / 技能
+  └─ 工具层：builtin / 自有桥 host_* / MCP / 技能
 Android 宿主（android/，Kotlin，APK 约 1.3MB）
   小包 + 组件下载（Node 运行时 / Magpie）+ 服务代码拉取构建管理
   自有桥宿主通道 127.0.0.1:3190（回环、token 只走 header）
@@ -62,12 +62,13 @@ Android 宿主（android/，Kotlin，APK 约 1.3MB）
 | 记忆 | `memory_read` `memory_search` `memory_append` `memory_write` |
 | 子代理 | `subagent_spawn` `subagent_list` `subagent_send` `subagent_close` |
 | 自有桥（手机宿主） | `host_device` `host_apps` `host_launch` `host_notify` `host_clipboard_read/write` `host_ui_dump` `host_screenshot` `host_click` `host_swipe` `host_type` `host_key`（`host_ask` / `host_location` 待接入） |
-| DSHA（过渡） | `android_*` / `app_*` 设备与屏幕工具，桥地址/token 在设置页配置 |
 | 扩展 | 官方 SDK MCP 客户端、Skill 加载 |
 
 计算工具说明：`http_*` 等价 curl（拒绝本机/内网地址防 SSRF）；
 `json_query` 等价 jq 路径查询；`script_run` 在 worker + vm 里跑
-JS（无 require/process/网络，60s / 64MB 上限）；`sqlite_*`
+JS（无 require/process/网络，60s / 64MB 上限），含
+TextEncoder/TextDecoder、atob/btoa、Buffer 只读子集与 crypto，
+并支持 readFiles/writeFiles + emit 文件窄通道；`sqlite_*`
 读写拆分、参数化。`shell_exec` 被 SELinux 拦截时返回明确提示
 并指路注册工具。
 
@@ -157,7 +158,7 @@ APK 版本跟随。git 安装在设置页一键更新；APK 端点拉取构建�
 
 ```text
 apps/
-  core/     工具运行时、builtin/计算工具、自有桥、DSHA 适配、MCP、Skill、子代理
+  core/     工具运行时、builtin/计算工具、自有桥、MCP、Skill、子代理
   server/   Node 服务：同源 API、会话、Agent 循环、内嵌 Magpie、更新
   shared/   前后端共享契约
   web/      React 前端（对话 / 状态 / 工具 / 路由 / 设置）

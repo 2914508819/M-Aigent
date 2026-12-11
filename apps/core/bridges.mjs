@@ -112,7 +112,7 @@ export class BridgeRegistry {
           throw new AppError(502, 'INVALID_BRIDGE_OUTPUT', '成功桥接结果缺少 value。');
         capability.output?.(result.value, 'INVALID_TOOL_OUTPUT');
       } else if (result.state === 'waiting_input') {
-        // Blocking input request (e.g. DSHA /app/ask): carry value and/or error.
+        // Blocking input request (e.g. host ask): carry value and/or error.
         if (!Object.hasOwn(result, 'value') && !isRecord(result.error))
           throw new AppError(502, 'INVALID_BRIDGE_OUTPUT', '等待输入的桥接结果缺少 value。');
         if (Object.hasOwn(result, 'value'))

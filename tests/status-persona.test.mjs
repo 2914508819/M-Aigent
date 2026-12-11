@@ -59,13 +59,13 @@ test('状态页真实数据：任务/授权/设备来自后端，含定时任务
   assert.ok(status.permissions.permissionMode);
   assert.ok(status.permissions.toolsTotal > 0);
   assert.ok(status.permissions.toolsByKind.builtin.total > 0);
-  assert.ok(status.permissions.toolsByKind.dsha.total > 0);
+  assert.ok(status.permissions.toolsByKind.bridge.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '0.2.6.0');
+  assert.equal(status.device.version, '0.2.6.2');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
-  assert.equal(typeof status.device.dsha.configured, 'boolean');
+  assert.equal(typeof status.device.ownBridge.configured, 'boolean');
   assert.equal(status.personaFiles.length, 6);
 });
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -104,10 +104,9 @@ test('http_download writes inside project with sha256', async (t) => {
 test('json_query path, keys, length', async (t) => {
   const { byName, context } = await setup(t);
   const text = JSON.stringify({ a: { b: [10, 20] } });
-  assert.deepEqual(
-    await byName.json_query.execute({ text, query: '.a.b[1]' }, context),
-    { value: 20 },
-  );
+  assert.deepEqual(await byName.json_query.execute({ text, query: '.a.b[1]' }, context), {
+    value: 20,
+  });
   assert.deepEqual(await byName.json_query.execute({ text, query: '.a', op: 'keys' }, context), {
     keys: ['b'],
   });
@@ -126,10 +125,7 @@ test('script_run computes with input, logs, no process access', async (t) => {
   );
   assert.equal(result.result, 42);
   assert.deepEqual(result.logs, ['log: hi 41']);
-  const probe = await byName.script_run.execute(
-    { code: 'return typeof process;' },
-    context,
-  );
+  const probe = await byName.script_run.execute({ code: 'return typeof process;' }, context);
   assert.equal(probe.result, 'undefined');
   await assert.rejects(
     byName.script_run.execute({ code: 'while (true) {}', timeoutMs: 300 }, context),
@@ -157,4 +153,102 @@ test('sqlite exec + query roundtrip, query stays read-only', async (t) => {
     byName.sqlite_query.execute({ path: 'data.db', sql: 'DELETE FROM t' }, context),
     /SELECT|sqlite_exec/,
   );
+});
+
+test('script_run encoding APIs with red-line regression', async (t) => {
+  const { byName, context } = await setup(t);
+  const run = (code) => byName.script_run.execute({ code }, context).then((r) => r.result);
+  assert.equal(
+    await run("return new TextDecoder('utf-8').decode(new Uint8Array([228,189,160,229,165,189]))"),
+    '你好',
+  );
+  assert.equal(await run("return btoa('hello')"), 'aGVsbG8=');
+  assert.equal(await run("return atob('aGVsbG8=')"), 'hello');
+  assert.equal(await run("return Buffer.from('hi').toString('hex')"), '6869');
+  assert.equal(await run("return Buffer.from('6869', 'hex').toString()"), 'hi');
+  assert.equal(
+    await run(
+      "return new TextDecoder('utf-16le').decode(Buffer.from('你好', 'utf-16le')) + '|' + new TextDecoder('latin1').decode(new Uint8Array([233]))",
+    ),
+    '你好|é',
+  );
+  assert.equal(
+    await run(
+      "const b = Buffer.concat([Buffer.from('a'), Buffer.from('bc')]); return [Buffer.isBuffer(b), b.length, b.slice(1).toString(), b.equals(Buffer.from('abc')), typeof Buffer.allocUnsafe].join('|')",
+    ),
+    'true|3|bc|true|undefined',
+  );
+  assert.match(await run('return crypto.randomUUID()'), /^[0-9a-f-]{36}$/);
+  assert.equal(
+    await run('const a = new Uint8Array(8); crypto.getRandomValues(a); return a.length'),
+    8,
+  );
+  assert.equal(
+    await run('return typeof require + "|" + typeof process + "|" + typeof fetch'),
+    'undefined|undefined|undefined',
+  );
+  await assert.rejects(
+    byName.script_run.execute(
+      { code: "return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255]))" },
+      context,
+    ),
+    /not valid UTF-8|失败/,
+  );
+});
+
+test('script_run readFiles/writeFiles narrow channel', async (t) => {
+  const { byName, context, root } = await setup(t);
+  await mkdir(path.join(root, 'data'), { recursive: true });
+  await writeFile(path.join(root, 'data/a.csv'), 'x,y\n1,2\n');
+  const read = await byName.script_run.execute(
+    {
+      code: "const lines = files['data/a.csv'].split('\\n'); return { count: lines.length, head: lines[0] };",
+      readFiles: ['data/a.csv'],
+    },
+    context,
+  );
+  assert.deepEqual(read.result, { count: 3, head: 'x,y' });
+  const written = await byName.script_run.execute(
+    {
+      code: "emit('out/summary.json', JSON.stringify({ ok: true })); return 1;",
+      writeFiles: ['out/summary.json'],
+    },
+    context,
+  );
+  assert.equal(written.writtenFiles[0].path, 'out/summary.json');
+  assert.equal(await readFile(path.join(root, 'out/summary.json'), 'utf8'), '{"ok":true}');
+  // Undeclared emit, traversal, and symlink escape are all refused.
+  await assert.rejects(
+    byName.script_run.execute({ code: "emit('nope.txt', 'x')" }, context),
+    /not declared/,
+  );
+  await assert.rejects(
+    byName.script_run.execute({ code: 'return 1', readFiles: ['../../etc/passwd'] }, context),
+    /超出|相对路径/,
+  );
+  await assert.rejects(
+    byName.script_run.execute({ code: 'return 1', writeFiles: ['../escape.txt'] }, context),
+    /超出|相对路径/,
+  );
+  await symlink('/etc/hostname', path.join(root, 'link.txt'));
+  await assert.rejects(
+    byName.script_run.execute({ code: 'return 1', readFiles: ['link.txt'] }, context),
+    /符号链接|超出/,
+  );
+  await assert.rejects(
+    byName.script_run.execute({ code: "emit('link.txt', 'x')", writeFiles: ['link.txt'] }, context),
+    /符号链接/,
+  );
+  // Failed script writes nothing.
+  await assert.rejects(
+    byName.script_run.execute(
+      {
+        code: "emit('out/never.txt', 'x'); throw new Error('boom')",
+        writeFiles: ['out/never.txt'],
+      },
+      context,
+    ),
+    /boom/,
+  );
+  await assert.rejects(readFile(path.join(root, 'out/never.txt'), 'utf8'), /ENOENT/);
 });

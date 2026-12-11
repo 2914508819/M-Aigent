@@ -52,11 +52,10 @@ import java.util.concurrent.Executors
 
 /**
  * Four-page host shell （首页 / 能力 / 设置 / 终端；能力页顶栏 tab 分
- * 设备 / 工具）. 首页 follows the
- * DSHA layout the user picked — top title bar, run card
+ * 设备 / 工具）. 首页 layout — top title bar, run card
  * （启动/重启/停止）, port + environment cards, shortcuts, access
- * address card, black live boot-log card — in M-Aigent purple, not
- * DSHA blue. The Node service is manual-start from 首页； opening the
+ * address card, black live boot-log card — in M-Aigent purple.
+ * The Node service is manual-start from 首页； opening the
  * app never auto-starts it. Once healthy the main button becomes 进入工作台 and opens the
  * full-screen WebView (the web UI).
  */
@@ -228,7 +227,12 @@ class MainActivity : Activity() {
             // insetsController before setContentView can crash on
             // some OEM builds (0.2.4.6 打开闪退).
             applyImmersive()
-            startHostService()
+            // Manual start only: opening the app just shows status
+            // (health/log polling below is read-only). HostService +
+            // NodeService are started from the 首页 start button —
+            // previously startHostService() here revived the whole
+            // stack on open whenever service_desired was still set,
+            // so the log rolled before the user tapped 启动.
             showPage(0)
             refreshHome()
             handler.post(pollRunnable)
@@ -257,7 +261,7 @@ class MainActivity : Activity() {
         shell.orientation = LinearLayout.VERTICAL
         shell.setBackgroundColor(bg)
 
-        // DSHA-style top title bar: icon tile + name + info.
+        // Top title bar: icon tile + name + info.
         val titleBar = LinearLayout(this)
         titleBar.orientation = LinearLayout.HORIZONTAL
         titleBar.gravity = Gravity.CENTER_VERTICAL
@@ -332,7 +336,7 @@ class MainActivity : Activity() {
         if (index == 2) refreshPermissionStates()
     }
 
-    // ---------- 首页：DSHA 风格运行页 ----------
+    // ---------- 首页：运行页 ----------
     private fun buildHomePage(): LinearLayout {
         val page = LinearLayout(this)
         page.orientation = LinearLayout.VERTICAL
@@ -581,7 +585,10 @@ class MainActivity : Activity() {
             busy -> Triple(amber, "正在处理…", "启动 / 停止 / 重启进行中，看下方启动日志。")
             pulling -> Triple(amber, "正在拉取构建…", "拉取源码、装依赖、构建前端，看下方日志。")
             downloading -> Triple(amber, "正在下载组件…", "下载完成后点「启动 M-Aigent」。")
-            desired && ready -> Triple(amber, "正在拉起服务…", "看门狗守护中，崩了自动拉回。")
+            desired && ready && HostService.watchdogArmed ->
+                Triple(amber, "正在拉起服务…", "看门狗守护中，崩了自动拉回。")
+            desired && ready ->
+                Triple(secondary, "M-Aigent 未运行", "打开 App 不会自动启动，点「启动 M-Aigent」。")
             desired -> Triple(amber, "已请求启动", "运行组件或服务代码未就绪，先下载组件并拉取构建。")
             else -> Triple(secondary, "M-Aigent 未运行", "随时开始你的下一项任务。")
         }
@@ -589,7 +596,7 @@ class MainActivity : Activity() {
         statusText.text = title
         statusSubText.text = subtitle
         addressText.text = addressLines()
-        // One main button, DSHA-style: 启动 before the service is up,
+        // One main button: 启动 before the service is up,
         // 进入工作台 once healthy (no separate 进入对话 button).
         startButton.isEnabled = !busy && !downloading && !pulling
         startButton.text = if (healthy) "▶  进入工作台" else "▶  启动 M-Aigent"
@@ -1550,8 +1557,11 @@ class MainActivity : Activity() {
     }
 
     private fun startHostService() {
-        // Bridge + watchdog only; Node starts manually from 首页.
+        // Bridge + watchdog, armed: every caller is an explicit user
+        // action (启动/重启/拉取构建后拉起), never app-open. Node
+        // itself is started alongside by the caller.
         val intent = Intent(this, HostService::class.java)
+            .putExtra(HostService.EXTRA_ARM_WATCHDOG, true)
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)
             else startService(intent)

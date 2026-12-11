@@ -3938,6 +3938,17 @@ test('助手媒体：视频/音频播放器与文件预览卡走项目媒体约�
     '/api/media?conversationId=conv-1&path=out%2Fclip.mp4',
   );
   assert.equal(mediaUrl('https://example.com/a.mp4', 'conv-1'), 'https://example.com/a.mp4');
+  // react-markdown percent-encodes Chinese destinations; mediaUrl must
+  // decode once, not double-encode (that 404'd the file-card excerpt).
+  assert.equal(
+    mediaUrl('%E4%BC%98%E5%8C%96%E9%9C%80%E6%B1%82.md', 'conv-1'),
+    `/api/media?conversationId=conv-1&path=${encodeURIComponent('优化需求.md')}`,
+  );
+  assert.equal(
+    mediaUrl('/data/data/com.maigent.host/files/workspace/优化需求.md', 'conv-1', true),
+    `/api/media?conversationId=conv-1&path=${encodeURIComponent('/data/data/com.maigent.host/files/workspace/优化需求.md')}&download=1`,
+  );
+  assert.equal(mediaUrl('/settings', 'conv-1'), '/settings');
   await act(async () => {
     render(
       <MarkdownMessage

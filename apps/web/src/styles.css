@@ -7250,6 +7250,20 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.file-card-download {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  margin-left: auto;
+  border-radius: 9px;
+  color: var(--muted);
+}
+.file-card-download:hover {
+  background: var(--purple-soft);
+  color: var(--purple);
+}
 .file-card-meta-text small {
   color: var(--muted);
   font-size: 11.5px;

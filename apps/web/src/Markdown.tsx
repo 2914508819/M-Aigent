@@ -273,10 +273,28 @@ const FILE_EXT =
 // Assistant media convention: ![说明](相对路径) for project media,
 // [文件名](相对路径) for a download card. Relative paths resolve
 // through /api/media (project directory only, server-enforced).
+const MEDIA_FILE_EXT =
+  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
+
 export function mediaUrl(src: string, conversationId?: string, download = false): string {
-  if (/^(https?:|data:|blob:|#|\/)/i.test(src)) return src;
+  if (/^(https?:|data:|blob:|#)/i.test(src)) return src;
+  // Site-absolute app paths stay as-is; an absolute filesystem path to a
+  // media/file (models often emit one) goes through /api/media, where
+  // the server confines it to the project directory.
+  if (src.startsWith('/') && !MEDIA_FILE_EXT.test(src)) return src;
+  if (src.startsWith('/api/')) return src;
   if (!conversationId) return src;
-  return `/api/media?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(src)}${download ? '&download=1' : ''}`;
+  // react-markdown percent-encodes non-ASCII destinations (Chinese file
+  // names arrive as %E4%BC%98...). Decode once before re-encoding, or
+  // the server receives a double-encoded path and 404s the excerpt.
+  let decoded = src;
+  try {
+    decoded = decodeURIComponent(src);
+  } catch {
+    // Not valid percent-encoding; use as-is.
+  }
+  const relative = decoded.replace(/^\.\//, '');
+  return `/api/media?conversationId=${encodeURIComponent(conversationId)}&path=${encodeURIComponent(relative)}${download ? '&download=1' : ''}`;
 }
 
 export interface FilePreviewTarget {
@@ -397,7 +415,7 @@ export function FilePreview({
             {name}
           </span>
           <span className="file-preview-readonly">只读预览</span>
-          <a className="file-preview-download" href={target.downloadUrl} download>
+          <a className="file-preview-download" href={target.downloadUrl} download={name}>
             <Download size={14} aria-hidden="true" />
             下载
           </a>
@@ -622,6 +640,16 @@ export function FilePreviewCard({
             </span>
             <small>{meta}</small>
           </span>
+          <a
+            className="file-card-download"
+            href={target.downloadUrl}
+            download={target.name}
+            aria-label={`下载 ${target.name}`}
+            title="下载"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <Download size={16} aria-hidden="true" />
+          </a>
         </span>
       </span>
       {open &&
@@ -739,7 +767,13 @@ export const MarkdownMessage = memo(function MarkdownMessage({
           );
         const external = /^https?:\/\//i.test(href);
         if (!external && FILE_EXT.test(href)) {
-          const fileName = decodeURIComponent(href.split(/[?#]/)[0].split('/').pop() ?? href);
+          const rawName = href.split(/[?#]/)[0].split('/').pop() ?? href;
+          let fileName = rawName;
+          try {
+            fileName = decodeURIComponent(rawName);
+          } catch {
+            // Keep the raw name.
+          }
           return (
             <FilePreviewCard
               target={{

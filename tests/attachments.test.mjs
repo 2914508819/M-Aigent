@@ -162,6 +162,28 @@ test('项目媒体：相对路径服务、穿越拒绝、Range', async (t) => {
   );
   assert.equal(escape.status, 404);
   assert.equal(await resolveProjectMedia(rootDirectory, 'clip.exe'), null);
+  // Chinese name arriving still percent-encoded (double-encoded by an
+  // older client) resolves, as does a bare name whose file sits in a
+  // subfolder; an ambiguous same-name pair stays unresolved.
+  await writeFile(path.join(rootDirectory, '优化需求.md'), '# 需求');
+  const encoded = await resolveProjectMedia(
+    rootDirectory,
+    encodeURIComponent('优化需求.md'),
+  );
+  assert.equal(encoded?.name, '优化需求.md');
+  await mkdir(path.join(rootDirectory, 'docs'), { recursive: true });
+  await writeFile(path.join(rootDirectory, 'docs', 'note.md'), 'hi');
+  const nested = await resolveProjectMedia(rootDirectory, 'note.md');
+  assert.equal(nested?.name, 'note.md');
+  await mkdir(path.join(rootDirectory, 'other'), { recursive: true });
+  await writeFile(path.join(rootDirectory, 'other', 'note.md'), 'hi2');
+  assert.equal(await resolveProjectMedia(rootDirectory, 'note.md'), null);
+  const download = await fetch(
+    `${url}/api/media?conversationId=${ROOT_CONVERSATION_ID}&path=${encodeURIComponent('优化需求.md')}&download=1`,
+  );
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(await download.text(), '# 需求');
 });
 
 test('模型不支持图片：自动仅发文本并小字提示', async (t) => {

@@ -245,9 +245,41 @@ export class AttachmentStore {
  */
 export async function resolveProjectMedia(projectDirectory, relativePath) {
   if (typeof relativePath !== 'string' || !relativePath || relativePath.length > 512) return null;
+  const root = path.resolve(projectDirectory);
+  // Candidates: as given, then percent-decoded once. Older clients
+  // double-encoded non-ASCII names (react-markdown encodes the href,
+  // the card encoded again), so a Chinese file name can arrive still
+  // percent-encoded after the query string is decoded.
+  const candidates = [relativePath];
+  if (/%[0-9A-Fa-f]{2}/.test(relativePath)) {
+    try {
+      const decoded = decodeURIComponent(relativePath);
+      if (decoded !== relativePath) candidates.push(decoded);
+    } catch {
+      // Malformed encoding: only the raw candidate.
+    }
+  }
+  for (const candidate of candidates) {
+    const resolved = await resolveInsideProject(root, candidate);
+    if (resolved) return resolved;
+  }
+  // Last resort: the model linked a bare file name but wrote the file
+  // into a subfolder (or vice versa). Search the project tree for a
+  // unique same-name file; ambiguous matches stay 404.
+  const base = path.basename(candidates.at(-1));
+  if (base && base !== candidates.at(-1).replace(/\/$/, '')) {
+    const found = await findUniqueByName(root, base);
+    if (found) return resolveInsideProject(root, found);
+  } else if (base) {
+    const found = await findUniqueByName(root, base, { skipRootFile: true });
+    if (found) return resolveInsideProject(root, found);
+  }
+  return null;
+}
+
+async function resolveInsideProject(root, relativePath) {
   const type = attachmentTypeFor(relativePath);
   if (!type) return null;
-  const root = path.resolve(projectDirectory);
   const file = path.resolve(root, relativePath);
   if (!inside(root, file) || file === root) return null;
   try {
@@ -267,6 +299,34 @@ export async function resolveProjectMedia(projectDirectory, relativePath) {
   } catch {
     return null;
   }
+}
+
+const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', '.data', 'dist', '.cache']);
+
+async function findUniqueByName(root, base, { skipRootFile = false } = {}) {
+  const matches = [];
+  async function walk(dir, depth) {
+    if (depth > 4 || matches.length > 1) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (matches.length > 1) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SEARCH_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.'))
+          await walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name === base) {
+        if (skipRootFile && dir === root) continue;
+        matches.push(path.relative(root, full));
+      }
+    }
+  }
+  await walk(root, 0);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** Serve a file with correct Content-Type and single-Range support. */

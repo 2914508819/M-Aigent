@@ -3,6 +3,7 @@ package com.maigent.host
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,7 +16,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -38,7 +41,12 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.URL
+import java.net.URLDecoder
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
 
@@ -1403,6 +1411,13 @@ class MainActivity : Activity() {
                 }
             }
         }
+        // Android WebView has no built-in download handling: without a
+        // listener, tapping 下载 in a file preview does nothing at all.
+        // Fetch the (loopback service) URL natively and save it into
+        // the system Downloads collection.
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            downloadToDownloads(url, contentDisposition, mimeType)
+        }
         webView.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(
                 view: WebView?, callback: ValueCallback<Array<Uri>>?,
@@ -1425,6 +1440,88 @@ class MainActivity : Activity() {
         container.addView(webView, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return container
+    }
+
+
+    private fun downloadToDownloads(url: String?, contentDisposition: String?, mimeType: String?) {
+        if (url.isNullOrBlank() || !(url.startsWith("http://") || url.startsWith("https://"))) {
+            toast("这个链接没法下载")
+            return
+        }
+        toast("开始下载…")
+        io.execute {
+            try {
+                val connection = URL(url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 15_000
+                connection.readTimeout = 120_000
+                connection.connect()
+                if (connection.responseCode !in 200..299) {
+                    throw IllegalStateException("HTTP ${connection.responseCode}")
+                }
+                val name = downloadFileName(url, contentDisposition)
+                val type = mimeType?.takeIf { it.isNotBlank() }
+                    ?: connection.contentType?.substringBefore(';')?.trim()
+                    ?: "application/octet-stream"
+                connection.inputStream.use { input ->
+                    saveDownload(name, type, input.readBytes())
+                }
+                runOnUiThread { toast("已保存到下载目录：$name") }
+            } catch (error: Exception) {
+                runOnUiThread { toast("下载失败：${error.message ?: "未知错误"}") }
+            }
+        }
+    }
+
+    private fun downloadFileName(url: String, contentDisposition: String?): String {
+        val disposition = contentDisposition.orEmpty()
+        val utf8 = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE)
+            .find(disposition)?.groupValues?.get(1)
+        val plain = Regex("filename=\"?([^\";]+)\"?", RegexOption.IGNORE_CASE)
+            .find(disposition)?.groupValues?.get(1)
+        val fromPath = try {
+            val query = URL(url).query.orEmpty()
+            query.split('&').firstOrNull { it.startsWith("path=") }
+                ?.removePrefix("path=")
+                ?.let { URLDecoder.decode(it, "UTF-8") }
+                ?.substringAfterLast('/')
+        } catch (_: Exception) {
+            null
+        }
+        val raw = utf8?.let {
+            try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
+        } ?: plain ?: fromPath ?: "download"
+        val cleaned = raw.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\u0000-\\u001f\\u007f]"), "").trim()
+        return cleaned.ifBlank { "download" }
+    }
+
+    private fun saveDownload(name: String, mimeType: String, bytes: ByteArray) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法创建下载文件")
+            try {
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("无法写入下载文件")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (error: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw error
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                ?: throw IllegalStateException("下载目录不可用")
+            dir.mkdirs()
+            FileOutputStream(File(dir, name)).use { it.write(bytes) }
+        }
     }
 
     private fun openWeb() {

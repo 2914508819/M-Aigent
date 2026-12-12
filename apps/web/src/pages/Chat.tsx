@@ -82,6 +82,7 @@ import {
 import { splitStreamingBlocks } from '../stream-smoother';
 import {
   hidePartialMessageBreak,
+  splitBubbleParts,
   splitMessageBubbles,
   stripMessageBreaks,
 } from '../message-bubbles';
@@ -560,6 +561,36 @@ function ApprovalHistoryLine({
   );
 }
 
+/** One bubble's pieces: text inside a bubble, file/media cards sent
+ * separately outside any bubble (2.7.2). */
+export function AssistantBubbleParts({
+  text,
+  conversationId,
+}: {
+  text: string;
+  conversationId: string;
+}) {
+  return (
+    <>
+      {splitBubbleParts(text).map((part, index) =>
+        part.type === 'file' ? (
+          <div className="assistant-file" key={index}>
+            <Suspense fallback={null}>
+              <MarkdownMessage text={part.text} conversationId={conversationId} />
+            </Suspense>
+          </div>
+        ) : (
+          <div className="assistant-bubble" key={index}>
+            <Suspense fallback={<p className="streaming-plain">{part.text}</p>}>
+              <MarkdownMessage text={part.text} conversationId={conversationId} />
+            </Suspense>
+          </div>
+        ),
+      )}
+    </>
+  );
+}
+
 /** History reply pieces in occurrence order: text, tool steps and
  * approval lines interleaved as they happened. Consecutive tool
  * segments share one collapsible steps area. */
@@ -590,11 +621,11 @@ export function HistorySegments({
     else if (includeText && segment.text.trim())
       splitMessageBubbles(segment.text).forEach((bubble, bubbleIndex) =>
         nodes.push(
-          <div className="assistant-bubble" key={`text-${index}-${bubbleIndex}`}>
-            <Suspense fallback={<p className="streaming-plain">{bubble}</p>}>
-              <MarkdownMessage text={bubble} conversationId={conversationId} />
-            </Suspense>
-          </div>,
+          <AssistantBubbleParts
+            key={`text-${index}-${bubbleIndex}`}
+            text={bubble}
+            conversationId={conversationId}
+          />,
         ),
       );
   });
@@ -630,6 +661,12 @@ export function StreamingText({ text, conversationId }: { text: string; conversa
   return (
     <div className="streaming-text" data-streaming="text">
       {bubbles.map((bubble, bubbleIndex) => {
+        // A completed file/media link leaves the bubble and is sent
+        // separately, same as history rendering.
+        if (splitBubbleParts(bubble).some((part) => part.type === 'file'))
+          return (
+            <AssistantBubbleParts key={bubbleIndex} text={bubble} conversationId={conversationId} />
+          );
         const { stable, tail } = splitStreamingBlocks(bubble);
         const tailClass = /^\s*(```|~~~)/.test(tail)
           ? 'streaming-code'
@@ -1662,11 +1699,11 @@ export function ChatPage({
                       !message.segments?.length &&
                       message.text &&
                       splitMessageBubbles(message.text).map((bubble, bubbleIndex) => (
-                        <div className="assistant-bubble" key={bubbleIndex}>
-                          <Suspense fallback={<p className="streaming-plain">{bubble}</p>}>
-                            <MarkdownMessage text={bubble} conversationId={conversation.id} />
-                          </Suspense>
-                        </div>
+                        <AssistantBubbleParts
+                          key={bubbleIndex}
+                          text={bubble}
+                          conversationId={conversation.id}
+                        />
                       ))
                     ) : (
                       (isEditingAnchor && !regenViewOld

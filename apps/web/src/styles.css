@@ -16,6 +16,8 @@
   -webkit-font-smoothing: antialiased;
   --bg: #f8f9fc;
   --surface: #fff;
+  --bubble: #ececf1;
+  --bubble-text: #2d2c36;
   --sidebar: #fbfbfd;
   --text: #2d2c36;
   --secondary: #737380;
@@ -40,6 +42,8 @@
 :root[data-theme='dark'] {
   --bg: #19191f;
   --surface: #202127;
+  --bubble: #f2f2f5;
+  --bubble-text: #2d2c36;
   --sidebar: #1d1d24;
   --text: #e9e7ef;
   --secondary: #aaa7b8;
@@ -7837,13 +7841,16 @@ select {
  * information block is its own bubble (mirroring the user bubble,
  * tail on the avatar side), pushed one after another while streaming
  * instead of one wall of text. Tool steps / approval cards stay
- * outside the bubbles as process lines. */
+ * outside the bubbles as process lines.
+ * 2.7.2: bubble fill is light gray in light theme and light white in
+ * dark theme (--bubble/--bubble-text); file/media cards are sent
+ * separately, outside any bubble (.assistant-file). */
 .assistant-bubble {
   width: fit-content;
   max-width: 100%;
-  background: var(--surface);
+  background: var(--bubble);
   border: 1px solid var(--line);
-  color: var(--text);
+  color: var(--bubble-text);
   padding: 10px 14px;
   border-radius: 5px 16px 16px 16px;
   margin: 0 0 8px;
@@ -7861,4 +7868,35 @@ select {
 }
 .streaming-text .assistant-bubble .markdown-body:last-child {
   margin-bottom: 0;
+}
+/* File/media sent separately: no bubble fill or padding around the
+ * card, just the card itself in the message flow. */
+.assistant-file {
+  max-width: 100%;
+  margin: 0 0 8px;
+}
+.assistant-file .markdown-body > :first-child {
+  margin-top: 0;
+}
+.assistant-file .file-card {
+  margin-top: 0;
+}
+.assistant-file .md-figure {
+  margin: 0;
+}
+/* Dark theme bubble is light white, so inner muted/code/link colors
+ * switch back to light-theme values for contrast. */
+:root[data-theme='dark'] .assistant-bubble .markdown-body a {
+  color: #6c56c1;
+}
+:root[data-theme='dark'] .assistant-bubble .md-inline-code,
+:root[data-theme='dark'] .assistant-bubble .md-codeblock,
+:root[data-theme='dark'] .assistant-bubble .markdown-body blockquote {
+  background: #e4e4ea;
+  border-color: #d5d5de;
+  color: #2d2c36;
+}
+:root[data-theme='dark'] .assistant-bubble .md-codeblock-head {
+  color: #737380;
+  border-bottom-color: #d5d5de;
 }

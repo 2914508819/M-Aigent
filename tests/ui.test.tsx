@@ -4926,4 +4926,23 @@ test('助手多气泡：message_break 分条渲染，标记不显示，流式半
   assert.deepEqual(bubbles, ['结论第一条。', '细节第二条。', '流式第一条', '流式第二条']);
   assert.doesNotMatch(document.body.textContent ?? '', /message_break|message_br/);
   cleanup();
+
+  // File cards are sent separately, not wrapped in a bubble.
+  await act(async () => {
+    render(
+      <HistorySegments
+        conversationId="c1"
+        segments={[
+          { type: 'text', text: '结果在这：\n[测试汇总.md](测试汇总.md)\n文件已落盘。' } as any,
+        ]}
+      />,
+    );
+  });
+  await waitFor(() => assert.ok(document.querySelector('.assistant-file .file-card')));
+  assert.equal(document.querySelector('.assistant-bubble .file-card'), null);
+  assert.deepEqual(
+    [...document.querySelectorAll('.assistant-bubble')].map((node) => node.textContent),
+    ['结果在这：', '文件已落盘。'],
+  );
+  cleanup();
 });

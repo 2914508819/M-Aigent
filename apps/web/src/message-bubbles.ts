@@ -1,4 +1,4 @@
-// Assistant output bubbles (2.7.1): one reply may carry several
+// Assistant output bubbles (2.7.1, file cards split out in 2.7.2): one reply may carry several
 // information blocks, separated by <message_break/> in the model text
 // (the bundled SYSTEM.md/SOUL.md instruct the model to emit it between
 // distinct points). The frontend renders each block as its own chat
@@ -60,4 +60,76 @@ export function hidePartialMessageBreak(text: string): string {
       return text.slice(0, text.length - length);
   }
   return text;
+}
+
+/** One renderable piece of a bubble: plain Markdown text stays inside
+ * a bubble; a file/media link is sent on its own, outside any bubble,
+ * so the file card is not wrapped in bubble padding/background. */
+export type BubblePart = { type: 'text' | 'file'; text: string };
+
+// Mirrors Markdown.tsx: [name](relative/path.ext) renders a file card,
+// ![alt](path) renders image/video/audio. External http(s) links and
+// anchors stay inline text.
+const FILE_LINK_EXT =
+  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
+const FILE_LINK_RE =
+  /!?\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+
+function isFileLink(href: string): boolean {
+  const clean = href.replace(/^<|>$/g, '');
+  if (/^(https?:|data:|blob:|#|mailto:)/i.test(clean)) return false;
+  return FILE_LINK_EXT.test(clean);
+}
+
+/** Split one bubble's Markdown around file/media links. Fenced code
+ * and inline code spans are left literal (a quoted example link does
+ * not become a card). Surrounding text keeps its order; empty text
+ * pieces are dropped. */
+export function splitBubbleParts(text: string): BubblePart[] {
+  if (!text.trim()) return [];
+  const parts: BubblePart[] = [];
+  const pushText = (chunk: string) => {
+    const trimmed = chunk.trim();
+    if (trimmed) parts.push({ type: 'text', text: trimmed });
+  };
+  // Walk fence-delimited chunks; only non-fence chunks are scanned.
+  const lines = text.split('\n');
+  let buffer: string[] = [];
+  let inFence = false;
+  const scan = (chunk: string) => {
+    // Mask inline code spans so example links inside `...` stay text.
+    const masked = chunk.replace(/`[^`\n]*`/g, (span) => ' '.repeat(span.length));
+    let last = 0;
+    for (const match of masked.matchAll(FILE_LINK_RE)) {
+      if (!isFileLink(match[1])) continue;
+      pushText(chunk.slice(last, match.index));
+      parts.push({ type: 'file', text: chunk.slice(match.index, match.index + match[0].length) });
+      last = match.index + match[0].length;
+    }
+    pushText(chunk.slice(last));
+  };
+  const flush = () => {
+    if (!buffer.length) return;
+    const chunk = buffer.join('\n');
+    buffer = [];
+    if (inFence) pushText(chunk);
+    else scan(chunk);
+  };
+  for (const line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      if (inFence) {
+        buffer.push(line);
+        flush();
+        inFence = false;
+      } else {
+        flush();
+        inFence = true;
+        buffer.push(line);
+      }
+      continue;
+    }
+    buffer.push(line);
+  }
+  flush();
+  return parts.length ? parts : [{ type: 'text', text: text.trim() }];
 }

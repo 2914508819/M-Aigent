@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   hidePartialMessageBreak,
+  splitBubbleParts,
   splitMessageBubbles,
   stripMessageBreaks,
 } from '../apps/web/src/message-bubbles.ts';
@@ -40,4 +41,34 @@ test('流式：尾部半截标记不闪现，完整标记正常拆分', () => {
   assert.equal(hidePartialMessageBreak('普通文本'), '普通文本');
   // Inside an open code fence the partial text is literal content.
   assert.equal(hidePartialMessageBreak('```\n<message_br'), '```\n<message_br');
+});
+
+test('文件卡单独发：文件/媒体链接拆出气泡，文字顺序保留', () => {
+  assert.deepEqual(
+    splitBubbleParts('结果追加到第 9 节：\n[测试汇总.md](测试汇总.md)\n，文件现为 16,848 字节。'),
+    [
+      { type: 'text', text: '结果追加到第 9 节：' },
+      { type: 'file', text: '[测试汇总.md](测试汇总.md)' },
+      { type: 'text', text: '，文件现为 16,848 字节。' },
+    ],
+  );
+  assert.deepEqual(splitBubbleParts('![图](a/b.png)'), [{ type: 'file', text: '![图](a/b.png)' }]);
+  assert.deepEqual(splitBubbleParts('看这个 [视频](clip.mp4) 好了'), [
+    { type: 'text', text: '看这个' },
+    { type: 'file', text: '[视频](clip.mp4)' },
+    { type: 'text', text: '好了' },
+  ]);
+  // External links and anchors stay inline text.
+  assert.deepEqual(splitBubbleParts('见 [官网](https://example.com/a.md) 和 [锚点](#x)'), [
+    { type: 'text', text: '见 [官网](https://example.com/a.md) 和 [锚点](#x)' },
+  ]);
+  // Quoted example links in code stay literal.
+  assert.deepEqual(splitBubbleParts('写法 `[a](a.md)` 这样'), [
+    { type: 'text', text: '写法 `[a](a.md)` 这样' },
+  ]);
+  assert.deepEqual(splitBubbleParts('```\n[a](a.md)\n```'), [
+    { type: 'text', text: '```\n[a](a.md)\n```' },
+  ]);
+  assert.deepEqual(splitBubbleParts('纯文本一条'), [{ type: 'text', text: '纯文本一条' }]);
+  assert.deepEqual(splitBubbleParts(''), []);
 });

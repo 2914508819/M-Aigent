@@ -40,6 +40,11 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   host_clipboard_read: '读取剪贴板',
   host_clipboard_write: '写入剪贴板',
   host_notify: '发送通知',
+  browser_open: '打开网页',
+  browser_read: '读取网页',
+  browser_click: '点击网页',
+  browser_type: '网页输入',
+  browser_screenshot: '网页截图',
   host_ask: '向用户提问',
   host_location: '读取位置',
 };

@@ -224,6 +224,26 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   const location = definitions.find((entry) => entry.name === 'host_location');
   assert.equal(location.risk, 'read');
   assert.equal(location.requiresApproval, true);
+
+  // Built-in browser tools: open/click/type are approval-gated writes,
+  // read/screenshot are plain reads, capabilities map to host.browser.*.
+  const browserExpect = {
+    browser_open: ['host.browser.open', 'write', true],
+    browser_read: ['host.browser.read', 'read', false],
+    browser_click: ['host.browser.click', 'write', true],
+    browser_type: ['host.browser.type', 'write', true],
+    browser_screenshot: ['host.browser.screenshot', 'read', false],
+  };
+  for (const [name, [capability, risk, approval]] of Object.entries(browserExpect)) {
+    const def = definitions.find((entry) => entry.name === name);
+    assert.ok(def, name);
+    assert.equal(def.group, 'bridge');
+    assert.equal(def.capability, capability);
+    assert.equal(def.risk, risk);
+    assert.equal(def.requiresApproval, approval);
+  }
+  const browserOpen = definitions.find((entry) => entry.name === 'browser_open');
+  assert.deepEqual(browserOpen.inputSchema.required, ['url']);
 });
 
 test('状态页/API：自有桥真实状态、工具不可用、桥服务操作接口', async (t) => {
@@ -258,7 +278,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '2.7.6');
+  assert.equal(status.device.version, '2.7.7');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

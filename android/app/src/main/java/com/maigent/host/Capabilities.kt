@@ -30,6 +30,11 @@ object Capabilities {
         Spec("host.ui.key", "按键", "模拟系统按键（需无障碍授权）", false, true),
         Spec("host.ui.swipe", "滑动", "模拟滑动手势（需无障碍授权）", false, true),
         Spec("host.app.launch", "启动应用", "按包名打开指定应用", false),
+        Spec("host.browser.open", "打开网页", "内建浏览器打开公开网址", false),
+        Spec("host.browser.read", "读取网页", "读内建浏览器当前页正文与元素", false),
+        Spec("host.browser.click", "点击网页", "点内建浏览器页面元素", false),
+        Spec("host.browser.type", "网页输入", "向内建浏览器页面输入框填文本", false),
+        Spec("host.browser.screenshot", "网页截图", "截内建浏览器当前页", false),
         Spec("host.ask", "询问用户", "弹窗向用户提问（需授权）", true),
         Spec("host.location", "定位", "读取当前位置（需定位授权）", true),
     )
@@ -37,4 +42,5 @@ object Capabilities {
     val implemented = all.filter { !it.pending }.map { it.id }
     val pendingAuthorization = all.filter { it.pending }.map { it.id }
     val accessibility = all.filter { it.needsAccessibility }.map { it.id }
+    val browser = all.filter { it.id.startsWith("host.browser.") }.map { it.id }
 }

@@ -178,6 +178,7 @@ class BridgeServer(private val context: Context) {
             "host.clipboard.read" -> clipboardRead()
             "host.clipboard.write" -> clipboardWrite(args)
             "host.app.launch" -> appLaunch(args)
+            in Capabilities.browser -> BrowserEngine.invoke(context, capability, args)
             in Capabilities.accessibility -> ui(capability, args)
             in pendingAuthorization -> fail(
                 "AUTHORIZATION_PENDING",

@@ -162,6 +162,46 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 15_000,
   },
   {
+    capability: 'host.browser.open',
+    tool: 'browser_open',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 45_000,
+  },
+  {
+    capability: 'host.browser.read',
+    tool: 'browser_read',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 20_000,
+  },
+  {
+    capability: 'host.browser.click',
+    tool: 'browser_click',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 25_000,
+  },
+  {
+    capability: 'host.browser.type',
+    tool: 'browser_type',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 25_000,
+  },
+  {
+    capability: 'host.browser.screenshot',
+    tool: 'browser_screenshot',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 30_000,
+  },
+  {
     capability: 'host.ask',
     tool: 'host_ask',
     risk: 'read',
@@ -524,6 +564,64 @@ const TOOL_SPECS = [
       required: ['text'],
       additionalProperties: false,
     },
+  },
+  {
+    tool: 'browser_open',
+    description:
+      '内建浏览器打开公开 http/https 网页（自有桥 WebView，用户可在宿主「能力·工具」打开浏览器观看/接管）。' +
+      '打开后用 browser_read 读正文和元素 index；本机/局域网地址会被拒绝。',
+    approvalPrompt: '在内建浏览器打开 {url}',
+    inputSchema: {
+      type: 'object',
+      properties: { url: str(2000), waitMs: int(1000, 40000) },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'browser_read',
+    description:
+      '读取内建浏览器当前页（自有桥）：标题、正文文本、可操作元素列表（index/tag/text/href/placeholder）。' +
+      '点击/输入用这里的 index，动作后重新 browser_read 验证，不要沿用旧 index。',
+    inputSchema: {
+      type: 'object',
+      properties: { maxChars: int(500, 60000) },
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'browser_click',
+    description:
+      '点击内建浏览器页面元素（自有桥）：优先 index（来自最近一次 browser_read），也可 text 或 CSS selector。',
+    approvalPrompt: '在内建浏览器点击元素',
+    inputSchema: {
+      type: 'object',
+      properties: { index: int(0, 100000), text: str(500), selector: str(500) },
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'browser_type',
+    description:
+      '向内建浏览器页面输入框填文本（自有桥）：index/selector 定位，text 为输入内容，submit=true 时提交表单或按回车。' +
+      '密码等敏感输入不要代填，请用户在浏览器里手动接管。',
+    approvalPrompt: '在内建浏览器输入文本',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        index: int(0, 100000),
+        selector: str(500),
+        text: { type: 'string', maxLength: 4000 },
+        submit: { type: 'boolean' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'browser_screenshot',
+    description: '截内建浏览器当前页（自有桥，value.image 为 JPEG base64），看版式/验证码/图片内容时用。',
+    inputSchema: noArgs,
   },
   {
     tool: 'host_ask',

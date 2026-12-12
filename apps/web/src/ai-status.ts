@@ -53,6 +53,11 @@ const TOOL_VERBS: Record<string, string> = {
   host_clipboard_read: '读剪贴板',
   host_clipboard_write: '写剪贴板',
   host_notify: '发通知',
+  browser_open: '打开网页',
+  browser_read: '读网页',
+  browser_click: '点网页',
+  browser_type: '在网页输入',
+  browser_screenshot: '截网页',
   host_ask: '向你提问',
   host_location: '读位置',
 };

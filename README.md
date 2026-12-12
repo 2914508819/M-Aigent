@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **2.7.6**（三段式，单一来源 `package.json`；
+当前版本 **2.7.7**（三段式，单一来源 `package.json`；
 旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
 见 [LICENSE](LICENSE)。
 
@@ -99,6 +99,7 @@ Android 宿主（android/，Kotlin，APK 约 1.3MB）
 | 记忆 | `memory_read` `memory_search` `memory_append` `memory_write` |
 | 子代理 | `subagent_spawn` `subagent_list` `subagent_send` `subagent_close` |
 | 自有桥（手机宿主） | `host_device` `host_apps` `host_launch` `host_notify` `host_clipboard_read/write` `host_ui_dump` `host_screenshot` `host_click` `host_swipe` `host_type` `host_key`（`host_ask` / `host_location` 待接入） |
+| 内建浏览器（手机宿主） | `browser_open` `browser_read` `browser_click` `browser_type` `browser_screenshot` |
 | 扩展 | 官方 SDK MCP 客户端、Skill 加载 |
 
 计算工具说明：`http_*` 等价 curl（拒绝本机/内网地址防 SSRF）；
@@ -130,6 +131,10 @@ Kotlin 原生壳，四页 **首页 / 能力 / 设置 / 终端**，全屏沉浸�
   经自有桥暴露为 `host_ui_*` 等工具。权限阶梯
   **无障碍 → ADB（Shizuku 检测与入口，API 绑定待接）→ Root
   （su 检测与授权验证）**，能力页显示当前档位与升级入口。
+- **内建浏览器**：宿主内共享 WebView，AI 经 `browser_*` 工具
+  打开/读取/点击/输入/截图（只开公开 http/https，本机/局域网
+  地址拒绝）；能力·工具页「打开浏览器」可观看同一页面并手动
+  接管登录、验证码，关闭后页面保留在后台继续可用。
 - 文件下载走系统下载目录；终端页可跑 shell 命令与一键诊断 Magpie。
 
 ## 本地运行（桌面 / 服务器）
@@ -192,7 +197,7 @@ npm start
 大改 +0.1，推送前先叠版本号（旧四段式 0.2.7.0 起改为
 2.7.0，历史记录里的旧版本号不回改）。单一来源 `package.json`
 的 `version`，关于页、健康检查、APK 版本跟随；Android
-`versionCode` = major×100 + minor×10 + patch（2.7.6 → 276）。
+`versionCode` = major×100 + minor×10 + patch（2.7.7 → 277）。
 运行组件（Node/Magpie）版本独立，不随应用版本走。
 git 安装在设置页一键更新；APK 端点拉取构建。
 内嵌 Magpie 升级：更新 `scripts/magpie-source-lock.json` 后

@@ -4946,3 +4946,28 @@ test('助手多气泡：message_break 分条渲染，标记不显示，流式半
   );
   cleanup();
 });
+
+test('图片附件只显示图片：无文件名/文件卡，点开预览', async () => {
+  const { FilePreviewCard } = await import('../apps/web/src/Markdown');
+  await act(async () => {
+    render(
+      <FilePreviewCard
+        target={{
+          name: '60085.jpg',
+          url: '/api/media?conversationId=x&path=60085.jpg',
+          downloadUrl: '/api/media?conversationId=x&path=60085.jpg&download=1',
+          size: 92570,
+        }}
+        conversationId="x"
+      />,
+    );
+  });
+  assert.ok(document.querySelector('.image-only img'));
+  assert.equal(document.querySelector('.file-card'), null);
+  assert.equal(document.body.textContent?.includes('60085.jpg'), false);
+  assert.equal(document.body.textContent?.includes('点开预览'), false);
+  const user = userEvent.setup({ document: dom.window.document });
+  await user.click(screen.getByRole('button', { name: '查看图片', exact: true }));
+  await waitFor(() => assert.ok(document.querySelector('.file-preview-image')));
+  cleanup();
+});

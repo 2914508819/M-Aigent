@@ -598,6 +598,33 @@ export function FilePreviewCard({
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
+  // Images are just images: no file card, no name/meta row. Tap opens
+  // the same fullscreen preview (download lives there).
+  if (PREVIEW_IMAGE_EXT.test(target.name))
+    return (
+      <span className="image-only">
+        <button
+          type="button"
+          className="image-only-open"
+          aria-label="查看图片"
+          onClick={(event) => {
+            event.stopPropagation();
+            setOpen(true);
+          }}
+        >
+          <img src={target.url} alt="" loading="lazy" />
+        </button>
+        {open &&
+          createPortal(
+            <FilePreview
+              target={target}
+              conversationId={conversationId}
+              onClose={() => setOpen(false)}
+            />,
+            document.body,
+          )}
+      </span>
+    );
   const ext = (target.name.split('.').pop() ?? '').toUpperCase();
   const meta = [ext, formatCardSize(target.size), '点开预览'].filter(Boolean).join(' · ');
   const openPreview = () => setOpen(true);

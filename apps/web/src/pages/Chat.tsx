@@ -1685,6 +1685,39 @@ export function ChatPage({
                         includeText={!failedAssistant}
                       />
                     ) : null}
+                    {/* Attachments sit above the text bubble, not dangling below it. */}
+                    {!regenCover &&
+                    (isEditingAnchor && !regenViewOld
+                      ? streaming?.editingAttachments
+                      : message.attachments
+                    )?.length ? (
+                      <div className="message-attachments">
+                        {(isEditingAnchor && !regenViewOld
+                          ? streaming?.editingAttachments
+                          : message.attachments
+                        )?.map((entry, attachmentIndex) =>
+                          typeof entry === 'string' ? (
+                            <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
+                              <Paperclip size={13} />
+                              {entry}
+                              <small>仅名称</small>
+                            </div>
+                          ) : (
+                            <Suspense key={entry.id} fallback={null}>
+                              <FilePreviewCard
+                                target={{
+                                  name: entry.name,
+                                  url: attachmentUrl(conversation.id, entry.id),
+                                  downloadUrl: attachmentUrl(conversation.id, entry.id, true),
+                                  size: entry.size,
+                                }}
+                                conversationId={conversation.id}
+                              />
+                            </Suspense>
+                          ),
+                        )}
+                      </div>
+                    ) : null}
                     {regenCover ? (
                       renderStreamingBody()
                     ) : failedAssistant ? (
@@ -1733,55 +1766,6 @@ export function ChatPage({
                         </p>
                       )
                     )}
-                    {!regenCover &&
-                      (isEditingAnchor && !regenViewOld
-                        ? streaming?.editingAttachments
-                        : message.attachments
-                      )?.map((entry, attachmentIndex) =>
-                        typeof entry === 'string' ? (
-                          <div className="message-attachment" key={`${entry}-${attachmentIndex}`}>
-                            <Paperclip size={13} />
-                            {entry}
-                            <small>仅名称</small>
-                          </div>
-                        ) : entry.kind === 'image' ? (
-                          <Suspense key={entry.id} fallback={null}>
-                            <FilePreviewCard
-                              target={{
-                                name: entry.name,
-                                url: attachmentUrl(conversation.id, entry.id),
-                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
-                                size: entry.size,
-                              }}
-                              conversationId={conversation.id}
-                            />
-                          </Suspense>
-                        ) : entry.kind === 'video' || entry.kind === 'audio' ? (
-                          <Suspense key={entry.id} fallback={null}>
-                            <FilePreviewCard
-                              target={{
-                                name: entry.name,
-                                url: attachmentUrl(conversation.id, entry.id),
-                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
-                                size: entry.size,
-                              }}
-                              conversationId={conversation.id}
-                            />
-                          </Suspense>
-                        ) : (
-                          <Suspense key={entry.id} fallback={null}>
-                            <FilePreviewCard
-                              target={{
-                                name: entry.name,
-                                url: attachmentUrl(conversation.id, entry.id),
-                                downloadUrl: attachmentUrl(conversation.id, entry.id, true),
-                                size: entry.size,
-                              }}
-                              conversationId={conversation.id}
-                            />
-                          </Suspense>
-                        ),
-                      )}
                     {message.role === 'assistant' && !receipt && !regenCover && message.note && (
                       <p className="tools-fallback-note" role="status">
                         {message.note}

@@ -51,7 +51,15 @@ class HostAccessibilityService : AccessibilityService() {
     // ---------- screenshot ----------
 
     sealed class Shot {
-        data class Ok(val jpegBase64: String, val width: Int, val height: Int) : Shot()
+        data class Ok(
+            val jpegBase64: String,
+            val width: Int,
+            val height: Int,
+            val originalWidth: Int,
+            val originalHeight: Int,
+            val screenWidth: Int,
+            val screenHeight: Int,
+        ) : Shot()
         data class Err(val code: String, val message: String) : Shot()
     }
 
@@ -79,6 +87,8 @@ class HostAccessibilityService : AccessibilityService() {
                             } else {
                                 val software = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                                 bitmap.recycle()
+                                val originalWidth = software.width
+                                val originalHeight = software.height
                                 val scaled = if (software.width > maxWidth) {
                                     val h = software.height * maxWidth / software.width
                                     Bitmap.createScaledBitmap(software, maxWidth, h, true)
@@ -86,9 +96,12 @@ class HostAccessibilityService : AccessibilityService() {
                                 } else software
                                 val out = ByteArrayOutputStream()
                                 scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                                val metrics = resources.displayMetrics
                                 result = Shot.Ok(
                                     Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
                                     scaled.width, scaled.height,
+                                    originalWidth, originalHeight,
+                                    metrics.widthPixels, metrics.heightPixels,
                                 )
                                 scaled.recycle()
                             }
@@ -155,37 +168,67 @@ class HostAccessibilityService : AccessibilityService() {
         return gesture(path, durationMs)
     }
 
-    /** Tap the first node whose text/description contains [text]. */
+    /**
+     * Tap the first node whose text/description contains [text].
+     * Prefer ACTION_CLICK on the node (or its nearest clickable
+     * ancestor): a gesture only proves delivery, and 0.2.6.9
+     * acceptance saw text taps report success while the page never
+     * changed. Gesture at bounds centre stays as fallback.
+     */
     fun tapByText(text: String): String? {
         val root = rootInActiveWindow ?: return "读不到当前窗口（无障碍未连接或窗口不可见）。"
-        val node = findByText(root, text) ?: return "当前界面找不到包含「$text」的控件，先 host_ui_dump 观察。"
-        val bounds = Rect()
-        node.getBoundsInScreen(bounds)
-        if (bounds.isEmpty) return "控件「$text」没有可见区域。"
-        return tap(bounds.exactCenterX(), bounds.exactCenterY())
+        val candidates = findByText(root, text)
+        if (candidates.isEmpty()) return "当前界面找不到包含「$text」的控件，先 host_ui_dump 观察。"
+        for (node in candidates) {
+            var current: AccessibilityNodeInfo? = node
+            var hops = 0
+            while (current != null && hops < 8) {
+                if (current.isClickable &&
+                    current.actionList.any {
+                        it.id == AccessibilityNodeInfo.ACTION_CLICK
+                    } &&
+                    current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                ) return null
+                current = current.parent
+                hops++
+            }
+        }
+        for (node in candidates) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) return tap(bounds.exactCenterX(), bounds.exactCenterY())
+        }
+        return "控件「$text」没有可见区域，且 ACTION_CLICK 不可用。"
     }
 
-    private fun findByText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
+    private fun findByText(
+        node: AccessibilityNodeInfo,
+        text: String,
+    ): List<AccessibilityNodeInfo> {
         // WebView trees carry zero-area duplicates of real controls;
-        // prefer a visible match with area, fall back to any match.
-        var fallback: AccessibilityNodeInfo? = null
-        fun walk(current: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        // rank visible-with-area first, then clickable, then rest.
+        val found = mutableListOf<Pair<Int, AccessibilityNodeInfo>>()
+        fun walk(current: AccessibilityNodeInfo) {
             val label = listOfNotNull(
                 current.text?.toString(), current.contentDescription?.toString(),
             ).joinToString(" ")
             if (label.contains(text)) {
                 val bounds = Rect()
                 current.getBoundsInScreen(bounds)
-                if (current.isVisibleToUser && !bounds.isEmpty) return current
-                if (fallback == null) fallback = current
+                val rank = when {
+                    current.isVisibleToUser && !bounds.isEmpty && current.isClickable -> 0
+                    current.isVisibleToUser && !bounds.isEmpty -> 1
+                    current.isClickable -> 2
+                    else -> 3
+                }
+                found += rank to current
             }
             for (i in 0 until current.childCount) {
-                val child = current.getChild(i) ?: continue
-                walk(child)?.let { return it }
+                current.getChild(i)?.let { walk(it) }
             }
-            return null
         }
-        return walk(node) ?: fallback
+        walk(node)
+        return found.sortedBy { it.first }.map { it.second }
     }
 
     // ---------- text input ----------
@@ -257,9 +300,11 @@ class HostAccessibilityService : AccessibilityService() {
      * Rules now:
      * - Traverse everything (bounded by depth + a hard traversal cap);
      *   traversal and output are counted separately.
-     * - Only useful nodes consume the output cap: on-screen with real
-     *   area, or carrying text/desc/id, or clickable/editable/focused.
-     *   Zero-area/invisible leaves are dropped; a useless ancestor is
+     * - Only useful nodes consume the output cap: visible, on-screen
+     *   with real area. Zero-area nodes are never output, labelled or
+     *   not (0.2.6.9 retest: labelled zero-area nodes still filled
+     *   380/400 slots); traversal still descends into them so useful
+     *   descendants are promoted. A useless ancestor is
      *   skipped and its useful descendants are promoted to the nearest
      *   useful ancestor, so parent context survives without the junk.
      * - Children are visited interactive-first (editable > focused >
@@ -298,16 +343,9 @@ class HostAccessibilityService : AccessibilityService() {
             node.viewIdResourceName,
             node.className?.toString(),
         ).joinToString(" ")
-        fun useful(node: AccessibilityNodeInfo, bounds: Rect): Boolean {
-            val onScreen = node.isVisibleToUser && bounds.width() > 0 &&
+        fun useful(node: AccessibilityNodeInfo, bounds: Rect): Boolean =
+            node.isVisibleToUser && bounds.width() > 0 &&
                 bounds.height() > 0 && Rect.intersects(bounds, screen)
-            if (onScreen) return true
-            if (node.isEditable || node.isFocused) return true
-            val labelled = !node.text.isNullOrEmpty() ||
-                !node.contentDescription.isNullOrEmpty() ||
-                node.viewIdResourceName != null
-            return labelled && node.isVisibleToUser
-        }
         fun priority(node: AccessibilityNodeInfo): Int = when {
             node.isEditable -> 0
             node.isFocused -> 1

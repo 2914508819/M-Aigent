@@ -224,12 +224,40 @@ class BridgeServer(private val context: Context) {
             }
             "host.ui.screenshot" -> when (val shot = service.screenshot()) {
                 is HostAccessibilityService.Shot.Ok -> ok(
-                    "截屏 ${shot.width}x${shot.height}（JPEG base64 在 value.image）",
+                    "截屏 ${shot.width}x${shot.height}（JPEG base64 在 value.image）；" +
+                        "原图 ${shot.originalWidth}x${shot.originalHeight}，" +
+                        "截图坐标乘 imageToScreenScaleX/Y 换算为屏幕/bounds 坐标",
                     JSONObject()
                         .put("format", "jpeg")
                         .put("encoding", "base64")
                         .put("width", shot.width)
                         .put("height", shot.height)
+                        .put("originalWidth", shot.originalWidth)
+                        .put("originalHeight", shot.originalHeight)
+                        .put("screenWidth", shot.screenWidth)
+                        .put("screenHeight", shot.screenHeight)
+                        .put(
+                            "downscaleRatio",
+                            if (shot.originalWidth > 0)
+                                shot.width.toDouble() / shot.originalWidth else 1.0,
+                        )
+                        .put(
+                            "imageToScreenScaleX",
+                            if (shot.width > 0)
+                                shot.originalWidth.toDouble() / shot.width else 1.0,
+                        )
+                        .put(
+                            "imageToScreenScaleY",
+                            if (shot.height > 0)
+                                shot.originalHeight.toDouble() / shot.height else 1.0,
+                        )
+                        .put(
+                            "coordinateSpace",
+                            "image 像素为缩放后截图坐标；屏幕/bounds 坐标 = " +
+                                "image 坐标 × imageToScreenScaleX/Y。" +
+                                "originalWidth/Height 为截屏原图（全屏）尺寸，" +
+                                "screenWidth/Height 为可用显示区域，可能不含系统栏。",
+                        )
                         .put("image", shot.jpegBase64),
                 )
                 is HostAccessibilityService.Shot.Err -> fail(shot.code, shot.message)

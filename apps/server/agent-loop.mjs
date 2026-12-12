@@ -768,6 +768,31 @@ export async function runAgentLoop({
     );
   }
 
+  // Inject queued appends as the LAST user message(s) of the next
+  // round and record a breakpoint segment at the exact point they
+  // arrived, so the bubble renders inside the reply there. The
+  // header demands a visible reaction: a bare 纠偏 note after tool
+  // outputs was easy for the model to silently absorb (user saw
+  // "没收到追加内容" while the note claimed it had been seen).
+  const injectAppends = (appends) => {
+    for (const append of appends) {
+      messages.push({
+        role: 'user',
+        content:
+          `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
+        ...(append.images?.length ? { images: append.images } : {}),
+      });
+      if (append.id)
+        segments.push({
+          type: 'append',
+          messageId: append.id,
+          text: append.text ?? append.content,
+          ...(append.attachments?.length ? { attachments: append.attachments } : {}),
+        });
+    }
+    onAppendInjected?.(appends);
+  };
+
   try {
     // maxRounds bounds tool-execution rounds (null = unlimited); one
     // extra model round is allowed afterwards so the model can answer
@@ -775,24 +800,18 @@ export async function runAgentLoop({
     // well before any numeric cap.
     for (let step = 1; ; step += 1) {
       if (signal?.aborted) throw stoppedError();
-      if (drainAppend && step > 1) {
-        const appends = await drainAppend();
-        if (appends?.length) {
-          for (const append of appends)
-            messages.push({
-              role: 'user',
-              content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
-              ...(append.images?.length ? { images: append.images } : {}),
-            });
-          onAppendInjected?.(appends);
-        }
-      }
       if (!wrapUpHinted && maxRounds !== null && maxRounds - (step - 1) <= 3 && step > 1) {
         wrapUpHinted = true;
         messages.push({
           role: 'system',
           content: `工具调用轮次接近上限（上限 ${maxRounds} 轮，还剩 ${Math.max(maxRounds - (step - 1), 0)} 轮）。请尽快收尾：优先用已有结果直接回答，不要再做可有可无的调用。`,
         });
+      }
+      // Drain LAST so the append is the final user message the model
+      // reads this round, never buried under a system hint.
+      if (drainAppend && step > 1) {
+        const appends = await drainAppend();
+        if (appends?.length) injectAppends(appends);
       }
       const reply = await callModel();
       const calls = Array.isArray(reply.toolCalls) ? reply.toolCalls : [];
@@ -803,13 +822,7 @@ export async function runAgentLoop({
           const appends = await drainAppend();
           if (appends?.length) {
             messages.push({ role: 'assistant', content: reply.roundText ?? '' });
-            for (const append of appends)
-              messages.push({
-                role: 'user',
-                content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
-                ...(append.images?.length ? { images: append.images } : {}),
-              });
-            onAppendInjected?.(appends);
+            injectAppends(appends);
             continue;
           }
         }

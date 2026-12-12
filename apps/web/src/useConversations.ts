@@ -83,6 +83,12 @@ export type StreamingTimelineItem =
   | { kind: 'text'; text: string }
   | { kind: 'tool'; callId: string }
   | { kind: 'approval'; approvalId: string }
+  | {
+      kind: 'append';
+      messageId: string;
+      text: string;
+      attachments?: import('./domain/types').MessageAttachment[];
+    }
   | { kind: 'note'; text: string };
 const emptyStreaming = (): StreamingState => ({
   text: '',
@@ -687,18 +693,30 @@ export function useConversations({
           });
         });
       },
-      onAppendNote: (message) =>
+      onAppendBubble: (event) =>
         smoother.pushEvent(() => {
           if (!alive.current) return;
           setStreaming((current) => {
             const prior = current[conversationId] ?? emptyStreaming();
-            if (prior.timeline?.some((item) => item.kind === 'note' && item.text === message))
+            if (
+              prior.timeline?.some(
+                (item) => item.kind === 'append' && item.messageId === event.messageId,
+              )
+            )
               return current;
             return {
               ...current,
               [conversationId]: {
                 ...prior,
-                timeline: [...(prior.timeline ?? []), { kind: 'note' as const, text: message }],
+                timeline: [
+                  ...(prior.timeline ?? []),
+                  {
+                    kind: 'append' as const,
+                    messageId: event.messageId,
+                    text: event.text,
+                    ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+                  },
+                ],
               },
             };
           });

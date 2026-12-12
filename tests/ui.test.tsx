@@ -5036,3 +5036,88 @@ test('图片附件只显示图片：无文件名/文件卡，点开预览', asyn
   await waitFor(() => assert.ok(document.querySelector('.file-preview-image')));
   cleanup();
 });
+
+test('追加断点气泡：历史 segments 内渲染，独立追加行隐藏', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const now = new Date().toISOString();
+  const conversation: any = {
+    id: ROOT_CONVERSATION,
+    title: '新的对话',
+    storage: 'server',
+    messages: [
+      {
+        id: 'bp-user-1',
+        role: 'user',
+        text: '假装干活',
+        status: 'completed',
+        kind: 'message',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'bp-append-1',
+        role: 'user',
+        text: '追加测试XYZ',
+        append: true,
+        status: 'completed',
+        kind: 'message',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'bp-assistant-1',
+        role: 'assistant',
+        text: '干活中收到追加测试XYZ，已回应',
+        segments: [
+          { type: 'text', text: '干活中' },
+          { type: 'append', messageId: 'bp-append-1', text: '追加测试XYZ' },
+          { type: 'text', text: '收到追加测试XYZ，已回应' },
+        ],
+        status: 'completed',
+        kind: 'message',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversation],
+  };
+  await act(async () => {
+    render(
+      <ChatPage
+        project={project}
+        conversation={conversation}
+        notify={() => {}}
+        hints
+        connected
+        chatReady
+        sending={false}
+        stopStreaming={() => {}}
+        sendMessage={async () => true}
+        appendMessage={async () => true}
+        retryMessage={() => {}}
+        openMigration={() => {}}
+        openStatus={() => {}}
+      />,
+    );
+  });
+  await waitFor(() => assert.ok(document.querySelector('.append-bubble')));
+  const bubble = document.querySelector('.append-bubble');
+  assert.equal(bubble?.textContent, '追加测试XYZ');
+  // Standalone append row hidden: only one 追加测试XYZ user bubble,
+  // and it sits inside the assistant article between the two texts.
+  assert.equal(document.querySelector('[data-message-id="bp-append-1"]'), null);
+  const assistantArticle = document.querySelector('[data-message-id="bp-assistant-1"]');
+  assert.ok(assistantArticle?.contains(bubble));
+  const text = assistantArticle?.textContent ?? '';
+  assert.ok(text.indexOf('干活中') < text.indexOf('追加测试XYZ'));
+  assert.ok(text.lastIndexOf('追加测试XYZ') < text.indexOf('已回应'));
+  cleanup();
+});

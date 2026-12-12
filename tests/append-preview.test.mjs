@@ -328,3 +328,97 @@ test('生成中断：客户端断连不取消，显式停止才取消且记原�
   assert.ok(events.includes('stopped'));
   release();
 });
+
+test('追加断点：工具轮次中追加，模型下一轮收到且气泡进 segments 断点', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let calls = 0;
+  const seen = [];
+  const f = await fixture(
+    t,
+    gateway(
+      async () => ({ model: 'fake/m', content: '好' }),
+      async ({ messages }, { onDelta }) => {
+        calls += 1;
+        seen.push(messages.map((message) => `${message.role}:${message.content}`));
+        if (calls === 1) {
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [
+              { id: 'c1', name: 'file_list', arguments: JSON.stringify({ path: '.' }) },
+            ],
+          };
+        }
+        if (calls === 2) {
+          onDelta('干活中');
+          await gate;
+          return {
+            model: 'fake/m',
+            content: '干活中',
+            toolCalls: [
+              { id: 'c2', name: 'file_list', arguments: JSON.stringify({ path: '.' }) },
+            ],
+          };
+        }
+        const last = messages.at(-1);
+        const text =
+          last.role === 'user' && last.content.includes('追加测试XYZ')
+            ? '收到追加测试XYZ，已回应'
+            : '没收到追加';
+        onDelta(text);
+        return { model: 'fake/m', content: text };
+      },
+    ),
+  );
+  const streamPromise = fetch(
+    `${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'm-bp-1', text: '假装干活调用工具', permissionMode: 'full' }),
+    },
+  );
+  await waitFor(() => calls === 2);
+  const append = await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/append`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-bp-2', text: '追加测试XYZ' }),
+  });
+  assert.equal(append.status, 202, await append.clone().text());
+  release();
+  const stream = await streamPromise;
+  const body = await stream.text();
+  assert.match(body, /append_received/);
+  assert.ok(body.includes('追加测试XYZ'), 'append_received 事件带追加原文供断点气泡');
+  assert.ok(
+    seen.at(-1).some((entry) => entry.startsWith('user:') && entry.includes('追加测试XYZ')),
+    `模型最后一轮应收到追加：${JSON.stringify(seen.at(-1))}`,
+  );
+  assert.ok(
+    seen.at(-1).at(-1).includes('追加测试XYZ'),
+    '追加是本轮最后一条 user 消息，不被 system 提示埋住',
+  );
+  const { conversation } = await (
+    await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}`)
+  ).json();
+  const appendRow = conversation.messages.find((message) => message.id === 'm-bp-2');
+  assert.equal(appendRow.append, true, '追加消息带 append 标记');
+  const assistant = conversation.messages.find(
+    (message) => message.role === 'assistant' && message.text.includes('收到追加测试XYZ'),
+  );
+  assert.ok(assistant, '助手回复应回应追加');
+  const kinds = (assistant.segments ?? []).map((segment) => segment.type);
+  const appendIndex = kinds.indexOf('append');
+  assert.ok(appendIndex > 0, `segments 应含断点 append：${kinds.join(',')}`);
+  assert.equal(assistant.segments[appendIndex].messageId, 'm-bp-2');
+  assert.equal(assistant.segments[appendIndex].text, '追加测试XYZ');
+  assert.ok(
+    kinds.slice(0, appendIndex).includes('tool'),
+    '断点气泡在已执行的工具之后',
+  );
+  assert.ok(
+    kinds.slice(appendIndex + 1).includes('text'),
+    '断点气泡之后还有回复文本',
+  );
+});

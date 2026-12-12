@@ -7983,3 +7983,24 @@ select {
 .assistant-file .image-only-open img {
   max-width: min(430px, 100%);
 }
+
+/* Breakpoint append bubble inside a reply (断点插入). */
+.append-bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: 8px 0;
+}
+.append-bubble > p {
+  background: var(--purple-soft);
+  color: var(--text);
+  padding: 10px 14px;
+  border-radius: 16px 16px 5px 16px;
+  margin: 0;
+  max-width: min(78%, 560px);
+  font-size: 14px;
+  line-height: 1.75;
+}
+.append-bubble .message-attachments {
+  align-items: flex-end;
+}

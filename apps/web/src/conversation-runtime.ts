@@ -109,6 +109,7 @@ function validConversation(value: unknown): value is ServerConversation {
               typeof message.stats.totalTokens === 'number') &&
             (message.stats.cachedTokens === undefined ||
               typeof message.stats.cachedTokens === 'number'))) &&
+        (message.append === undefined || typeof message.append === 'boolean') &&
         (message.versionIndex === undefined || Number.isInteger(message.versionIndex)) &&
         (message.versionCount === undefined || Number.isInteger(message.versionCount)) &&
         (message.toolSteps === undefined ||
@@ -127,6 +128,9 @@ function validConversation(value: unknown): value is ServerConversation {
               (segment) =>
                 segment &&
                 ((segment.type === 'text' && typeof segment.text === 'string') ||
+                  (segment.type === 'append' &&
+                    typeof segment.messageId === 'string' &&
+                    typeof segment.text === 'string') ||
                   ((segment.type === 'tool' || segment.type === 'approval') &&
                     typeof segment.name === 'string')),
             ))),
@@ -497,6 +501,11 @@ export interface StreamHandlers {
   onToolResult?: (event: ToolResultEvent) => void;
   onToolsFallback?: (reason: string) => void;
   onAppendNote?: (message: string) => void;
+  onAppendBubble?: (event: {
+    messageId: string;
+    text: string;
+    attachments?: import('./domain/types').MessageAttachment[];
+  }) => void;
   signal?: AbortSignal;
 }
 
@@ -652,12 +661,18 @@ async function streamReply(
       else if (event === 'tool_result') handlers.onToolResult?.(parsed as ToolResultEvent);
       else if (event === 'tools_fallback')
         handlers.onToolsFallback?.(typeof parsed.reason === 'string' ? parsed.reason : '');
-      else if (
-        event === 'append_received' ||
-        event === 'append_injected' ||
-        event === 'append_next_turn'
-      )
-        handlers.onAppendNote?.(typeof parsed.message === 'string' ? parsed.message : '已追加。');
+      else if (event === 'append_received') {
+        // Live breakpoint bubble at the exact point of arrival; the
+        // system note text no longer masquerades as model output.
+        if (typeof parsed.messageId === 'string')
+          handlers.onAppendBubble?.({
+            messageId: parsed.messageId,
+            text: typeof parsed.text === 'string' ? parsed.text : '',
+            ...(Array.isArray(parsed.attachments) ? { attachments: parsed.attachments } : {}),
+          });
+      } else if (event === 'append_injected' || event === 'append_next_turn') {
+        // Receipt only: bubble already placed by append_received.
+      }
       else if (event === 'done' || event === 'error') final = parsed;
     };
     for (;;) {

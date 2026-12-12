@@ -999,7 +999,10 @@ export class EmbeddedMagpieManagement {
       }
       return { role, content };
     });
-    if (!messages.length || !['user', 'tool'].includes(messages.at(-1).role)) throw invalidInput();
+    // Trailing system hints (tool-loop wrap-up / repeat warnings) are
+    // legitimate last messages; rejecting them killed the whole round.
+    if (!messages.length || !['user', 'tool', 'system'].includes(messages.at(-1).role))
+      throw invalidInput();
     const model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     let tools = null;
     if (value.tools !== undefined && value.tools !== null) {

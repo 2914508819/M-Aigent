@@ -16,6 +16,13 @@ export interface ToolStepSummary {
 export type ReplySegment =
   | { type: 'text'; text: string }
   | {
+      // Breakpoint user bubble: mid-generation append inside the reply.
+      type: 'append';
+      messageId: string;
+      text: string;
+      attachments?: MessageAttachment[];
+    }
+  | {
       type: 'tool';
       name: string;
       status: string;
@@ -66,6 +73,9 @@ export interface ChatMessage {
   /** Reply version position when regenerated/retried (>1 versions). */
   versionIndex?: number;
   versionCount?: number;
+  /** Mid-generation append: standalone row hidden when the reply's
+   * segments (or the live timeline) carry it as a breakpoint bubble. */
+  append?: boolean;
   status?: 'sending' | 'completed' | 'failed';
   kind?: 'message' | 'receipt' | 'legacy';
   createdAt?: string;

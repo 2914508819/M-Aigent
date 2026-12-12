@@ -984,7 +984,17 @@ export async function createApp(options = {}) {
       const stored = conversation.messages
         .filter((message) => wanted.has(message.id))
         .sort((a, b) => wanted.get(a.id) - wanted.get(b.id));
-      return modelHistory(conversationId, stored);
+      const history = await modelHistory(conversationId, stored);
+      // Carry id/text/attachments alongside the model content so the
+      // loop can record the breakpoint bubble segment for each append.
+      return history.map((entry, index) => ({
+        ...entry,
+        id: stored[index]?.id,
+        text: stored[index]?.text ?? entry.content,
+        ...(stored[index]?.attachments?.length
+          ? { attachments: stored[index].attachments }
+          : {}),
+      }));
     };
     const drainAppend = async () => {
       if (!run.queue.length) return [];
@@ -1006,8 +1016,9 @@ export async function createApp(options = {}) {
           signal: controller.signal,
           sendEvent,
           drainAppend,
-          onAppendInjected: () =>
+          onAppendInjected: (appends) =>
             sendEvent('append_injected', {
+              messageIds: (appends ?? []).map((append) => append.id).filter(Boolean),
               message: '已追加，模型已在下一轮看到你的纠偏。',
             }),
           onDelta: (text) => {
@@ -1036,12 +1047,24 @@ export async function createApp(options = {}) {
             message: '追加已排队，本轮结束后自动作为下一轮发送。',
           });
           const appends = await appendModelMessages(items);
+          // Breakpoint bubble at the end of the reply it interrupted;
+          // the follow-up reply then renders after the user bubble.
+          if (!Array.isArray(reply.segments)) reply.segments = [];
+          for (const append of appends)
+            if (append.id)
+              reply.segments.push({
+                type: 'append',
+                messageId: append.id,
+                text: append.text ?? append.content,
+                ...(append.attachments?.length ? { attachments: append.attachments } : {}),
+              });
           currentHistory = [
             ...currentHistory,
             { role: 'assistant', content: reply.content },
             ...appends.map((append) => ({
-              ...append,
-              content: `[用户追加纠偏，请按此调整后续工作]\n${append.content}`,
+              role: 'user',
+              content: `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
+              ...(append.images?.length ? { images: append.images } : {}),
             })),
           ];
           reply = await runOnce(currentHistory);
@@ -1153,6 +1176,24 @@ export async function createApp(options = {}) {
             ? error.message.slice(0, 500)
             : '模型调用失败。',
       };
+      // Appends queued but never drained (error/stop before the next
+      // round) still get their breakpoint bubble at the end of the
+      // partial reply instead of floating before it.
+      if (run.queue.length) {
+        const items = run.queue.splice(0);
+        try {
+          const appends = await appendModelMessages(items);
+          if (!Array.isArray(error.segments)) error.segments = [];
+          for (const append of appends)
+            if (append.id)
+              error.segments.push({
+                type: 'append',
+                messageId: append.id,
+                text: append.text ?? append.content,
+                ...(append.attachments?.length ? { attachments: append.attachments } : {}),
+              });
+        } catch {}
+      }
       // Keep already-generated text when stopped, or when tool steps
       // already ran before a later round failed.
       const keepPartial = generated.trim() && (stopped || (error?.toolSteps ?? 0) > 0);
@@ -2006,10 +2047,17 @@ export async function createApp(options = {}) {
             throw new AppError(409, 'NO_ACTIVE_GENERATION', '当前没有正在生成的回复，请直接发送。');
           run.pending += 1;
           try {
-            const saved = await chatStore.appendUserMessage(id, payload);
+            const saved = await chatStore.appendUserMessage(id, payload, { append: true });
             if (!saved.replayed) run.queue.push({ id: payload.id });
+            const storedAppend = saved.conversation.messages.find(
+              (message) => message.id === payload.id,
+            );
             run.sendEvent('append_received', {
               messageId: payload.id,
+              text: storedAppend?.text ?? payload.text ?? '',
+              ...(storedAppend?.attachments?.length
+                ? { attachments: storedAppend.attachments }
+                : {}),
               message: '已追加，模型会在下一轮看到；若本轮已结束将自动作为下一轮发送。',
             });
             sendJson(response, 202, {

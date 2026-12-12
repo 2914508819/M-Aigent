@@ -37,6 +37,12 @@ export interface ToolStepSummary {
 export type ReplySegment =
   | { type: 'text'; text: string }
   | {
+      type: 'append';
+      messageId: string;
+      text: string;
+      attachments?: MessageAttachment[];
+    }
+  | {
       type: 'tool';
       name: string;
       status: string;
@@ -80,6 +86,7 @@ export interface ServerMessage {
   /** Reply version position when regenerated/retried (>1 versions). */
   versionIndex?: number;
   versionCount?: number;
+  append?: boolean;
   status: MessageStatus;
   kind: MessageKind;
   createdAt: string;

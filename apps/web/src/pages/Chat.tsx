@@ -598,6 +598,50 @@ export function AssistantBubbleParts({
 /** History reply pieces in occurrence order: text, tool steps and
  * approval lines interleaved as they happened. Consecutive tool
  * segments share one collapsible steps area. */
+/** Breakpoint user bubble: a mid-generation append rendered inside
+ * the reply at the point it arrived (right-aligned like a user
+ * message), instead of floating before the whole reply. */
+export function AppendBubble({
+  text,
+  attachments,
+  conversationId,
+}: {
+  text: string;
+  attachments?: MessageAttachment[];
+  conversationId: string;
+}) {
+  return (
+    <div className="append-bubble" data-append-bubble="true">
+      {attachments?.length ? (
+        <div className="message-attachments">
+          {attachments.map((entry, index) =>
+            typeof entry === 'string' ? (
+              <div className="message-attachment" key={`${entry}-${index}`}>
+                <Paperclip size={13} />
+                {entry}
+                <small>仅名称</small>
+              </div>
+            ) : (
+              <Suspense key={entry.id} fallback={null}>
+                <FilePreviewCard
+                  target={{
+                    name: entry.name,
+                    url: attachmentUrl(conversationId, entry.id),
+                    downloadUrl: attachmentUrl(conversationId, entry.id, true),
+                    size: entry.size,
+                  }}
+                  conversationId={conversationId}
+                />
+              </Suspense>
+            ),
+          )}
+        </div>
+      ) : null}
+      {text ? <p className="user-message-text">{text}</p> : null}
+    </div>
+  );
+}
+
 export function HistorySegments({
   segments,
   conversationId,
@@ -622,6 +666,15 @@ export function HistorySegments({
     flushTools(`tools-${index}`);
     if (segment.type === 'approval')
       nodes.push(<ApprovalHistoryLine key={`approval-${index}`} segment={segment} />);
+    else if (segment.type === 'append')
+      nodes.push(
+        <AppendBubble
+          key={`append-${index}`}
+          text={segment.text}
+          attachments={segment.attachments}
+          conversationId={conversationId}
+        />,
+      );
     else if (includeText && segment.text.trim())
       splitMessageBubbles(segment.text).forEach((bubble, bubbleIndex) =>
         nodes.push(
@@ -1514,6 +1567,15 @@ export function ChatPage({
                   onDecide={(approvalId, decision) => decideApproval?.(approvalId, decision)}
                 />,
               );
+          } else if (item.kind === 'append') {
+            nodes.push(
+              <AppendBubble
+                key={`append-${index}`}
+                text={item.text}
+                attachments={item.attachments}
+                conversationId={conversation.id}
+              />,
+            );
           } else if (item.kind === 'note') {
             nodes.push(
               <p key={`note-${index}`} className="tools-fallback-note" role="status">
@@ -1576,6 +1638,23 @@ export function ChatPage({
                     : editAnchorIndex;
                 if (messageIndex > keepThrough) return null;
               }
+              // Breakpoint appends render inside the reply (segments /
+              // live timeline); hide the standalone row so the bubble
+              // sits at the insertion point, not before the reply.
+              // While sending, hide even before the SSE bubble lands;
+              // if generation ends without a segment, sending flips
+              // false and the row reappears (never lost).
+              if (
+                message.role === 'user' &&
+                message.append &&
+                (sending ||
+                  conversation.messages.some((entry) =>
+                    entry.segments?.some(
+                      (segment) => segment.type === 'append' && segment.messageId === message.id,
+                    ),
+                  ))
+              )
+                return null;
               const isEditingAnchor = sending && streaming?.editingMessageId === message.id;
               const failedAssistant = message.role === 'assistant' && message.status === 'failed';
               const receipt = message.role === 'assistant' && message.kind === 'receipt';

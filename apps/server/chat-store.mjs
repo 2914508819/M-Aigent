@@ -496,7 +496,7 @@ export class ChatStore {
   _cleanSegments(segments) {
     if (!Array.isArray(segments)) return undefined;
     const clean = [];
-    for (const segment of segments.slice(0, 64)) {
+    for (const segment of segments.slice(0, 256)) {
       if (!segment || typeof segment !== 'object') continue;
       if (segment.type === 'text' && typeof segment.text === 'string' && segment.text)
         clean.push({ type: 'text', text: segment.text.slice(0, 100_000) });
@@ -520,6 +520,41 @@ export class ChatStore {
           ...(['read', 'write', 'execute'].includes(segment.risk) ? { risk: segment.risk } : {}),
           ...(typeof segment.argumentsSummary === 'string'
             ? { argumentsSummary: segment.argumentsSummary.slice(0, 300) }
+            : {}),
+        });
+      else if (
+        segment.type === 'append' &&
+        typeof segment.messageId === 'string' &&
+        typeof segment.text === 'string'
+      )
+        // Breakpoint user bubble: a mid-generation append rendered
+        // inside the reply at the point it arrived, not as a
+        // standalone message before the reply.
+        clean.push({
+          type: 'append',
+          messageId: segment.messageId.slice(0, 256),
+          text: segment.text.slice(0, 100_000),
+          ...(Array.isArray(segment.attachments) && segment.attachments.length
+            ? {
+                attachments: segment.attachments
+                  .filter(
+                    (entry) =>
+                      entry &&
+                      typeof entry === 'object' &&
+                      typeof entry.id === 'string' &&
+                      typeof entry.name === 'string',
+                  )
+                  .slice(0, 12)
+                  .map((entry) => ({
+                    id: entry.id.slice(0, 256),
+                    name: entry.name.slice(0, 512),
+                    mime: typeof entry.mime === 'string' ? entry.mime.slice(0, 128) : '',
+                    size: Number.isFinite(entry.size) ? Math.max(0, Math.round(entry.size)) : 0,
+                    kind: ['image', 'video', 'audio', 'file'].includes(entry.kind)
+                      ? entry.kind
+                      : 'file',
+                  })),
+              }
             : {}),
         });
       else if (segment.type === 'approval' && typeof segment.name === 'string')
@@ -570,6 +605,25 @@ export class ChatStore {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`segments:${messageId}`);
     }
     return clean;
+  }
+
+  // Mid-generation append flag: the standalone row is the durable
+  // record, but the UI hides it while generating / when the reply's
+  // segments carry it as a breakpoint bubble.
+  _isAppend(messageId) {
+    return Boolean(
+      this.db.prepare('SELECT value FROM chat_metadata WHERE key = ?').get(`append:${messageId}`),
+    );
+  }
+
+  _persistAppendFlag(messageId, flag) {
+    if (flag)
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`append:${messageId}`, '1');
+    else this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`append:${messageId}`);
   }
 
   _messageNote(messageId) {
@@ -784,6 +838,7 @@ export class ChatStore {
       const note = entry.role === 'assistant' ? this._messageNote(entry.id) : undefined;
       const stats = entry.role === 'assistant' ? this._messageStats(entry.id) : undefined;
       const version = versionByAssistant.get(entry.id);
+      const append = entry.role === 'user' ? this._isAppend(entry.id) : false;
       return {
         id: entry.id,
         role: entry.role,
@@ -794,6 +849,7 @@ export class ChatStore {
         ...(note ? { note } : {}),
         ...(stats ? { stats } : {}),
         ...(version && version.versionCount > 1 ? version : {}),
+        ...(append ? { append: true } : {}),
         status: entry.status,
         kind: entry.kind,
         createdAt: entry.created_at,
@@ -1053,7 +1109,7 @@ export class ChatStore {
     });
   }
 
-  appendUserMessage(conversationId, payload) {
+  appendUserMessage(conversationId, payload, { append = false } = {}) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
       const input = validateUserMessageInput(payload);
@@ -1088,6 +1144,7 @@ export class ChatStore {
           'message',
           timestamp,
         );
+        if (append) this._persistAppendFlag(input.id, true);
         const nextTitle =
           firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
             ? (
@@ -1374,6 +1431,21 @@ export class ChatStore {
       if (message.note) this._persistMessageNote(newId, message.note);
       if (message.stats) this._persistMessageStats(newId, message.stats);
     });
+    // Breakpoint append segments reference the append message id:
+    // remap to copied ids (and carry the append flag) so the branch
+    // hides the standalone bubble exactly like the source.
+    for (const message of source.messages) {
+      if (message.append) this._persistAppendFlag(idMap.get(message.id), true);
+      if (!message.segments?.some((segment) => segment.type === 'append')) continue;
+      this._persistSegments(
+        idMap.get(message.id),
+        message.segments.map((segment) =>
+          segment.type === 'append'
+            ? { ...segment, messageId: idMap.get(segment.messageId) ?? segment.messageId }
+            : segment,
+        ),
+      );
+    }
     // Carry reply version groups across the branch, remapped to the
     // copied anchor/assistant ids (variant ids are re-minted).
     for (const message of source.messages) {
@@ -1386,6 +1458,15 @@ export class ChatStore {
         versions: group.versions.map((version) => ({
           ...version,
           id: `version-${randomUUID()}`,
+          ...(version.segments
+            ? {
+                segments: version.segments.map((segment) =>
+                  segment.type === 'append'
+                    ? { ...segment, messageId: idMap.get(segment.messageId) ?? segment.messageId }
+                    : segment,
+                ),
+              }
+            : {}),
         })),
       });
     }
@@ -1401,6 +1482,7 @@ export class ChatStore {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_note:${messageId}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${messageId}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`append:${messageId}`);
       this.db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
     }
   }

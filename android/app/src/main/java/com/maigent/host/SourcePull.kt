@@ -115,13 +115,17 @@ object SourcePull {
                 " @ ${Prefs.pullGitRef(context).ifBlank { DEFAULT_GIT_REF }}"
         }
 
-    private fun open(url: String): HttpURLConnection {
+    private fun open(
+        url: String,
+        connectTimeoutMs: Int = 15000,
+        readTimeoutMs: Int = 120000,
+    ): HttpURLConnection {
         var current = url
         repeat(6) {
             val conn = URL(current).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 15000
-            conn.readTimeout = 120000
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
             conn.setRequestProperty("User-Agent", "M-Aigent-Host/${Components.APP_VERSION}")
             val code = conn.responseCode
             if (code in 301..308) {
@@ -132,6 +136,45 @@ object SourcePull {
             } else return conn
         }
         error("重定向过多")
+    }
+
+    /**
+     * Official version at the git source: package.json `version` on
+     * the configured ref, read raw (GitHub raw / Gitea raw path).
+     * Null when unreachable or not a repo URL — mainland git access
+     * is hit-or-miss, so this never blocks or throws.
+     */
+    fun fetchCloudVersion(context: Context): String? = try {
+        if (Prefs.pullSourceType(context) == "server") {
+            null
+        } else {
+            val raw = Prefs.pullGitUrl(context).trim().ifBlank { DEFAULT_GIT_URL }
+            if (isArchiveUrl(raw)) {
+                null
+            } else {
+                val repo = raw.removeSuffix("/").removeSuffix(".git")
+                val ref = Prefs.pullGitRef(context).trim().ifBlank { DEFAULT_GIT_REF }
+                val url = if (repo.contains("://github.com/")) {
+                    "https://raw.githubusercontent.com/" +
+                        repo.substringAfter("://github.com/") + "/$ref/package.json"
+                } else {
+                    "$repo/raw/branch/$ref/package.json"
+                }
+                val conn = open(url, connectTimeoutMs = 8000, readTimeoutMs = 8000)
+                if (conn.responseCode != 200) {
+                    null
+                } else {
+                    val text = conn.inputStream.bufferedReader().use { reader ->
+                        val buffer = CharArray(65536)
+                        val read = reader.read(buffer)
+                        if (read < 0) "" else String(buffer, 0, read)
+                    }
+                    JSONObject(text).optString("version").ifBlank { null }
+                }
+            }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     /**

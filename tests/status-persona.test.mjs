@@ -62,7 +62,7 @@ test('状态页真实数据：任务/授权/设备来自后端，含定时任务
   assert.ok(status.permissions.toolsByKind.bridge.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '2.7.2');
+  assert.equal(status.device.version, '2.7.3');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.ownBridge.configured, 'boolean');
@@ -93,10 +93,11 @@ test('人设记忆：全局默认提示词与人设首次写入并注入，写�
   assert.equal(byKey['global:soul'].injectable, true);
   assert.match(byKey['global:soul'].content, /你是宝宝/);
   assert.match(byKey['global:soul'].content, /主人/);
-  // 2.7.1: detail-first answering + multi-bubble output in both defaults.
-  assert.match(byKey['global:soul'].content, /细节优先/);
+  // 2.7.3: short result-only answering + multi-bubble output.
+  assert.match(byKey['global:soul'].content, /话少，只报结果/);
+  assert.doesNotMatch(byKey['global:soul'].content, /细节优先/);
   assert.match(byKey['global:soul'].content, /<message_break\/>/);
-  assert.match(byKey['global:system'].content, /Default to detailed, concrete answers/);
+  assert.match(byKey['global:system'].content, /Default to short, result-only answers/);
   assert.match(byKey['global:system'].content, /multiple chat bubbles/);
   for (const key of ['project:system', 'project:soul', 'global:memory', 'project:memory'])
     assert.equal(byKey[key].injectable, false, key);
@@ -244,7 +245,7 @@ test('默认不覆盖用户文件、旧注释模板升级、恢复默认', async
     assert.match(restoredSystem.content, /You are M-Aigent/);
     assert.doesNotMatch(restoredSystem.content, /Muse|Meta/);
     // Previous bundled persona (2.7.0) verbatim upgrades to the
-    // detail-first default; user-edited persona above was preserved.
+    // current default; user-edited persona above was preserved.
     await writeFile(
       path.join(temporary, 'SOUL.md'),
       [
@@ -268,7 +269,7 @@ test('默认不覆盖用户文件、旧注释模板升级、恢复默认', async
       ].join('\n'),
     );
     const upgradedSoul = await store.read('global', 'soul', ROOT_PROJECT_ID);
-    assert.match(upgradedSoul.content, /细节优先/);
+    assert.match(upgradedSoul.content, /话少，只报结果/);
     assert.equal(upgradedSoul.isDefault, true);
     // Project soul stays a comment template (no double injection).
     const projectSoul = await store.read('project', 'soul', ROOT_PROJECT_ID);

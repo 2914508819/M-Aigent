@@ -2,6 +2,7 @@ package com.maigent.host
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.ClipboardManager
@@ -18,6 +19,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Environment
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
@@ -48,6 +50,7 @@ import java.net.Inet4Address
 import java.net.URL
 import java.net.URLDecoder
 import java.net.NetworkInterface
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -92,14 +95,26 @@ class MainActivity : Activity() {
     private lateinit var statusDot: TextView
     private lateinit var statusText: TextView
     private lateinit var statusSubText: TextView
-    private lateinit var addressText: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var logFollowText: TextView
     private var logFollow = true
     private var logProgrammaticScroll = false
     private var lastLogText = ""
     private var cachedLanAddress: String? = null
+    private lateinit var compCard: LinearLayout
     private lateinit var componentText: TextView
+    private lateinit var settingsComponentText: TextView
+    private lateinit var settingsDownloadButton: Button
+    // Loading phase shown on the run card subtitle with a live timer;
+    // null when idle. Title stays M-Aigent 未运行/运行中 only.
+    @Volatile private var loadingPhase: String? = null
+    @Volatile private var loadingStartedAt = 0L
+    @Volatile private var lastStartSeconds: Double? = null
+    @Volatile private var statusNote: String? = null
+    @Volatile private var cloudVersion: String? = null
+    @Volatile private var cloudCheckedAt = 0L
+    @Volatile private var cloudFetching = false
+    @Volatile private var cloudFetchFailed = false
     private lateinit var logText: TextView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
@@ -251,6 +266,7 @@ class MainActivity : Activity() {
             refreshHome()
             handler.post(pollRunnable)
             handler.post(logPollRunnable)
+            handler.post(loadingTimerRunnable)
         } catch (t: Throwable) {
             // Never flash-crash on open: log the stack and show it.
             try {
@@ -347,7 +363,7 @@ class MainActivity : Activity() {
             item.background = if (i == index) rounded(inset, 12) else null
         }
         if (index == 0) refreshHome()
-        if (index == 2) refreshPermissionStates()
+        if (index == 2) { refreshPermissionStates(); refreshHome() }
     }
 
     // ---------- 首页：运行页 ----------
@@ -394,30 +410,15 @@ class MainActivity : Activity() {
         row.orientation = LinearLayout.HORIZONTAL
         restartButton = ghostButton("↻  重启") { restartServiceManually() }
         stopButton = ghostButton("■  停止") { stopServiceManually() }
+        val addressButton = ghostButton("访问地址") { showAddressDialog() }
         row.addView(restartButton, buttonParams(12, 1f).apply { rightMargin = dp(6) })
-        row.addView(stopButton, buttonParams(12, 1f).apply { leftMargin = dp(6) })
+        row.addView(stopButton, buttonParams(12, 1f).apply { rightMargin = dp(6) })
+        row.addView(addressButton, buttonParams(12, 1f))
         statusCard.addView(row)
         page.addView(statusCard, cardParams(0))
 
-        // 访问地址卡片
-        val addressCard = card()
-        addressCard.addView(label("访问地址", 16f, textColor, bold = true))
-        addressText = label("", 13f, secondary)
-        addressText.typeface = Typeface.MONOSPACE
-        addressText.setTextIsSelectable(true)
-        addressText.setPadding(0, dp(8), 0, 0)
-        addressCard.addView(addressText)
-        addressCard.addView(label("点卡片复制本机地址。局域网地址需服务监听 0.0.0.0 才可达，默认仅本机。", 12f, secondary)
-            .apply { setPadding(0, dp(8), 0, 0) })
-        addressCard.isClickable = true
-        addressCard.setOnClickListener {
-            copyToClipboard("M-Aigent 本机地址", Prefs.serviceUrl(this))
-            toast("本机地址已复制")
-        }
-        page.addView(addressCard, cardParams())
-
-        // 运行组件（下载）
-        val compCard = card()
+        // 运行组件（下载）：全部下载后首页隐藏，设置页可拉取更新
+        compCard = card()
         compCard.addView(label("运行组件", 16f, textColor, bold = true))
         componentText = label("", 13f, secondary)
         componentText.setPadding(0, dp(8), 0, 0)
@@ -428,17 +429,17 @@ class MainActivity : Activity() {
         compCard.addView(progressBar, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(8) })
-        downloadButton = ghostButton("下载运行组件") { downloadComponents() }
+        downloadButton = ghostButton("下载运行组件") { downloadComponents(force = false) }
         compCard.addView(downloadButton, buttonParams(12))
         page.addView(compCard, cardParams())
 
-        // 服务代码（拉取构建管理）
+        // M-Aigent版本：当前版本 vs Git云版本，持平按钮变刷新
         val sourceCard = card()
-        sourceCard.addView(label("服务代码", 16f, textColor, bold = true))
+        sourceCard.addView(label("M-Aigent版本", 16f, textColor, bold = true))
         sourceText = label("", 13f, secondary)
         sourceText.setPadding(0, dp(8), 0, 0)
         sourceCard.addView(sourceText)
-        pullButton = ghostButton("拉取并构建") { pullAndBuild() }
+        pullButton = ghostButton("拉取构建") { onPullButton() }
         sourceCard.addView(pullButton, buttonParams(12))
         page.addView(sourceCard, cardParams())
 
@@ -532,6 +533,59 @@ class MainActivity : Activity() {
         return "本机  $local\n局域网  $lan\n自有桥  http://127.0.0.1:3190"
     }
 
+    private fun showAddressDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("访问地址")
+            .setMessage(
+                addressLines() +
+                    "\n\n局域网地址需服务监听 0.0.0.0 才可达，默认仅本机。",
+            )
+            .setPositiveButton("复制本机地址") { _, _ ->
+                copyToClipboard("M-Aigent 本机地址", Prefs.serviceUrl(this))
+                toast("本机地址已复制")
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun beginLoading(phase: String) {
+        loadingStartedAt = SystemClock.elapsedRealtime()
+        loadingPhase = phase
+        statusNote = null
+        runOnUiThread { if (::statusSubText.isInitialized) statusSubText.text = phaseLine() }
+    }
+
+    /** Update phase text without resetting the timer. */
+    private fun setPhase(phase: String) {
+        if (loadingPhase == phase) return
+        if (loadingPhase == null) loadingStartedAt = SystemClock.elapsedRealtime()
+        loadingPhase = phase
+        runOnUiThread { if (::statusSubText.isInitialized) statusSubText.text = phaseLine() }
+    }
+
+    private fun endLoading() {
+        loadingPhase = null
+    }
+
+    private fun loadingSeconds(): Double =
+        (SystemClock.elapsedRealtime() - loadingStartedAt) / 1000.0
+
+    private fun phaseLine(): String =
+        "${loadingPhase ?: ""} · ${String.format(Locale.US, "%.1f", loadingSeconds())}s"
+
+    private val loadingTimerRunnable = object : Runnable {
+        override fun run() {
+            if (loadingPhase != null && currentPage == 0 &&
+                ::webContainer.isInitialized &&
+                webContainer.visibility != View.VISIBLE &&
+                ::statusSubText.isInitialized
+            ) {
+                statusSubText.text = phaseLine()
+            }
+            handler.postDelayed(this, 100)
+        }
+    }
+
     private fun copyToClipboard(label: String, text: String) {
         val manager = getSystemService(ClipboardManager::class.java)
         manager.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -595,26 +649,76 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun compareVersions(a: String, b: String): Int {
+        val pa = a.split('.').map { it.toIntOrNull() ?: 0 }
+        val pb = b.split('.').map { it.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val diff = (pa.getOrElse(i) { 0 }) - (pb.getOrElse(i) { 0 })
+            if (diff != 0) return diff
+        }
+        return 0
+    }
+
+    /** Cloud version at/older than current: button refreshes instead of pulling. */
+    private fun cloudUpToDate(): Boolean {
+        val cloud = cloudVersion ?: return false
+        val current = SourcePull.pulledVersion(this) ?: return false
+        return compareVersions(cloud, current) <= 0
+    }
+
+    private fun onPullButton() {
+        if (cloudUpToDate()) fetchCloudVersion(force = true) else pullAndBuild()
+    }
+
+    /**
+     * Auto-fetch the git cloud version (raw package.json). Mainland
+     * git reachability is hit-or-miss: failure just shows 获取失败
+     * and the pull button stays available.
+     */
+    private fun fetchCloudVersion(force: Boolean = false) {
+        if (cloudFetching) return
+        if (Prefs.pullSourceType(this) == "server") return
+        if (!force && cloudCheckedAt > 0 &&
+            SystemClock.elapsedRealtime() - cloudCheckedAt < 10 * 60 * 1000L
+        ) return
+        cloudFetching = true
+        if (::sourceText.isInitialized) refreshHome()
+        io.execute {
+            val version = SourcePull.fetchCloudVersion(this)
+            cloudVersion = version
+            cloudFetchFailed = version == null
+            cloudCheckedAt = SystemClock.elapsedRealtime()
+            cloudFetching = false
+            runOnUiThread { refreshHome() }
+        }
+    }
+
     private fun refreshHome() {
         if (!::statusText.isInitialized) return
         val desired = Prefs.serviceDesired(this)
         val ready = Components.requiredReady(this)
-        val (dotColor, title, subtitle) = when {
-            healthy -> Triple(green, "M-Aigent 运行中", "服务已就绪，点「进入工作台」。")
-            busy -> Triple(amber, "正在处理…", "启动 / 停止 / 重启进行中，看下方启动日志。")
-            pulling -> Triple(amber, "正在拉取构建…", "拉取源码、装依赖、构建前端，看下方日志。")
-            downloading -> Triple(amber, "正在下载组件…", "下载完成后点「启动 M-Aigent」。")
-            desired && ready && HostService.watchdogArmed ->
-                Triple(amber, "正在拉起服务…", "看门狗守护中，崩了自动拉回。")
-            desired && ready ->
-                Triple(secondary, "M-Aigent 未运行", "打开 App 不会自动启动，点「启动 M-Aigent」。")
-            desired -> Triple(amber, "已请求启动", "运行组件或服务代码未就绪，先下载组件并拉取构建。")
-            else -> Triple(secondary, "M-Aigent 未运行", "随时开始你的下一项任务。")
+        // Title is only 未运行/运行中; the subtitle carries the
+        // loading phase + timer, then 加载成功 + start duration.
+        statusText.text = if (healthy) "M-Aigent 运行中" else "M-Aigent 未运行"
+        statusDot.setTextColor(
+            when {
+                healthy -> green
+                loadingPhase != null || busy || pulling || downloading -> amber
+                else -> secondary
+            },
+        )
+        statusSubText.text = when {
+            loadingPhase != null -> phaseLine()
+            healthy && lastStartSeconds != null ->
+                "加载成功 · 本次启动耗时 " +
+                    "${String.format(Locale.US, "%.1f", lastStartSeconds)}s"
+            healthy -> "服务已就绪"
+            statusNote != null -> statusNote!!
+            !Components.runtimeReady(this) -> "先下载运行组件"
+            !SourcePull.sourceReady(this) -> "先拉取构建服务代码"
+            desired && HostService.watchdogArmed -> "等待服务拉起…"
+            else -> "点「启动 M-Aigent」开始"
         }
-        statusDot.setTextColor(dotColor)
-        statusText.text = title
-        statusSubText.text = subtitle
-        addressText.text = addressLines()
         // One main button: 启动 before the service is up,
         // 进入工作台 once healthy (no separate 进入对话 button).
         startButton.isEnabled = !busy && !downloading && !pulling
@@ -627,29 +731,46 @@ class MainActivity : Activity() {
             val state = if (spec.check(this)) "已下载" else "未下载"
             "· ${spec.title}（${spec.approxSize}${if (spec.required) "" else "，可选"}）$state"
         }
-        componentText.text = lines.joinToString("\n") +
-            "\n下载源：${Components.baseUrl(this)}"
+        componentText.text = lines.joinToString("\n")
+        // Downloaded: home card hides; 设置页「拉取组件」 updates.
+        compCard.visibility =
+            if (Components.specs.all { it.check(this) }) View.GONE else View.VISIBLE
         downloadButton.visibility =
             if (Components.specs.all { it.check(this) }) View.GONE else View.VISIBLE
+        if (::settingsComponentText.isInitialized) {
+            settingsComponentText.text = lines.joinToString("\n") +
+                "\n组件版本：${Components.VERSION}" +
+                "\n下载源：${Components.baseUrl(this)}"
+            settingsDownloadButton.isEnabled = !downloading
+            settingsDownloadButton.text = if (downloading) "拉取中…" else "拉取组件"
+        }
         val pulled = SourcePull.pulledVersion(this)
         sourceText.text = buildString {
-            append("拉取源：${SourcePull.sourceDescription(this@MainActivity)}\n")
-            when {
-                SourcePull.isLegacyActive(this@MainActivity) ->
-                    append("当前：旧版服务包 ${pulled ?: ""}（拉取一次后切换到拉取构建）")
-                pulled != null -> append("当前版本：$pulled")
-                else -> append("尚未拉取服务代码")
-            }
-            if (!SourcePull.sourceReady(this@MainActivity)) {
-                append("\n服务代码未就绪，点「拉取并构建」。")
-            }
+            append(
+                "当前版本：" + when {
+                    pulled != null -> pulled
+                    SourcePull.isLegacyActive(this@MainActivity) -> "旧版服务包"
+                    else -> "未拉取"
+                },
+            )
+            append("\nGit云版本：")
+            append(
+                when {
+                    Prefs.pullSourceType(this@MainActivity) == "server" -> "—（自有服务器源）"
+                    cloudVersion != null -> cloudVersion!!
+                    cloudFetching -> "获取中…"
+                    cloudFetchFailed -> "获取失败"
+                    else -> "获取中…"
+                },
+            )
         }
         pullButton.isEnabled = !pulling && !downloading && !busy
-        pullButton.text = if (pulled == null && !SourcePull.isLegacyActive(this)) {
-            "拉取并构建"
-        } else {
-            "更新（重新拉取构建）"
+        pullButton.text = when {
+            pulling -> "拉取构建中…"
+            cloudUpToDate() -> "刷新"
+            else -> "拉取构建"
         }
+        fetchCloudVersion()
         refreshLogTail()
     }
 
@@ -682,18 +803,25 @@ class MainActivity : Activity() {
             return
         }
         busy = true
+        beginLoading("正在启动")
         refreshHome()
         logFollow = true
         io.execute {
             Components.markLogSession(this)
+            setPhase("检查运行组件与服务代码")
             BootLog.append(this, "手动启动：检查运行组件与服务代码…")
             BootLog.append(this, "就绪（Node + 服务代码 ${SourcePull.pulledVersion(this) ?: ""}${if (Components.magpieFile(this).isFile) " + Magpie" else ""}），拉起宿主与 Node 服务…")
             Prefs.setServiceDesired(this, true)
+            setPhase("拉起服务")
             startHostService()
             startNodeService()
+            setPhase("等待健康检查")
             BootLog.append(this, "等待健康检查通过（${Prefs.serviceUrl(this)}/api/health）…")
             waitHealthy()
             BootLog.append(this, if (healthy) "启动完成，服务已就绪。" else "等待超时，服务还没起来，看上方日志定位。")
+            if (healthy) lastStartSeconds = loadingSeconds()
+            else statusNote = "启动未完成，看下方日志"
+            endLoading()
             busy = false
             runOnUiThread {
                 refreshHome()
@@ -704,6 +832,7 @@ class MainActivity : Activity() {
 
     private fun stopServiceManually() {
         busy = true
+        beginLoading("正在停止")
         refreshHome()
         io.execute {
             BootLog.append(this, "手动停止服务…")
@@ -712,6 +841,8 @@ class MainActivity : Activity() {
             healthy = false
             Thread.sleep(600)
             BootLog.append(this, "服务已停止，看门狗不再拉起。")
+            lastStartSeconds = null
+            endLoading()
             busy = false
             runOnUiThread { refreshHome() }
         }
@@ -723,9 +854,11 @@ class MainActivity : Activity() {
             return
         }
         busy = true
+        beginLoading("正在重启")
         refreshHome()
         logFollow = true
         io.execute {
+            setPhase("停止旧服务")
             BootLog.append(this, "手动重启：先停止旧服务…")
             Prefs.setServiceDesired(this, false)
             stopService(Intent(this, NodeService::class.java))
@@ -734,11 +867,16 @@ class MainActivity : Activity() {
             Components.markLogSession(this)
             BootLog.append(this, "重启：拉起宿主与 Node 服务…")
             Prefs.setServiceDesired(this, true)
+            setPhase("拉起服务")
             startHostService()
             startNodeService()
+            setPhase("等待健康检查")
             BootLog.append(this, "等待健康检查通过…")
             waitHealthy()
             BootLog.append(this, if (healthy) "重启完成，服务已就绪。" else "重启等待超时，看上方日志定位。")
+            if (healthy) lastStartSeconds = loadingSeconds()
+            else statusNote = "重启未完成，看下方日志"
+            endLoading()
             busy = false
             runOnUiThread {
                 refreshHome()
@@ -775,6 +913,7 @@ class MainActivity : Activity() {
             return
         }
         pulling = true
+        beginLoading("正在拉取源码")
         logFollow = true
         refreshHome()
         io.execute {
@@ -783,12 +922,13 @@ class MainActivity : Activity() {
                 Components.markLogSession(this, "拉取构建")
                 BootLog.append(this, "开始拉取服务代码…")
                 val staging = SourcePull.pullToStaging(this) { done, total ->
-                    runOnUiThread {
-                        statusText.text = "正在拉取源码：${done / 1048576} MB" +
-                            if (total > 0) " / ${total / 1048576} MB" else ""
-                    }
+                    setPhase(
+                        "正在拉取源码 ${done / 1048576} MB" +
+                            if (total > 0) " / ${total / 1048576} MB" else "",
+                    )
                 }
                 if (SourcePull.needsBuild(staging)) {
+                    setPhase("正在构建")
                     BootLog.append(this, "拉取包未含 dist/运行依赖，内嵌 Node 构建（装依赖 + vite build）…")
                     runBuildAndWait(staging)
                 } else {
@@ -798,29 +938,41 @@ class MainActivity : Activity() {
                     "构建后仍缺 dist 或运行依赖，看上方日志"
                 }
                 if (wasDesired || healthy) {
+                    setPhase("停止旧服务")
                     BootLog.append(this, "切换新源码前先停止旧服务…")
                     Prefs.setServiceDesired(this, false)
                     stopService(Intent(this, NodeService::class.java))
                     healthy = false
                     Thread.sleep(1200)
                 }
+                setPhase("切换源码")
                 SourcePull.promote(this)
                 if (wasDesired) {
                     BootLog.append(this, "用新源码重新拉起服务…")
+                    // Restart the timer: the final line reports the
+                    // start duration, not pull+build time.
+                    beginLoading("正在启动")
                     Prefs.setServiceDesired(this, true)
                     startHostService()
                     startNodeService()
+                    setPhase("等待健康检查")
                     waitHealthy()
                     BootLog.append(this, if (healthy) "更新完成，服务已就绪。" else "更新完成，但服务还没起来，看上方日志。")
+                    if (healthy) lastStartSeconds = loadingSeconds()
+                    else statusNote = "更新完成，服务还没起来，看下方日志"
                 } else {
                     BootLog.append(this, "拉取构建完成，点「启动 M-Aigent」。")
+                    statusNote = "拉取构建完成"
                 }
+                endLoading()
                 runOnUiThread {
                     pulling = false
                     refreshHome()
                     toast(if (healthy || !wasDesired) "拉取构建完成" else "服务还没起来，看日志")
                 }
             } catch (error: Exception) {
+                endLoading()
+                statusNote = "拉取构建失败，看下方日志"
                 BootLog.append(this, "拉取构建失败：${error.message}（旧源码未动）")
                 if (wasDesired && !healthy) {
                     // Restore the previous tree's service.
@@ -862,9 +1014,14 @@ class MainActivity : Activity() {
         error("构建超时（20 分钟），看上方日志")
     }
 
-    private fun downloadComponents() {
+    private fun downloadComponents(force: Boolean) {
         if (downloading) return
+        if (force && (healthy || Prefs.serviceDesired(this))) {
+            toast("先停止服务再拉取组件")
+            return
+        }
         downloading = true
+        beginLoading("正在下载组件")
         downloadButton.isEnabled = false
         progressBar.visibility = View.VISIBLE
         progressBar.progress = 0
@@ -876,14 +1033,15 @@ class MainActivity : Activity() {
                 BootLog.append(this, "下载源：$base")
                 val manifest = Components.fetchManifest(base)
                 for (spec in Components.specs) {
-                    if (spec.check(this)) continue
+                    if (!force && spec.check(this)) continue
                     try {
                         Components.download(this, spec, base, manifest) { done, total ->
-                            runOnUiThread {
-                                statusText.text = "正在下载 ${spec.title}：" +
-                                    "${done / 1048576} MB" +
-                                    if (total > 0) " / ${total / 1048576} MB" else ""
-                                if (total > 0) {
+                            setPhase(
+                                "正在下载 ${spec.title} ${done / 1048576} MB" +
+                                    if (total > 0) " / ${total / 1048576} MB" else "",
+                            )
+                            if (total > 0) {
+                                runOnUiThread {
                                     progressBar.progress = (done * 100 / total).toInt()
                                 }
                             }
@@ -896,14 +1054,18 @@ class MainActivity : Activity() {
                     }
                 }
                 BootLog.append(this, "运行组件下载完成，点「启动 M-Aigent」。")
+                endLoading()
+                if (!healthy) statusNote = "组件下载完成"
                 runOnUiThread {
                     downloading = false
                     downloadButton.isEnabled = true
                     progressBar.visibility = View.GONE
                     refreshHome()
-                    toast("组件下载完成，点「启动 M-Aigent」")
+                    toast(if (force) "组件已更新" else "组件下载完成，点「启动 M-Aigent」")
                 }
             } catch (error: Exception) {
+                endLoading()
+                statusNote = "组件下载失败，看下方日志"
                 BootLog.append(this, "组件下载失败：${error.message}")
                 runOnUiThread {
                     downloading = false
@@ -1384,11 +1546,24 @@ class MainActivity : Activity() {
             Prefs.setDownloadBaseUrl(this, downloadUrlInput.text.toString())
             Prefs.setBridgeToken(this, bridgeTokenInput.text.toString())
             healthy = false
+            cloudVersion = null
+            cloudCheckedAt = 0L
+            cloudFetchFailed = false
             toast("已保存")
             refreshHome()
         }
         appCard.addView(save, buttonParams(16))
         page.addView(appCard, cardParams())
+
+        // 运行组件：首页下载后隐藏，这里拉取更新（需先停服务）
+        val compSettingsCard = card()
+        compSettingsCard.addView(label("运行组件", 16f, textColor, bold = true))
+        settingsComponentText = label("", 13f, secondary)
+        settingsComponentText.setPadding(0, dp(8), 0, 0)
+        compSettingsCard.addView(settingsComponentText)
+        settingsDownloadButton = ghostButton("拉取组件") { downloadComponents(force = true) }
+        compSettingsCard.addView(settingsDownloadButton, buttonParams(12))
+        page.addView(compSettingsCard, cardParams())
 
         val about = card()
         about.addView(label("关于", 16f, textColor, bold = true))
@@ -1766,6 +1941,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(logPollRunnable)
+        handler.removeCallbacks(loadingTimerRunnable)
         if (::webView.isInitialized) try { webView.destroy() } catch (_: Throwable) {}
         io.shutdownNow()
         super.onDestroy()

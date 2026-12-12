@@ -274,7 +274,7 @@ const FILE_EXT =
 // [文件名](相对路径) for a download card. Relative paths resolve
 // through /api/media (project directory only, server-enforced).
 const MEDIA_FILE_EXT =
-  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
+  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|jfif|gif|webp|avif|heic|heif|bmp|tiff?|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
 
 export function mediaUrl(src: string, conversationId?: string, download = false): string {
   if (/^(https?:|data:|blob:|#)/i.test(src)) return src;
@@ -306,7 +306,7 @@ export interface FilePreviewTarget {
 
 const PREVIEW_TEXT_EXT =
   /\.(txt|md|markdown|json|csv|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)$/i;
-const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|avif)$/i;
+const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|jfif|gif|webp|svg|avif|heic|heif|bmp|tiff?)$/i;
 const PREVIEW_MAX_CHARS = 200_000;
 
 function previewLanguage(name: string): string {

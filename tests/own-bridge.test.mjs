@@ -258,7 +258,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '2.7.4');
+  assert.equal(status.device.version, '2.7.5');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

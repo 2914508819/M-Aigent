@@ -71,7 +71,7 @@ export type BubblePart = { type: 'text' | 'file'; text: string };
 // ![alt](path) renders image/video/audio. External http(s) links and
 // anchors stay inline text.
 const FILE_LINK_EXT =
-  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|gif|webp|avif|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
+  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|jfif|gif|webp|avif|heic|heif|bmp|tiff?|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
 const FILE_LINK_RE =
   /!?\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^\s)]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
 

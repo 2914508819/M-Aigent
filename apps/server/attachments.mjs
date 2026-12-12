@@ -17,6 +17,19 @@ export const ATTACHMENT_TYPES = new Map([
   ['.jpeg', { mime: 'image/jpeg', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
   ['.gif', { mime: 'image/gif', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
   ['.webp', { mime: 'image/webp', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  // Phone-photo formats: stored/served as images, never as files.
+  // The web client re-encodes these to JPEG when it can decode them;
+  // these entries cover the cannot-decode path.
+  ['.heic', { mime: 'image/heic', kind: 'image', maxBytes: 15 * 1024 * 1024 }],
+  ['.heif', { mime: 'image/heif', kind: 'image', maxBytes: 15 * 1024 * 1024 }],
+  ['.avif', { mime: 'image/avif', kind: 'image', maxBytes: 15 * 1024 * 1024 }],
+  ['.bmp', { mime: 'image/bmp', kind: 'image', maxBytes: 15 * 1024 * 1024 }],
+  ['.tif', { mime: 'image/tiff', kind: 'image', maxBytes: 20 * 1024 * 1024 }],
+  ['.tiff', { mime: 'image/tiff', kind: 'image', maxBytes: 20 * 1024 * 1024 }],
+  ['.jfif', { mime: 'image/jpeg', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.apng', { mime: 'image/png', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.ico', { mime: 'image/x-icon', kind: 'image', maxBytes: 2 * 1024 * 1024 }],
+  ['.mkv', { mime: 'video/x-matroska', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
   ['.mp4', { mime: 'video/mp4', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
   ['.webm', { mime: 'video/webm', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
   ['.mov', { mime: 'video/quicktime', kind: 'video', maxBytes: 50 * 1024 * 1024 }],
@@ -97,6 +110,20 @@ function sniffImage(buffer, mime) {
       buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
       buffer.subarray(8, 12).toString('latin1') === 'WEBP'
     );
+  if (mime === 'image/heic' || mime === 'image/heif' || mime === 'image/avif') {
+    // ISO-BMFF: ftyp box with a heic/heif/avif family brand.
+    if (buffer.subarray(4, 8).toString('latin1') !== 'ftyp') return false;
+    const brands = buffer.subarray(8, Math.min(buffer.length, 64)).toString('latin1');
+    return /heic|heix|hevc|heim|heis|hevm|hevs|mif1|mif2|msf1|avif|avis/.test(brands);
+  }
+  if (mime === 'image/bmp') return buffer[0] === 0x42 && buffer[1] === 0x4d;
+  if (mime === 'image/tiff')
+    return (
+      (buffer[0] === 0x49 && buffer[1] === 0x49 && buffer[2] === 0x2a && buffer[3] === 0x00) ||
+      (buffer[0] === 0x4d && buffer[1] === 0x4d && buffer[2] === 0x00 && buffer[3] === 0x2a)
+    );
+  if (mime === 'image/x-icon')
+    return buffer[0] === 0x00 && buffer[1] === 0x00 && buffer[2] === 0x01 && buffer[3] === 0x00;
   return true;
 }
 
@@ -169,11 +196,15 @@ export class AttachmentStore {
     }
   }
 
-  /** Image bytes for multimodal model input (bounded by upload caps). */
+  /** Image bytes for multimodal model input (bounded by upload caps).
+   * Only formats vision upstreams accept; HEIC/TIFF/BMP originals
+   * (client could not decode them) stay display-only attachments. */
   async readImage(conversationId, ref) {
     if (!ref || typeof ref !== 'object' || ref.kind !== 'image') return null;
     const resolved = await this.resolve(conversationId, ref.id);
     if (!resolved) return null;
+    if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(resolved.ref.mime))
+      return null;
     const buffer = await readFile(resolved.file);
     return { mime: resolved.ref.mime, dataBase64: buffer.toString('base64') };
   }

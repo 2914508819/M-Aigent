@@ -127,6 +127,12 @@ object SourcePull {
             conn.connectTimeout = connectTimeoutMs
             conn.readTimeout = readTimeoutMs
             conn.setRequestProperty("User-Agent", "M-Aigent-Host/${Components.APP_VERSION}")
+            // Version checks and source archives must never come
+            // from a stale CDN/proxy cache (273 served after 274
+            // was pushed).
+            conn.setRequestProperty("Cache-Control", "no-cache")
+            conn.setRequestProperty("Pragma", "no-cache")
+            conn.useCaches = false
             val code = conn.responseCode
             if (code in 301..308) {
                 val location = conn.getHeaderField("Location")
@@ -160,7 +166,10 @@ object SourcePull {
                 } else {
                     "$repo/raw/branch/$ref/package.json"
                 }
-                val conn = open(url, connectTimeoutMs = 8000, readTimeoutMs = 8000)
+                val conn = open(
+                    "$url?maigent_ts=${System.currentTimeMillis()}",
+                    connectTimeoutMs = 8000, readTimeoutMs = 8000,
+                )
                 if (conn.responseCode != 200) {
                     null
                 } else {
@@ -186,7 +195,9 @@ object SourcePull {
         context: Context,
         onProgress: (Long, Long) -> Unit,
     ): File {
-        val url = archiveUrl(context)
+        val base = archiveUrl(context)
+        val url = base + (if (base.contains('?')) "&" else "?") +
+            "maigent_ts=${System.currentTimeMillis()}"
         BootLog.append(context, "拉取源：${sourceDescription(context)}")
         BootLog.append(context, "归档地址：$url")
         val conn = open(url)

@@ -12,6 +12,9 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Camera,
+  Image as ImageIcon,
+  Video,
   Ban,
   Check,
   ChevronDown,
@@ -62,6 +65,7 @@ import {
   uploadAttachment,
   type ReasoningEffort,
 } from '../conversation-runtime';
+import { normalizeAttachmentFile } from '../attachment-files';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
 import {
@@ -957,7 +961,19 @@ export function ChatPage({
     else localStorage.removeItem(SELECTED_MODEL_KEY);
   };
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const cameraInput = useRef<HTMLInputElement>(null);
+  const photoInput = useRef<HTMLInputElement>(null);
+  const videoInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [attachMenuOpen]);
   const messageEnd = useRef<HTMLDivElement>(null);
   const scrollBody = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -1362,8 +1378,11 @@ export function ChatPage({
     }
     setUploading(true);
     try {
-      for (const file of list) {
+      for (const picked of list) {
         try {
+          // Pictures go out as pictures: HEIC/AVIF/BMP/TIFF and
+          // extension-less camera files become JPEG first.
+          const file = await normalizeAttachmentFile(picked);
           const ref = await uploadAttachment(conversation.id, file);
           setAttachments((items) => [
             ...items,
@@ -2083,11 +2102,109 @@ export function ChatPage({
             />
             <div className="composer-toolbar">
               <div className="composer-tools">
-                <IconButton
-                  icon={Plus}
-                  label="添加附件"
-                  disabled={!writable}
-                  onClick={() => fileInput.current?.click()}
+                <span className="attach-menu-wrap">
+                  {attachMenuOpen && (
+                    <>
+                      <button
+                        type="button"
+                        className="permission-menu-backdrop"
+                        aria-label="关闭附件菜单"
+                        onClick={() => setAttachMenuOpen(false)}
+                      />
+                      <span className="attach-menu" role="menu" aria-label="附件菜单">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="attach-menu-item"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            cameraInput.current?.click();
+                          }}
+                        >
+                          <Camera size={22} aria-hidden="true" />
+                          相机
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="attach-menu-item"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            photoInput.current?.click();
+                          }}
+                        >
+                          <ImageIcon size={22} aria-hidden="true" />
+                          照片
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="attach-menu-item"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            videoInput.current?.click();
+                          }}
+                        >
+                          <Video size={22} aria-hidden="true" />
+                          视频
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="attach-menu-item"
+                          onClick={() => {
+                            setAttachMenuOpen(false);
+                            fileInput.current?.click();
+                          }}
+                        >
+                          <Paperclip size={22} aria-hidden="true" />
+                          文件
+                        </button>
+                      </span>
+                    </>
+                  )}
+                  <IconButton
+                    icon={Plus}
+                    label="添加附件"
+                    disabled={!writable}
+                    onClick={() => setAttachMenuOpen((open) => !open)}
+                  />
+                </span>
+                <input
+                  ref={cameraInput}
+                  type="file"
+                  hidden
+                  aria-label="相机拍摄"
+                  accept="image/*"
+                  capture="environment"
+                  onChange={(event) => {
+                    void addFiles(event.target.files ?? []);
+                    event.target.value = '';
+                  }}
+                />
+                <input
+                  ref={photoInput}
+                  type="file"
+                  multiple
+                  hidden
+                  aria-label="照片选择"
+                  accept="image/*,.heic,.heif,.avif,.bmp,.tif,.tiff,.jfif"
+                  onChange={(event) => {
+                    void addFiles(event.target.files ?? []);
+                    event.target.value = '';
+                  }}
+                />
+                <input
+                  ref={videoInput}
+                  type="file"
+                  multiple
+                  hidden
+                  aria-label="视频选择"
+                  accept="video/*,.mp4,.webm,.mov,.mkv"
+                  onChange={(event) => {
+                    void addFiles(event.target.files ?? []);
+                    event.target.value = '';
+                  }}
                 />
                 <input
                   ref={fileInput}
@@ -2095,7 +2212,7 @@ export function ChatPage({
                   multiple
                   hidden
                   aria-label="附件选择"
-                  accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.js,.ts,.tsx,.jsx,.py,.html,.css,.java,.c,.cpp,.go,.rs,.sh,.yml,.yaml,.toml,.xml,.sql,.log"
+                  accept="audio/*,.pdf,.txt,.md,.json,.csv,.zip,.js,.mjs,.ts,.tsx,.jsx,.py,.html,.css,.java,.c,.cpp,.go,.rs,.sh,.yml,.yaml,.toml,.xml,.sql,.log"
                   onChange={(event) => {
                     void addFiles(event.target.files ?? []);
                     event.target.value = '';

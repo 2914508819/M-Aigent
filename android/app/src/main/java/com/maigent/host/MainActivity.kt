@@ -84,6 +84,7 @@ class MainActivity : Activity() {
     private var webLoadedUrl: String? = null
     private var webLoadFailed = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var captureUri: Uri? = null
     private val io = Executors.newCachedThreadPool()
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var healthy = false
@@ -661,10 +662,14 @@ class MainActivity : Activity() {
         return 0
     }
 
-    /** Cloud version at/older than current: button refreshes instead of pulling. */
+    /** Cloud version at/older than current: button refreshes instead of pulling.
+     * But when the APK itself is newer than the pulled source
+     * (APK 274, source still 273), always offer 拉取构建 — a stale
+     * cloud-version cache must not strand the source behind. */
     private fun cloudUpToDate(): Boolean {
         val cloud = cloudVersion ?: return false
         val current = SourcePull.pulledVersion(this) ?: return false
+        if (compareVersions(Components.APP_VERSION, current) > 0) return false
         return compareVersions(cloud, current) <= 0
     }
 
@@ -681,7 +686,8 @@ class MainActivity : Activity() {
         if (cloudFetching) return
         if (Prefs.pullSourceType(this) == "server") return
         if (!force && cloudCheckedAt > 0 &&
-            SystemClock.elapsedRealtime() - cloudCheckedAt < 10 * 60 * 1000L
+            SystemClock.elapsedRealtime() - cloudCheckedAt <
+            (if (cloudFetchFailed) 30_000L else 60_000L)
         ) return
         cloudFetching = true
         if (::sourceText.isInitialized) refreshHome()
@@ -765,6 +771,11 @@ class MainActivity : Activity() {
                     else -> "获取中…"
                 },
             )
+            if (pulled != null &&
+                compareVersions(Components.APP_VERSION, pulled) != 0
+            ) {
+                append("\nAPK版本：${Components.APP_VERSION}（源码待拉取更新）")
+            }
         }
         pullButton.isEnabled = !pulling && !downloading && !busy
         pullButton.text = when {
@@ -1631,6 +1642,49 @@ class MainActivity : Activity() {
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
+                // capture="environment" （相机）: shoot straight into
+                // MediaStore and hand the photo back as the picked
+                // file; createIntent() alone would open a picker.
+                if (params?.isCaptureEnabled == true) {
+                    val values = ContentValues().apply {
+                        put(
+                            MediaStore.Images.Media.DISPLAY_NAME,
+                            "maigent-${System.currentTimeMillis()}.jpg",
+                        )
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            put(
+                                MediaStore.Images.Media.RELATIVE_PATH,
+                                "Pictures/M-Aigent",
+                            )
+                        }
+                    }
+                    val uri = try {
+                        contentResolver.insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values,
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (uri != null) {
+                        captureUri = uri
+                        val camera = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                            .putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                            .addFlags(
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        return try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(camera, 42)
+                            true
+                        } catch (_: Exception) {
+                            captureUri = null
+                            fileCallback = null
+                            false
+                        }
+                    }
+                }
                 val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT)
                     .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
                 return try {
@@ -1884,11 +1938,27 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         when (requestCode) {
             42 -> {
-                val uris = if (resultCode == RESULT_OK && data != null) {
-                    val clip = data.clipData
-                    if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
-                    else data.data?.let { arrayOf(it) }
-                } else null
+                val uris = when {
+                    resultCode != RESULT_OK -> null
+                    // Camera: photo went to the MediaStore uri we
+                    // prepared; the result intent carries no data.
+                    captureUri != null -> arrayOf(captureUri!!)
+                    data != null -> {
+                        val clip = data.clipData
+                        if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
+                        else data.data?.let { arrayOf(it) }
+                    }
+                    else -> null
+                }
+                if (resultCode != RESULT_OK) {
+                    captureUri?.let {
+                        try {
+                            contentResolver.delete(it, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                captureUri = null
                 fileCallback?.onReceiveValue(uris)
                 fileCallback = null
             }

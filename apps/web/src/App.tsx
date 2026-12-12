@@ -57,8 +57,9 @@ import packageJson from '../../../package.json';
 
 const BUNDLED_VERSION = packageJson.version;
 
-// Four-segment versions (segments carry at 10, but numeric comparison per
-// segment still orders them correctly). Only a strictly newer server
+// Three-segment versions (segments carry at 10, but numeric comparison
+// per segment still orders them correctly; a leftover four-segment page
+// still compares segment-wise). Only a strictly newer server
 // version means the open page is stale; an older server (rollback or a
 // partial update) must not claim "有新版本".
 function isNewerVersion(candidate: string, current: string): boolean {

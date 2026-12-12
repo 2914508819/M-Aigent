@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs';
 
 /**
  * Single source of truth for the M-Aigent version: package.json.
- * Four-segment versioning: small updates bump the last segment
- * (+0.0.0.1, carrying at 10), major changes bump +0.1.
+ * Three-segment versioning (major.minor.patch, each segment
+ * carrying at 10): small updates bump +0.0.1, major changes +0.1.
+ * (Renamed from the old four-segment scheme at 0.2.7.0 -> 2.7.0.)
  * Bump package.json before every push; everything else follows.
  */
 function readVersion() {

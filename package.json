@@ -1,6 +1,7 @@
 {
   "name": "m-aigent",
-  "version": "0.2.7.0",
+  "version": "2.7.0",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "description": "UI-first, portable personal agent workspace",

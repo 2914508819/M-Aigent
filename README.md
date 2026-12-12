@@ -7,7 +7,41 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **0.2.7.0**（四段式，单一来源 `package.json`）。
+当前版本 **2.7.0**（三段式，单一来源 `package.json`；
+旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
+见 [LICENSE](LICENSE)。
+
+## ⚠️ 安全须知（先读这一节）
+
+M-Aigent 是**单用户、本机自用**的个人 Agent，不是可公开部署的
+多用户服务。它手里握着文件读写、shell 执行、手机无障碍操作等
+高权限能力，安全模型建立在「只有你自己能碰到它」之上：
+
+- **仅本机，勿公网**：服务默认只监听 `127.0.0.1:4173`，且
+  **没有任何登录认证**。不要把 `MAIGENT_HOST` 改成 `0.0.0.0`
+  后直接暴露到局域网或公网——那等于把无认证的 shell 与文件
+  访问送给任何能连上的人。确需远程访问，请走 SSH 隧道 /
+  Tailscale 等自有加密通道，并自行承担风险；远程认证与
+  多用户隔离尚未实现。
+- **自有桥 token 必须设置**：手机宿主桥（`127.0.0.1:3190`）
+  能截屏、点击、输入、读剪贴板。桥只走本机回环，但
+  **未设置 token 时桥不做鉴权**，同机其他应用也能调用。
+  请在 APK 设置与 M-Aigent 设置（或 `MAIGENT_BRIDGE_TOKEN` /
+  `MAIGENT_BRIDGE_TOKEN_FILE`）两端填同一个强随机 token；
+  token 只走 `X-M-Aigent-Bridge-Token` header，不要写进
+  URL、日志、截图或仓库。
+- **`script_run` 不是安全边界**：它在 worker + Node `vm` 里
+  跑 JS，无 require/process/网络，是防误操作与限资源
+  （60s / 64MB）的隔离，**不是能抵御恶意代码的沙箱**
+  （Node 官方亦明确 `vm` 不是安全机制）。真正的边界是
+  权限档位与审批卡：不信任的代码不要批准执行。
+- **拉码构建的供应链风险**：APK 会从配置的拉取源下载服务
+  源码归档、在设备上装依赖并构建运行；源码归档本身没有
+  签名/哈希锁定，信任来自 HTTPS 与拉取源账号本身（依赖包
+  按 lockfile 的 sha512 校验，运行组件在清单提供时按
+  SHA-256 校验）。只指向你自己控制的仓库/服务器，仓库账号
+  被盗或拉取源被篡改时，拉到的代码会在你手机上以
+  M-Aigent 的权限运行。
 
 ## 架构
 
@@ -68,7 +102,8 @@ Android 宿主（android/，Kotlin，APK 约 1.3MB）
 `json_query` 等价 jq 路径查询；`script_run` 在 worker + vm 里跑
 JS（无 require/process/网络，60s / 64MB 上限），含
 TextEncoder/TextDecoder、atob/btoa、Buffer 只读子集与 crypto，
-并支持 readFiles/writeFiles + emit 文件窄通道；`sqlite_*`
+并支持 readFiles/writeFiles + emit 文件窄通道（注意：worker+vm
+只是防误操作隔离，不是安全沙箱，见「安全须知」）；`sqlite_*`
 读写拆分、参数化。`shell_exec` 被 SELinux 拦截时返回明确提示
 并指路注册工具。
 
@@ -85,6 +120,7 @@ Kotlin 原生壳，四页 **首页 / 能力 / 设置 / 终端**，全屏沉浸�
   （lockfile 闭包、sha512 校验）+ esbuild-wasm 构建前端
   （`scripts/android-build.mjs`，不用原生绑定），构建成功才
   原子切换，失败保留旧版。更新 = 首页点拉取构建，不用发新 APK。
+  拉取源即代码执行源，供应链风险见「安全须知」。
 - Magpie 为 Android 目标外部链接构建（无 TLS 段对齐问题），
   经 `/system/bin/linker64` 拉起。
 - **无障碍能力**：截屏 / 点击 / 滑动 / 输入 / 节点树 / 全局按键，
@@ -141,16 +177,21 @@ npm start
 | `MAIGENT_DATA_DIR` | 仓库下 `.data` | 会话 SQLite、内嵌 Magpie 数据 |
 | `MAIGENT_CAPABILITIES_CONFIG` | 未设置 | 可信宿主能力配置 JSON（skills / MCP） |
 | `MAIGENT_MODEL` | 未设置 | 默认模型（`provider/model`） |
-| `MAIGENT_BRIDGE_URL` / `_TOKEN` / `_TOKEN_FILE` | 未设置 | 自有桥宿主回环地址与凭据（只走 header） |
+| `MAIGENT_BRIDGE_URL` / `_TOKEN` / `_TOKEN_FILE` | 未设置 | 自有桥宿主回环地址与凭据（只走 header；**token 未设置时桥不鉴权，务必设置**，见「安全须知」） |
 
-服务默认只监听本机回环，请勿直接暴露公网；远程认证与多用户
+服务默认只监听本机回环且无登录认证，**请勿直接暴露公网**
+（改 `MAIGENT_HOST` 前先读「安全须知」）；远程认证与多用户
 部署尚未完成。同一数据目录只供单个运行实例。
 
 ## 版本与升级
 
-四段式，每段 10 进 1：小更新 +0.0.0.1，大改 +0.1，推送前先叠
-版本号；单一来源 `package.json` 的 `version`，关于页、健康检查、
-APK 版本跟随。git 安装在设置页一键更新；APK 端点拉取构建。
+三段式 `major.minor.patch`，每段 10 进 1：小更新 +0.0.1，
+大改 +0.1，推送前先叠版本号（旧四段式 0.2.7.0 起改为
+2.7.0，历史记录里的旧版本号不回改）。单一来源 `package.json`
+的 `version`，关于页、健康检查、APK 版本跟随；Android
+`versionCode` = major×100 + minor×10 + patch（2.7.0 → 270）。
+运行组件（Node/Magpie）版本独立，不随应用版本走。
+git 安装在设置页一键更新；APK 端点拉取构建。
 内嵌 Magpie 升级：更新 `scripts/magpie-source-lock.json` 后
 在关于页重建，或手动恢复源码跑 `npm run build:magpie`。
 
@@ -181,6 +222,8 @@ npm run test:e2e
 
 ## 许可证
 
-M-Aigent 本身的许可证尚未确定。内嵌 Magpie 为 MIT，
-见 `references/magpie/LICENSE` 与
-`references/magpie/THIRD_PARTY_NOTICES`。
+M-Aigent 本身采用 **Apache License 2.0**，全文见
+[LICENSE](LICENSE)；`package.json` 的 `license` 字段与之一致。
+内嵌 Magpie 为 MIT，见 `references/magpie/LICENSE` 与
+`references/magpie/THIRD_PARTY_NOTICES`，其余第三方组件
+（Node 运行时等）遵循各自许可证。

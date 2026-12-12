@@ -4901,3 +4901,29 @@ test('全屏预览/大图/弹窗：系统返回先关层不退网页，UI 关闭
     globalThis.fetch = originalFetch;
   }
 });
+
+test('助手多气泡：message_break 分条渲染，标记不显示，流式半截标记不闪现', async () => {
+  const { HistorySegments, StreamingText } = await import('../apps/web/src/pages/Chat');
+  await act(async () => {
+    render(
+      <div>
+        <HistorySegments
+          conversationId="c1"
+          segments={[
+            { type: 'text', text: '结论第一条。<message_break/>细节第二条。' } as any,
+          ]}
+        />
+        <StreamingText conversationId="c1" text={'流式第一条<message_break/>流式第二条<message_br'} />
+      </div>,
+    );
+  });
+  await waitFor(() =>
+    assert.equal(document.querySelectorAll('.assistant-bubble').length, 4),
+  );
+  const bubbles = [...document.querySelectorAll('.assistant-bubble')].map(
+    (node) => node.textContent,
+  );
+  assert.deepEqual(bubbles, ['结论第一条。', '细节第二条。', '流式第一条', '流式第二条']);
+  assert.doesNotMatch(document.body.textContent ?? '', /message_break|message_br/);
+  cleanup();
+});

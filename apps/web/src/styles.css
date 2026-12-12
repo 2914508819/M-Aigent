@@ -7832,3 +7832,33 @@ select {
   margin-top: 2px;
   overflow-wrap: anywhere;
 }
+
+/* 2.7.1: assistant output bubbles. Each <message_break/>-separated
+ * information block is its own bubble (mirroring the user bubble,
+ * tail on the avatar side), pushed one after another while streaming
+ * instead of one wall of text. Tool steps / approval cards stay
+ * outside the bubbles as process lines. */
+.assistant-bubble {
+  width: fit-content;
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text);
+  padding: 10px 14px;
+  border-radius: 5px 16px 16px 16px;
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+.assistant-bubble > *:last-child {
+  margin-bottom: 0;
+}
+.assistant-bubble .markdown-body > *:last-child,
+.assistant-bubble .streaming-plain:last-child {
+  margin-bottom: 0;
+}
+.streaming-text .assistant-bubble .markdown-body {
+  margin-bottom: 10px;
+}
+.streaming-text .assistant-bubble .markdown-body:last-child {
+  margin-bottom: 0;
+}

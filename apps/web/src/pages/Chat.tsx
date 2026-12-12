@@ -80,6 +80,11 @@ import {
   updateToolSettings,
 } from '../tools-runtime';
 import { splitStreamingBlocks } from '../stream-smoother';
+import {
+  hidePartialMessageBreak,
+  splitMessageBubbles,
+  stripMessageBreaks,
+} from '../message-bubbles';
 import { toolDisplayName } from '../tool-names';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
@@ -583,13 +588,14 @@ export function HistorySegments({
     if (segment.type === 'approval')
       nodes.push(<ApprovalHistoryLine key={`approval-${index}`} segment={segment} />);
     else if (includeText && segment.text.trim())
-      nodes.push(
-        <Suspense
-          key={`text-${index}`}
-          fallback={<p className="streaming-plain">{segment.text}</p>}
-        >
-          <MarkdownMessage text={segment.text} conversationId={conversationId} />
-        </Suspense>,
+      splitMessageBubbles(segment.text).forEach((bubble, bubbleIndex) =>
+        nodes.push(
+          <div className="assistant-bubble" key={`text-${index}-${bubbleIndex}`}>
+            <Suspense fallback={<p className="streaming-plain">{bubble}</p>}>
+              <MarkdownMessage text={bubble} conversationId={conversationId} />
+            </Suspense>
+          </div>,
+        ),
       );
   });
   flushTools('tools-end');
@@ -617,23 +623,33 @@ const StableStreamBlock = memo(function StableStreamBlock({
  * blocks with row-like line height so converting to the real code
  * block/table at completion does not jump. */
 export function StreamingText({ text, conversationId }: { text: string; conversationId: string }) {
-  const { stable, tail } = splitStreamingBlocks(text);
-  const tailClass = /^\s*(```|~~~)/.test(tail)
-    ? 'streaming-code'
-    : /^\s*\|/.test(tail)
-      ? 'streaming-table'
-      : 'streaming-plain';
+  // Multi-bubble output: each <message_break/>-separated block is its
+  // own bubble, appearing as the stream reaches it. A trailing partial
+  // marker is hidden so it never flashes before the split lands.
+  const bubbles = splitMessageBubbles(hidePartialMessageBreak(text));
   return (
     <div className="streaming-text" data-streaming="text">
-      {stable.map((block, index) => (
-        <StableStreamBlock key={index} text={block} conversationId={conversationId} />
-      ))}
-      {tail &&
-        (tailClass === 'streaming-plain' ? (
-          <p className={tailClass}>{tail}</p>
-        ) : (
-          <pre className={tailClass}>{tail}</pre>
-        ))}
+      {bubbles.map((bubble, bubbleIndex) => {
+        const { stable, tail } = splitStreamingBlocks(bubble);
+        const tailClass = /^\s*(```|~~~)/.test(tail)
+          ? 'streaming-code'
+          : /^\s*\|/.test(tail)
+            ? 'streaming-table'
+            : 'streaming-plain';
+        return (
+          <div className="assistant-bubble" key={bubbleIndex}>
+            {stable.map((block, index) => (
+              <StableStreamBlock key={index} text={block} conversationId={conversationId} />
+            ))}
+            {tail &&
+              (tailClass === 'streaming-plain' ? (
+                <p className={tailClass}>{tail}</p>
+              ) : (
+                <pre className={tailClass}>{tail}</pre>
+              ))}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1644,11 +1660,14 @@ export function ChatPage({
                       </p>
                     ) : message.role === 'assistant' ? (
                       !message.segments?.length &&
-                      message.text && (
-                        <Suspense fallback={<p className="streaming-plain">{message.text}</p>}>
-                          <MarkdownMessage text={message.text} conversationId={conversation.id} />
-                        </Suspense>
-                      )
+                      message.text &&
+                      splitMessageBubbles(message.text).map((bubble, bubbleIndex) => (
+                        <div className="assistant-bubble" key={bubbleIndex}>
+                          <Suspense fallback={<p className="streaming-plain">{bubble}</p>}>
+                            <MarkdownMessage text={bubble} conversationId={conversation.id} />
+                          </Suspense>
+                        </div>
+                      ))
                     ) : (
                       (isEditingAnchor && !regenViewOld
                         ? streaming?.editingText
@@ -1735,7 +1754,7 @@ export function ChatPage({
                                     重写
                                   </button>
                                 )}
-                              <CopyMessageButton text={message.text} label="复制回复" />
+                              <CopyMessageButton text={stripMessageBreaks(message.text)} label="复制回复" />
                               <MessageStatsPill message={message} estimateTokens={estimateTokens} />
                               {message.kind !== 'legacy' && conversation.storage === 'server' && (
                                 <>

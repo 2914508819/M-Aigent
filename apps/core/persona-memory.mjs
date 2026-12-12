@@ -16,7 +16,7 @@ import { AppError } from '../server/errors.mjs';
 // files and MEMORY.md start as comment-only templates so nothing is
 // injected twice. Existing user files are never overwritten; a global
 // file still holding the exact pre-default comment template, or the
-// previous bundled Chinese system default verbatim, is upgraded once,
+// previous bundled default verbatim, is upgraded once,
 // since it contains no user content.
 
 export const PERSONA_FILE_MAX_BYTES = 128 * 1024;
@@ -64,11 +64,17 @@ function loadDefault(kind) {
 }
 export const DEFAULT_PERSONA_CONTENT = { system: loadDefault('system'), soul: loadDefault('soul') };
 
-// SHA-256 of the previous bundled Chinese system default (0.1.9.1),
-// kept so untouched installs upgrade to the English default while any
-// user-edited SYSTEM.md is preserved.
+// SHA-256 of previous bundled defaults, kept so untouched installs
+// upgrade to the current default while any user-edited file is
+// preserved: the pre-English Chinese system default (0.1.9.1) and
+// the 2.7.0 system/persona defaults (2.7.1 added the detail-first
+// answering style and multi-bubble output to both).
 const LEGACY_DEFAULT_SHA256 = {
-  system: '3d669f220356351956d8b62a5bae85035b4d49353b5f01ffacc0dc6f22f614fa',
+  system: [
+    '3d669f220356351956d8b62a5bae85035b4d49353b5f01ffacc0dc6f22f614fa',
+    '666154a5e559ade579fd1fadcfbae0fb15180e401744235363803ded0cbaf20c',
+  ],
+  soul: ['dd6524a9140784d069653c185a974d059d2c058d6593e720cc28183a83094977'],
 };
 
 const seedContent = (scope, kind) =>
@@ -128,10 +134,10 @@ export class PersonaMemoryStore {
           const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
           try {
             const existing = await handle.readFile({ encoding: 'utf8' });
-            const legacyHash = LEGACY_DEFAULT_SHA256[kind];
-            const isLegacyDefault =
-              legacyHash &&
-              createHash('sha256').update(existing, 'utf8').digest('hex') === legacyHash;
+            const legacyHashes = LEGACY_DEFAULT_SHA256[kind] ?? [];
+            const isLegacyDefault = legacyHashes.includes(
+              createHash('sha256').update(existing, 'utf8').digest('hex'),
+            );
             if (existing === TEMPLATES[kind] || isLegacyDefault)
               await writeFile(file, DEFAULT_PERSONA_CONTENT[kind], { mode: 0o600 });
           } finally {

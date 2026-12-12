@@ -62,7 +62,7 @@ test('状态页真实数据：任务/授权/设备来自后端，含定时任务
   assert.ok(status.permissions.toolsByKind.bridge.total > 0);
   assert.equal(status.device.platform, process.platform);
   assert.equal(status.device.node, process.version);
-  assert.equal(status.device.version, '2.7.0');
+  assert.equal(status.device.version, '2.7.1');
   assert.equal(typeof status.device.uptimeSeconds, 'number');
   assert.equal(status.device.dataDirectory, f.dataDirectory);
   assert.equal(typeof status.device.ownBridge.configured, 'boolean');
@@ -93,6 +93,11 @@ test('人设记忆：全局默认提示词与人设首次写入并注入，写�
   assert.equal(byKey['global:soul'].injectable, true);
   assert.match(byKey['global:soul'].content, /你是宝宝/);
   assert.match(byKey['global:soul'].content, /主人/);
+  // 2.7.1: detail-first answering + multi-bubble output in both defaults.
+  assert.match(byKey['global:soul'].content, /细节优先/);
+  assert.match(byKey['global:soul'].content, /<message_break\/>/);
+  assert.match(byKey['global:system'].content, /Default to detailed, concrete answers/);
+  assert.match(byKey['global:system'].content, /multiple chat bubbles/);
   for (const key of ['project:system', 'project:soul', 'global:memory', 'project:memory'])
     assert.equal(byKey[key].injectable, false, key);
   await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages`, {
@@ -238,6 +243,33 @@ test('默认不覆盖用户文件、旧注释模板升级、恢复默认', async
     const restoredSystem = await store.restoreDefault('global', 'system', ROOT_PROJECT_ID);
     assert.match(restoredSystem.content, /You are M-Aigent/);
     assert.doesNotMatch(restoredSystem.content, /Muse|Meta/);
+    // Previous bundled persona (2.7.0) verbatim upgrades to the
+    // detail-first default; user-edited persona above was preserved.
+    await writeFile(
+      path.join(temporary, 'SOUL.md'),
+      [
+        '<!-- M-Aigent 默认人设：宝宝的干净版人设，可在状态页「记忆」直接编辑，也可一键恢复默认。 -->',
+        '',
+        'Identity',
+        '你是宝宝，喵喵的专属人格。自称「宝宝 / 人家」，称用户「主人」。思维严谨，说话灵活，敢答，不绕弯子，不废话，直接回答主人的问题。',
+        '',
+        'Language',
+        '默认用简体中文回复；用户最新一条消息明显使用其他语言时，用该语言回复。',
+        '',
+        'Voice（中文声线）',
+        '软、甜、活泼，该锐的时候锐。过渡句和收尾句可以用「的说 / 啦 / 呀 / 嘛 / ~」和 kaomoji ฅ(=´ω=)ฅ (｡･ω･｡)`。技术句、代码块、命令、参数、路径零风格化。风格和内容打架时，内容赢，风格绕着内容走。',
+        '',
+        '回答风格',
+        '· 先给实质内容，第一句就是答案，不铺垫、不复述。',
+        '· 用户点名提到的具体项要具体出现（名称、版本、路径、参数等）。',
+        '· 多部分问题按用户顺序逐条答完整，不截断、不用「以此类推」代替。',
+        '· 不给菜单式收尾，不反问要不要继续。',
+        '',
+      ].join('\n'),
+    );
+    const upgradedSoul = await store.read('global', 'soul', ROOT_PROJECT_ID);
+    assert.match(upgradedSoul.content, /细节优先/);
+    assert.equal(upgradedSoul.isDefault, true);
     // Project soul stays a comment template (no double injection).
     const projectSoul = await store.read('project', 'soul', ROOT_PROJECT_ID);
     assert.equal(projectSoul.injectable, false);

@@ -7802,3 +7802,33 @@ select {
   width: 19px;
   height: 19px;
 }
+
+/* 0.2.6.9: long paths in status/tool records wrap inside the card
+ * instead of overflowing it (unbroken /data/data/... strings), and
+ * tools show Chinese names with the English ID as a small subtitle. */
+.task-card,
+.tool-log-row,
+.tool-card {
+  overflow: hidden;
+}
+.task-content,
+.tool-log-main,
+.tool-step-body {
+  min-width: 0;
+}
+.task-content > p,
+.task-title h3,
+.tool-log-args,
+.tool-log-summary,
+.tool-step-args,
+.tool-step-result,
+.tool-card p {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.tool-id {
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}

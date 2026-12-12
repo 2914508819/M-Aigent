@@ -426,8 +426,15 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_ui_dump',
-    description: '获取当前页面结构（自有桥）。坐标必须来自最近一次观察，动作后重新观察验证。',
-    inputSchema: noArgs,
+    description:
+      '获取当前页面结构（自有桥）。零面积/不可见节点已过滤，可见可交互控件优先，' +
+      '统计在 traversedNodes/outputNodes/droppedZeroArea。可用 query 按文本/描述/id/类名定向查找，' +
+      'maxNodes 调输出上限（默认 400）。坐标必须来自最近一次观察，动作后重新观察验证。',
+    inputSchema: {
+      type: 'object',
+      properties: { query: str(200), maxNodes: int(1, 2000) },
+      additionalProperties: false,
+    },
   },
   { tool: 'host_screenshot', description: '截取当前屏幕（自有桥，无障碍截屏 Android 11+；value.image 为 JPEG base64）。未开无障碍返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页开启。', inputSchema: noArgs },
   {

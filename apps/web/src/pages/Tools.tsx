@@ -32,6 +32,7 @@ import {
   type OwnBridgeStatus,
   type ToolLogEntry,
 } from '../tools-runtime';
+import { toolDisplayName } from '../tool-names';
 
 type ToolTab = 'builtin' | 'bridge' | 'mcp' | 'skill' | 'logs';
 const tabs = [
@@ -224,7 +225,8 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
           </span>
           <Badge tone={RISK_TONE[tool.risk]}>{RISK_LABEL[tool.risk]}</Badge>
         </div>
-        <h3 className="monospace">{tool.name}</h3>
+        <h3 title={tool.name}>{toolDisplayName(tool.name)}</h3>
+        <p className="tool-id monospace">{tool.name}</p>
         {hints && <p>{tool.description || '后端未提供说明。'}</p>}
         <div className="tool-detail">
           <ShieldCheck size={12} />
@@ -339,7 +341,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
                 {(logs ?? []).map((log) => (
                   <article className="tool-log-row" key={log.id}>
                     <div className="tool-log-main">
-                      <span className="tool-log-name monospace">{log.tool}</span>
+                      <span className="tool-log-name" title={log.tool}>{toolDisplayName(log.tool)}</span>
                       <Badge
                         tone={
                           log.status === 'succeeded'
@@ -506,8 +508,8 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
       </div>
       {detail && (
         <Modal
-          title={detail.name}
-          subtitle={`${tabNames[detail.kind]} · ${RISK_LABEL[detail.risk]} · ${detail.enabled ? '已启用' : '已停用'}`}
+          title={toolDisplayName(detail.name)}
+          subtitle={`${detail.name} · ${tabNames[detail.kind]} · ${RISK_LABEL[detail.risk]} · ${detail.enabled ? '已启用' : '已停用'}`}
           onClose={() => setDetailKey(null)}
         >
           <p className="detail-text">{detail.description || '后端未提供说明。'}</p>

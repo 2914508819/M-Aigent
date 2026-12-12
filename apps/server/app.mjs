@@ -583,6 +583,17 @@ export async function createApp(options = {}) {
   // arrive after its final drain auto-run as a follow-up turn in the
   // same stream, so an append is never lost or duplicated.
   const activeRuns = new Map();
+  // Generation lifecycle log (ids + reason only, never content or
+  // credentials): why a run ended must be answerable after the fact
+  // instead of a bare 已停止生成. Ring of the last 100 events, also
+  // mirrored to stdout so the host boot log carries it.
+  const generationLog = [];
+  const logGeneration = (event) => {
+    const entry = { at: new Date().toISOString(), ...event };
+    generationLog.push(entry);
+    if (generationLog.length > 100) generationLog.splice(0, generationLog.length - 100);
+    console.log(`[generation] ${JSON.stringify(entry)}`);
+  };
   const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
   // Scheduled tasks: each run opens a fresh conversation in the task's
@@ -926,17 +937,47 @@ export async function createApp(options = {}) {
     });
     let partial = '';
     let finished = false;
+    // Disconnect is NOT a stop signal (0.2.6.9): leaving the
+    // workbench, switching pages or a dropped SSE connection used to
+    // abort the run and surface as 已停止生成 mid-task. The run now
+    // continues server-side and persists its reply; only the
+    // explicit stop endpoint (user pressed 暂停) aborts it.
+    let clientConnected = true;
+    let stopReason = null;
     const heartbeat = setInterval(() => sendEvent('heartbeat', {}), 5_000);
     response.on('close', () => {
-      if (!finished) controller.abort();
+      if (!finished && clientConnected) {
+        clientConnected = false;
+        logGeneration({
+          event: 'client_disconnected',
+          generationId,
+          conversationId,
+          note: '生成继续在服务端运行，不取消',
+        });
+      }
     });
     const startedAt = Date.now();
     let firstDeltaAt = null;
     const markFirstDelta = () => {
       if (firstDeltaAt === null) firstDeltaAt = Date.now();
     };
-    const run = { queue: [], pending: 0, accepting: true, sendEvent };
+    const run = {
+      queue: [],
+      pending: 0,
+      accepting: true,
+      sendEvent,
+      generationId,
+      startedAt: new Date(startedAt).toISOString(),
+      stop: (reason = 'user_stop') => {
+        if (finished || controller.signal.aborted) return false;
+        stopReason = reason;
+        logGeneration({ event: 'stop_requested', generationId, conversationId, reason });
+        controller.abort();
+        return true;
+      },
+    };
     activeRuns.set(conversationId, run);
+    logGeneration({ event: 'started', generationId, conversationId, model: model ?? null });
     const appendModelMessages = async (items) => {
       const { conversation } = await chatStore.getConversation(conversationId);
       const wanted = new Map(items.map((item, index) => [item.id, index]));
@@ -1070,9 +1111,32 @@ export async function createApp(options = {}) {
         appendedTurns: replies.length - 1,
         ...(doneExtras ? doneExtras() : {}),
       });
+      logGeneration({
+        event: 'completed',
+        generationId,
+        conversationId,
+        durationMs: Date.now() - startedAt,
+        toolSteps: replies.reduce((total, entry) => total + entry.reply.toolSteps, 0),
+        appendedTurns: replies.length - 1,
+        clientConnected,
+      });
     } catch (error) {
       finished = true;
       const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
+      const terminationReason = stopped
+        ? (stopReason ?? 'stopped')
+        : typeof error?.code === 'string'
+          ? error.code
+          : 'MODEL_CALL_FAILED';
+      logGeneration({
+        event: stopped ? 'stopped' : 'failed',
+        generationId,
+        conversationId,
+        reason: terminationReason,
+        durationMs: Date.now() - startedAt,
+        toolSteps: error?.toolSteps ?? 0,
+        clientConnected,
+      });
       const generated =
         typeof error?.partialContent === 'string' && error.partialContent
           ? error.partialContent
@@ -1095,7 +1159,13 @@ export async function createApp(options = {}) {
       try {
         const result = await persist({
           text: keepPartial
-            ? `${generated}\n\n[${stopped ? '已停止生成' : `生成中断：${modelError.message}`}]`
+            ? `${generated}\n\n[${
+                stopped
+                  ? stopReason === 'user_stop'
+                    ? '已停止生成（你点了暂停）'
+                    : `已停止生成（${terminationReason}）`
+                  : `生成中断：${modelError.message}`
+              }]`
             : `模型调用失败（${modelError.code}）：${modelError.message}`,
           status: keepPartial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
@@ -1108,6 +1178,7 @@ export async function createApp(options = {}) {
           replayed,
           modelError,
           stopped,
+          terminationReason,
           durationMs: Date.now() - startedAt,
           ttftMs: firstDeltaAt === null ? null : firstDeltaAt - startedAt,
           toolSteps: error?.toolSteps ?? 0,
@@ -1318,6 +1389,7 @@ export async function createApp(options = {}) {
           sendJson(response, 200, {
             tasks: {
               active: [...activeGenerations.values()],
+              generationLog: generationLog.slice(-30).reverse(),
               logs: await capabilities.listToolLogs(50),
               scheduled: scheduler ? scheduler.list().tasks : [],
               scheduledRuns: scheduler ? scheduler.list().runs : [],
@@ -1895,6 +1967,29 @@ export async function createApp(options = {}) {
             200,
             await chatStore.selectAssistantVersion(id, messageId, payload.index),
           );
+        } else if (/^\/api\/conversations\/[^/]+\/generation$/.test(pathname)) {
+          // Is a generation still running server-side for this
+          // conversation? Lets a reconnected client resume watching
+          // instead of assuming the reply died with its connection.
+          allowMethod(request, response, ['GET']);
+          const id = pathname.split('/')[3];
+          const run = activeRuns.get(id);
+          sendJson(response, 200, {
+            active: Boolean(run?.accepting),
+            generationId: run?.generationId ?? null,
+            startedAt: run?.startedAt ?? null,
+            queuedAppends: run?.queue.length ?? 0,
+          });
+        } else if (/^\/api\/conversations\/[^/]+\/generation\/stop$/.test(pathname)) {
+          // The ONLY client-driven cancellation: user pressed 暂停.
+          // Plain disconnects no longer abort (see streamModelReply).
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const id = pathname.split('/')[3];
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, [], '停止生成请求');
+          const run = activeRuns.get(id);
+          sendJson(response, 200, { stopped: run ? run.stop('user_stop') : false });
         } else if (/^\/api\/conversations\/[^/]+\/messages\/append$/.test(pathname)) {
           // Mid-generation append (纠偏): saved immediately (idempotent
           // by message id), queued into the live run. The agent loop

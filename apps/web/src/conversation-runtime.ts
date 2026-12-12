@@ -205,6 +205,19 @@ export async function appendDuringGeneration(conversationId: string, input: Mess
   return { conversation: conversationResult(result), queued: result.queued, note: result.note };
 }
 
+/** Explicit user stop — the only client-driven cancellation.
+ * Disconnecting the SSE stream no longer aborts server-side. */
+export async function stopGeneration(conversationId: string) {
+  return post<{ stopped: boolean }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/generation/stop`,
+    {},
+  );
+}
+export async function generationStatus(conversationId: string) {
+  return request<{ active: boolean; startedAt: string | null; queuedAppends: number }>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/generation`,
+  );
+}
 export async function appendMessage(
   conversationId: string,
   input: MessageInput,

@@ -2,7 +2,10 @@
 // stream state (pending approvals, running tool steps, reasoning/text
 // deltas, outbox), never invented. Priority: waiting on the user
 // (approval) > a tool actually running > thinking / replying > idle.
+// The bar shows ONLY this status (0.2.6.9): label + concrete detail
+// (Chinese tool name + English ID, argument summary, step position).
 import type { StreamingState } from './useConversations';
+import { toolDisplayName } from './tool-names.ts';
 
 export type AiStatusKind = 'idle' | 'thinking' | 'replying' | 'approval' | 'tool';
 
@@ -10,7 +13,7 @@ export interface AiStatus {
   kind: AiStatusKind;
   /** Short verb phrase, e.g. 思考问题 / 申请权限 / 编写文件. */
   label: string;
-  /** Optional concrete detail: tool name, path summary, subagent. */
+  /** Concrete detail: 中文工具名（英文ID）· 参数 · 第 x/y 步. */
   detail?: string;
 }
 
@@ -32,11 +35,26 @@ const TOOL_VERBS: Record<string, string> = {
   memory_append: '写入记忆',
   memory_read: '读取记忆',
   memory_search: '搜索记忆',
+  skill: '加载技能',
   skill_resource_read: '读取技能',
   subagent_spawn: '派子代理干活',
   subagent_send: '指挥子代理',
   subagent_list: '查看子代理',
   subagent_close: '关闭子代理',
+  host_ui_dump: '看手机界面',
+  host_screenshot: '截屏',
+  host_click: '点手机屏幕',
+  host_type: '在手机输入',
+  host_key: '按手机按键',
+  host_swipe: '滑手机屏幕',
+  host_launch: '打开应用',
+  host_device: '读设备信息',
+  host_apps: '列应用',
+  host_clipboard_read: '读剪贴板',
+  host_clipboard_write: '写剪贴板',
+  host_notify: '发通知',
+  host_ask: '向你提问',
+  host_location: '读位置',
 };
 
 function toolVerb(name: string): string {
@@ -47,39 +65,89 @@ function toolVerb(name: string): string {
   return '执行工具';
 }
 
+/** 中文名（英文ID）when they differ, else just the name. */
+function toolLabel(name: string): string {
+  const display = toolDisplayName(name);
+  return display === name ? name : `${display}（${name}）`;
+}
+
+function joinDetail(parts: Array<string | undefined | false>): string | undefined {
+  const kept = parts.filter((part): part is string => Boolean(part));
+  return kept.length ? kept.join(' · ') : undefined;
+}
+
 export function deriveAiStatus(
   sending: boolean,
   streaming: StreamingState | undefined,
 ): AiStatus {
+  const steps = streaming?.toolSteps ?? [];
+  const settled = steps.filter((step) =>
+    ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status),
+  ).length;
+  const stepPosition = (callId: string) => {
+    const index = steps.findIndex((step) => step.callId === callId);
+    return index >= 0 ? `第 ${index + 1}/${steps.length} 步` : undefined;
+  };
   const approvals = streaming?.approvals ?? [];
   const pending = approvals.find((item) => !item.decision);
   if (pending)
     return {
       kind: 'approval',
       label: '申请权限',
-      detail: pending.subagent
-        ? `子代理「${pending.subagent}」· ${pending.name}`
-        : pending.name,
+      detail: joinDetail([
+        pending.subagent ? `子代理「${pending.subagent}」` : undefined,
+        toolLabel(pending.name),
+        pending.approvalPrompt || pending.summary || undefined,
+        stepPosition(pending.callId),
+      ]),
     };
-  const steps = streaming?.toolSteps ?? [];
   const awaiting = steps.find((step) => step.status === 'awaiting_approval');
-  if (awaiting) return { kind: 'approval', label: '申请权限', detail: awaiting.name };
+  if (awaiting)
+    return {
+      kind: 'approval',
+      label: '申请权限',
+      detail: joinDetail([
+        toolLabel(awaiting.name),
+        awaiting.argumentsSummary || undefined,
+        stepPosition(awaiting.callId),
+      ]),
+    };
   const running = [...steps].reverse().find((step) => step.status === 'running');
-  if (running) {
-    const verb = toolVerb(running.name);
-    const detail =
-      verb === '执行工具'
-        ? running.name
-        : running.argumentsSummary
-          ? `${running.name} · ${running.argumentsSummary}`
-          : running.name;
-    return { kind: 'tool', label: verb, detail };
-  }
+  if (running)
+    return {
+      kind: 'tool',
+      label: toolVerb(running.name),
+      detail: joinDetail([
+        toolLabel(running.name),
+        running.argumentsSummary || undefined,
+        stepPosition(running.callId),
+        settled > 0 ? `已完成 ${settled} 步` : undefined,
+      ]),
+    };
   if (!sending) return { kind: 'idle', label: '空闲' };
   // Text already flowing and it is the latest timeline item: replying.
   // Reasoning deltas (or nothing yet, or between tool rounds): thinking.
   const timeline = streaming?.timeline ?? [];
   const last = timeline[timeline.length - 1];
-  if (streaming?.text && last?.kind === 'text') return { kind: 'replying', label: '正在回复' };
-  return { kind: 'thinking', label: '思考问题' };
+  if (streaming?.text && last?.kind === 'text')
+    return {
+      kind: 'replying',
+      label: '正在回复',
+      detail: joinDetail([
+        `已输出 ${streaming.text.length} 字`,
+        steps.length ? `工具 ${settled}/${steps.length} 步` : undefined,
+      ]),
+    };
+  return {
+    kind: 'thinking',
+    label: '思考问题',
+    detail: joinDetail([
+      steps.length
+        ? `工具 ${settled}/${steps.length} 步，等待下一轮`
+        : streaming?.reasoning
+          ? '推理中'
+          : '等待模型响应',
+      streaming?.reasoning ? `推理 ${streaming.reasoning.length} 字` : undefined,
+    ]),
+  };
 }

@@ -80,6 +80,7 @@ import {
   updateToolSettings,
 } from '../tools-runtime';
 import { splitStreamingBlocks } from '../stream-smoother';
+import { toolDisplayName } from '../tool-names';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
@@ -351,7 +352,7 @@ export function ToolStepsDetails({
               </span>
               <span className="tool-step-body">
                 <span className="tool-step-head">
-                  <span className="tool-step-name monospace">{step.name}</span>
+                  <span className="tool-step-name" title={step.name}>{toolDisplayName(step.name)}</span>
                   {step.risk && <Badge tone={RISK_TONE[step.risk]}>{RISK_LABEL[step.risk]}</Badge>}
                   <span className="tool-step-status">
                     {TOOL_STEP_STATUS_LABEL[step.status] ?? step.status}
@@ -423,7 +424,7 @@ export function ApprovalCard({
         )}
         <strong>
           {done ? '权限申请 ' : '请求执行工具 '}
-          <span className="monospace">{approval.name}</span>
+          <span title={approval.name}>{toolDisplayName(approval.name)}</span>
         </strong>
         {approval.subagent && <Badge tone="purple">子代理「{approval.subagent}」</Badge>}
         {done ? (
@@ -527,7 +528,7 @@ function ApprovalHistoryLine({
           <ShieldCheck size={13} aria-hidden="true" />
         )}
         <span>
-          权限申请 <span className="monospace">{segment.name}</span>
+          权限申请 <span title={segment.name}>{toolDisplayName(segment.name)}</span>
           {segment.subagent ? ` · 子代理「${segment.subagent}」` : ''}
         </span>
         <ApprovalStatusBadge decision={segment.decision} />
@@ -684,6 +685,7 @@ export function ChatPage({
     reasoningEffort?: ReasoningEffort,
   ) => Promise<boolean>;
   // Mid-generation append (纠偏) while the AI is working.
+  // 'ended' = generation finished first; caller sends normally.
   appendMessage?: (
     conversation: Conversation,
     text: string,
@@ -691,7 +693,7 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
-  ) => Promise<boolean>;
+  ) => Promise<boolean | 'ended'>;
   retryMessage: (id: string) => void;
   regenerateMessage?: (
     messageId: string,
@@ -1159,7 +1161,23 @@ export function ChatPage({
           permissionMode,
           reasoningEffort,
         );
-        if (ok) {
+        if (ok === 'ended') {
+          // Append raced the finish line: send as the next message.
+          const sent = await sendMessage(
+            project,
+            conversation,
+            appendText,
+            appendFiles.map((item) => item.ref),
+            selectedModel || undefined,
+            permissionMode,
+            reasoningEffort,
+          );
+          if (sent) {
+            setDraft('');
+            setAttachments([]);
+            textarea.current?.focus();
+          }
+        } else if (ok) {
           setAppendedNotes((notes) => [...notes, appendText || '附件']);
           setDraft('');
           setAttachments([]);

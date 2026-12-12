@@ -19,6 +19,7 @@ import {
   buildLegacyImport,
   createConversation,
   deleteConversation as deleteConversationRequest,
+  generationStatus,
   getConversation,
   importConversations,
   isMessageAttachment,
@@ -30,6 +31,7 @@ import {
   regenerateMessageStream,
   renameConversation as renameConversationRequest,
   selectMessageVersion as selectMessageVersionRequest,
+  stopGeneration,
   type ApprovalRequestEvent,
   type LegacyArchive,
   type PendingMessage,
@@ -776,6 +778,31 @@ export function useConversations({
               'MESSAGE_CONFLICT',
             );
           apply([observed]);
+          // The message landed but its reply may still be generating
+          // server-side (this client disconnected / reloaded mid-run;
+          // disconnect no longer cancels). Poll until the reply is
+          // persisted or the run ends, instead of showing a dead end.
+          const answered = (conv: typeof observed) => {
+            const index = conv.messages.findIndex((message) => message.id === pending.id);
+            return (
+              index >= 0 &&
+              conv.messages.slice(index + 1).some((message) => message.role === 'assistant')
+            );
+          };
+          if (!answered(observed)) {
+            for (;;) {
+              if (controller.signal.aborted) break;
+              const status = await generationStatus(pending.conversationId).catch(() => null);
+              if (!status?.active) {
+                apply([await getConversation(pending.conversationId)]);
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+              const latest = await getConversation(pending.conversationId);
+              apply([latest]);
+              if (answered(latest)) break;
+            }
+          }
           return;
         }
         const stream = streamHandlers(pending.conversationId, controller.signal);
@@ -853,7 +880,13 @@ export function useConversations({
       } finally {
         inflight.current.delete(pending.id);
         streamControllers.current.delete(pending.id);
-        if (alive.current)
+        // A follow-up send may already own the streaming slot for
+        // this conversation (append-after-finish fallback); only
+        // clear it when no other run is registered.
+        const stillRunning = [...streamControllers.current.values()].some(
+          (entry) => entry.conversationId === pending.conversationId,
+        );
+        if (alive.current && !stillRunning)
           setStreaming((current) => {
             const next = { ...current };
             delete next[pending.conversationId];
@@ -928,6 +961,9 @@ export function useConversations({
   );
 
   const stopStreaming = useCallback((conversationId: string) => {
+    // Explicit stop endpoint first: disconnect alone no longer
+    // cancels server-side, so aborting the fetch is not enough.
+    void stopGeneration(conversationId).catch(() => {});
     for (const entry of streamControllers.current.values())
       if (entry.conversationId === conversationId) entry.controller.abort();
   }, []);
@@ -1005,9 +1041,15 @@ export function useConversations({
         context.current.notify(result.note ?? '已追加：模型会在下一轮看到你的纠偏。');
         return true;
       } catch (failure) {
-        if (failure instanceof ApiError && failure.code === 'NO_ACTIVE_GENERATION')
-          context.current.notify('生成刚结束，追加未发送，内容还在输入框里，点发送即可。');
-        else context.current.notify(`追加失败，内容还在输入框里：${(failure as Error).message}`);
+        if (failure instanceof ApiError && failure.code === 'NO_ACTIVE_GENERATION') {
+          // Generation ended between the UI state and this request:
+          // nothing was saved server-side. Signal the caller to send
+          // it as a normal next message instead of stranding the
+          // draft (the reported 追加异常).
+          context.current.notify('生成刚结束，追加已自动转为下一条发送。');
+          return 'ended' as const;
+        }
+        context.current.notify(`追加失败，内容还在输入框里：${(failure as Error).message}`);
         return false;
       }
     },

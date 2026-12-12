@@ -252,3 +252,79 @@ test('文件预览类型：代码/HTML 按纯文本，穿越与可执行类型�
   const code = await store.save('conv-1', 'tool.js', Buffer.from('console.log(1)'));
   assert.match(code.mime, /text\/plain/);
 });
+
+test('生成中断：客户端断连不取消，显式停止才取消且记原因', async (t) => {
+  let release;
+  let gate = new Promise((resolve) => (release = resolve));
+  const f = await fixture(
+    t,
+    gateway(
+      async () => ({ model: 'fake/m', content: '好' }),
+      async ({ messages }, { onDelta, signal }) => {
+        onDelta('开始');
+        await Promise.race([
+          gate,
+          new Promise((resolve) => signal?.addEventListener('abort', resolve, { once: true })),
+        ]);
+        if (signal?.aborted) {
+          const error = new Error('已停止生成。');
+          error.code = 'MODEL_STREAM_STOPPED';
+          throw error;
+        }
+        const text = lastUser(messages).includes('断连') ? '断连后仍完成' : '第二轮完成';
+        onDelta(text);
+        return { model: 'fake/m', content: text };
+      },
+    ),
+  );
+  // 1) Disconnect mid-generation: run continues and persists.
+  const controller = new AbortController();
+  const streamPromise = fetch(
+    `${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'm-disc-1', text: '断连测试', toolsEnabled: false }),
+      signal: controller.signal,
+    },
+  ).catch(() => null);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const status1 = await (
+    await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/generation`)
+  ).json();
+  assert.equal(status1.active, true);
+  controller.abort();
+  await streamPromise;
+  release();
+  await waitFor(async () => {
+    const { conversation } = await (
+      await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}`)
+    ).json();
+    return conversation.messages.some(
+      (message) => message.role === 'assistant' && message.text.includes('断连后仍完成'),
+    );
+  });
+  // 2) Explicit stop: aborts and the reason is recorded.
+  gate = new Promise((resolve) => (release = resolve));
+  const stream2 = fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-disc-2', text: '停止测试', toolsEnabled: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const stop = await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/generation/stop`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  assert.equal((await stop.json()).stopped, true);
+  const body2 = await (await stream2).text();
+  assert.match(body2, /terminationReason/);
+  assert.match(body2, /user_stop/);
+  const status = await (await fetch(`${f.url}/api/status`)).json();
+  const events = status.tasks.generationLog.map((entry) => entry.event);
+  assert.ok(events.includes('client_disconnected'), `应记断连：${events}`);
+  assert.ok(events.includes('completed'));
+  assert.ok(events.includes('stopped'));
+  release();
+});

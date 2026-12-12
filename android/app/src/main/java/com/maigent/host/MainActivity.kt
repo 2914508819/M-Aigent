@@ -73,6 +73,13 @@ class MainActivity : Activity() {
     // Overlay layers push their own entries after load and are
     // unaffected.
     private var clearWebHistoryOnLoad = false
+    // Workbench page state: once loaded, back -> host shell -> 进入工作台
+    // must restore the same page (scroll, conversation, live stream),
+    // not reload the root. Reloading also severed the SSE stream,
+    // which used to cancel generation server-side. Only a failed
+    // main-frame load (or a service restart changing the URL) reloads.
+    private var webLoadedUrl: String? = null
+    private var webLoadFailed = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val io = Executors.newCachedThreadPool()
     private val handler = Handler(Looper.getMainLooper())
@@ -373,7 +380,12 @@ class MainActivity : Activity() {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         statusCard.addView(statusRow)
 
-        startButton = primaryButton("▶  启动 M-Aigent") { if (healthy) openWeb() else startServiceManually() }
+        startButton = primaryButton("▶  启动 M-Aigent") {
+            // Desired-but-cache-stale must not re-run start (which
+            // looked like 进入工作台 doing nothing): openWeb re-probes.
+            if (healthy || Prefs.serviceDesired(this)) openWeb()
+            else startServiceManually()
+        }
         startButton.textSize = 16f
         statusCard.addView(startButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(56),
@@ -1416,6 +1428,10 @@ class MainActivity : Activity() {
         }
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (url != null) {
+                    webLoadedUrl = url
+                    webLoadFailed = false
+                }
                 if (clearWebHistoryOnLoad) {
                     clearWebHistoryOnLoad = false
                     view?.clearHistory()
@@ -1427,6 +1443,7 @@ class MainActivity : Activity() {
             ) {
                 if (request?.isForMainFrame == true) {
                     healthy = false
+                    webLoadFailed = true
                     closeWeb()
                     toast("对话页加载失败，服务可能已停止")
                 }
@@ -1547,13 +1564,45 @@ class MainActivity : Activity() {
 
     private fun openWeb() {
         if (!healthy) {
-            toast("服务还没起来，先启动服务")
+            // `healthy` is a 3s poll cache and can be stale right after
+            // returning to the shell (acceptance: tap 进入工作台 did
+            // nothing). Re-probe once before refusing.
+            io.execute {
+                val now = ServiceProbe.isHealthy(Prefs.serviceUrl(this))
+                healthy = now
+                runOnUiThread {
+                    refreshHome()
+                    if (now) showWeb() else startServiceManually()
+                }
+            }
             return
         }
+        showWeb()
+    }
+
+    private fun showWeb() {
         shell.visibility = View.GONE
         webContainer.visibility = View.VISIBLE
-        clearWebHistoryOnLoad = true
-        webView.loadUrl(Prefs.serviceUrl(this))
+        val url = Prefs.serviceUrl(this)
+        val loaded = webLoadedUrl
+        // Restore, don't reload: same service URL and a page that
+        // finished loading means the workbench is still alive under
+        // the shell. Only first entry / failed load / URL change
+        // (service restarted on another port) loads afresh.
+        fun originOf(value: String?): String? = try {
+            val uri = Uri.parse(value)
+            if (uri.scheme == null || uri.host == null) null
+            else "${uri.scheme}://${uri.host}:${uri.port}"
+        } catch (_: Exception) {
+            null
+        }
+        val sameOrigin = originOf(loaded) != null && originOf(loaded) == originOf(url)
+        if (webLoadFailed || loaded == null || !sameOrigin) {
+            clearWebHistoryOnLoad = true
+            webView.loadUrl(url)
+        } else {
+            webView.onResume()
+        }
     }
 
     private fun closeWeb() {

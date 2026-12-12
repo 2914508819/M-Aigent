@@ -1223,11 +1223,10 @@ export function App() {
                 />
               </div>
             </header>
-            {/* Secondary chat bar: what the AI is doing right now
+            {/* Secondary chat bar: ONLY what the AI is doing right now
                 (thinking / asking permission / writing a file / running
-                a tool / replying / idle), derived from the live stream
-                state, with turn elapsed time; message count and the
-                branch action stay on the right. */}
+                a tool / replying / idle) with concrete detail and turn
+                elapsed time. No message count, no branch button. */}
             <div
               className="chat-subbar"
               aria-label="AI 当前状态"
@@ -1250,18 +1249,6 @@ export function App() {
                   {String(aiStatusElapsed % 60).padStart(2, '0')}
                 </span>
               )}
-              <span className="chat-subbar-meta">
-                {activeConversation.messages.length} 条消息
-              </span>
-              <button
-                type="button"
-                className="chat-subbar-branch"
-                aria-label="分支当前会话"
-                onClick={() => branchConversation(activeProject, activeConversation)}
-              >
-                <GitBranch size={12} aria-hidden="true" />
-                分支
-              </button>
             </div>
           </>
         )}

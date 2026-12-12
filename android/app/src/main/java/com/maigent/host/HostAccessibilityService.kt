@@ -166,14 +166,26 @@ class HostAccessibilityService : AccessibilityService() {
     }
 
     private fun findByText(node: AccessibilityNodeInfo, text: String): AccessibilityNodeInfo? {
-        val label = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
-            .joinToString(" ")
-        if (label.contains(text)) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            findByText(child, text)?.let { return it }
+        // WebView trees carry zero-area duplicates of real controls;
+        // prefer a visible match with area, fall back to any match.
+        var fallback: AccessibilityNodeInfo? = null
+        fun walk(current: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            val label = listOfNotNull(
+                current.text?.toString(), current.contentDescription?.toString(),
+            ).joinToString(" ")
+            if (label.contains(text)) {
+                val bounds = Rect()
+                current.getBoundsInScreen(bounds)
+                if (current.isVisibleToUser && !bounds.isEmpty) return current
+                if (fallback == null) fallback = current
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                walk(child)?.let { return it }
+            }
+            return null
         }
-        return null
+        return walk(node) ?: fallback
     }
 
     // ---------- text input ----------
@@ -235,42 +247,179 @@ class HostAccessibilityService : AccessibilityService() {
 
     // ---------- node tree dump ----------
 
-    fun dump(maxNodes: Int = 400, maxDepth: Int = 24): JSONObject? {
+    /**
+     * Node-tree dump that survives WebView pages: a chat page carries
+     * hundreds of zero-area / off-screen nodes, and counting them
+     * against the output cap used to truncate the tree before the
+     * real controls (input box, sidebar) ever appeared (0.2.6.8
+     * acceptance: 400 nodes, 378 zero-area, 0 editable).
+     *
+     * Rules now:
+     * - Traverse everything (bounded by depth + a hard traversal cap);
+     *   traversal and output are counted separately.
+     * - Only useful nodes consume the output cap: on-screen with real
+     *   area, or carrying text/desc/id, or clickable/editable/focused.
+     *   Zero-area/invisible leaves are dropped; a useless ancestor is
+     *   skipped and its useful descendants are promoted to the nearest
+     *   useful ancestor, so parent context survives without the junk.
+     * - Children are visited interactive-first (editable > focused >
+     *   clickable > labelled > rest), so if the cap still bites, what
+     *   survives is what an agent can act on.
+     * - [query] filters to nodes whose text/desc/id/class contains it
+     *   (plus their useful ancestors as context), for targeted lookup
+     *   instead of re-pulling the whole tree.
+     */
+    fun dump(
+        maxNodes: Int = 400,
+        maxDepth: Int = 32,
+        query: String? = null,
+    ): JSONObject? {
         val root = rootInActiveWindow ?: return null
-        var count = 0
-        fun nodeJson(node: AccessibilityNodeInfo, depth: Int): JSONObject {
-            count++
+        val cap = maxNodes.coerceIn(1, 2000)
+        val rootBounds = Rect()
+        root.getBoundsInScreen(rootBounds)
+        val metrics = resources.displayMetrics
+        val screen = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        var traversed = 0
+        var output = 0
+        var droppedZeroArea = 0
+        var droppedInvisible = 0
+        var truncated = false
+        val needle = query?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        fun boundsOf(node: AccessibilityNodeInfo): Rect {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            val obj = JSONObject()
-                .put("class", node.className?.toString()?.substringAfterLast('.') ?: "")
-                .put("package", node.packageName?.toString() ?: "")
-                .put("bounds", JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)))
-                .put("clickable", node.isClickable)
-                .put("editable", node.isEditable)
-                .put("focused", node.isFocused)
-                .put("enabled", node.isEnabled)
-                .put("visible", node.isVisibleToUser)
-            node.text?.toString()?.takeIf { it.isNotEmpty() }?.let { obj.put("text", it.take(300)) }
-            node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
-                ?.let { obj.put("desc", it.take(300)) }
-            node.viewIdResourceName?.let { obj.put("id", it) }
-            if (depth < maxDepth && count < maxNodes && node.childCount > 0) {
-                val children = JSONArray()
-                for (i in 0 until node.childCount) {
-                    if (count >= maxNodes) break
-                    val child = node.getChild(i) ?: continue
-                    children.put(nodeJson(child, depth + 1))
-                }
-                if (children.length() > 0) obj.put("children", children)
-            }
-            return obj
+            return bounds
         }
-        val tree = nodeJson(root, 0)
+        fun labelOf(node: AccessibilityNodeInfo): String = listOfNotNull(
+            node.text?.toString(),
+            node.contentDescription?.toString(),
+            node.viewIdResourceName,
+            node.className?.toString(),
+        ).joinToString(" ")
+        fun useful(node: AccessibilityNodeInfo, bounds: Rect): Boolean {
+            val onScreen = node.isVisibleToUser && bounds.width() > 0 &&
+                bounds.height() > 0 && Rect.intersects(bounds, screen)
+            if (onScreen) return true
+            if (node.isEditable || node.isFocused) return true
+            val labelled = !node.text.isNullOrEmpty() ||
+                !node.contentDescription.isNullOrEmpty() ||
+                node.viewIdResourceName != null
+            return labelled && node.isVisibleToUser
+        }
+        fun priority(node: AccessibilityNodeInfo): Int = when {
+            node.isEditable -> 0
+            node.isFocused -> 1
+            node.isClickable -> 2
+            !node.text.isNullOrEmpty() || !node.contentDescription.isNullOrEmpty() -> 3
+            else -> 4
+        }
+        fun matches(node: AccessibilityNodeInfo): Boolean =
+            needle == null || labelOf(node).lowercase().contains(needle)
+
+        // Returns the JSON for this node (with promoted descendants),
+        // or null when neither it nor any descendant is worth output.
+        fun nodeJson(node: AccessibilityNodeInfo, depth: Int, isRoot: Boolean): JSONObject? {
+            traversed++
+            if (traversed > 20000) {
+                truncated = true
+                return null
+            }
+            val bounds = boundsOf(node)
+            val zeroArea = bounds.width() <= 0 || bounds.height() <= 0
+            val isUseful = isRoot || useful(node, bounds)
+            if (!isUseful) {
+                if (zeroArea) droppedZeroArea++ else droppedInvisible++
+            }
+            val selfMatches = matches(node)
+            // Query mode: a non-matching useful node is only context
+            // for matching descendants, never output on its own.
+            val emitSelf = isUseful && (needle == null || selfMatches || isRoot)
+            var self: JSONObject? = null
+            if (emitSelf) {
+                if (output >= cap) {
+                    truncated = true
+                    return null
+                }
+                output++
+                self = JSONObject()
+                    .put("class", node.className?.toString()?.substringAfterLast('.') ?: "")
+                    .put("package", node.packageName?.toString() ?: "")
+                    .put(
+                        "bounds",
+                        JSONArray(listOf(bounds.left, bounds.top, bounds.right, bounds.bottom)),
+                    )
+                    .put("clickable", node.isClickable)
+                    .put("editable", node.isEditable)
+                    .put("focused", node.isFocused)
+                    .put("enabled", node.isEnabled)
+                    .put("visible", node.isVisibleToUser)
+                node.text?.toString()?.takeIf { it.isNotEmpty() }
+                    ?.let { self.put("text", it.take(300)) }
+                node.contentDescription?.toString()?.takeIf { it.isNotEmpty() }
+                    ?.let { self.put("desc", it.take(300)) }
+                node.viewIdResourceName?.let { self.put("id", it) }
+            }
+            val children = JSONArray()
+            if (depth < maxDepth && node.childCount > 0) {
+                val kids = (0 until node.childCount)
+                    .mapNotNull { node.getChild(it) }
+                    .sortedBy { priority(it) }
+                for (child in kids) {
+                    if (output >= cap) {
+                        truncated = true
+                        break
+                    }
+                    nodeJson(child, depth + 1, false)?.let { promoted ->
+                        if (promoted.optString("class") == "promoted") {
+                            val inner = promoted.optJSONArray("children")
+                            if (inner != null) for (i in 0 until inner.length())
+                                children.put(inner.getJSONObject(i))
+                        } else children.put(promoted)
+                    }
+                }
+            } else if (node.childCount > 0) {
+                truncated = true
+            }
+            if (self == null) {
+                // Promote: one child replaces this node, several are
+                // wrapped only if a parent slot exists; the caller
+                // collects arrays via the synthetic wrapper below.
+                return when {
+                    children.length() == 0 -> null
+                    children.length() == 1 -> children.getJSONObject(0)
+                    else -> JSONObject()
+                        .put("class", "promoted")
+                        .put("children", children)
+                }
+            }
+            if (children.length() > 0) self.put("children", children)
+            return self
+        }
+
+        val tree = nodeJson(root, 0, true) ?: JSONObject()
         return JSONObject()
             .put("package", root.packageName?.toString() ?: "")
-            .put("nodeCount", count)
-            .put("truncated", count >= maxNodes)
+            .put("nodeCount", output)
+            .put("outputNodes", output)
+            .put("traversedNodes", traversed)
+            .put("droppedZeroArea", droppedZeroArea)
+            .put("droppedInvisible", droppedInvisible)
+            .put("maxNodes", cap)
+            .put("truncated", truncated)
+            .put(
+                "screen",
+                JSONObject()
+                    .put("width", screen.width())
+                    .put("height", screen.height())
+                    .put(
+                        "coordinateSpace",
+                        "bounds 与 host_click/host_swipe 同为屏幕像素坐标；" +
+                            "截图可能被缩放，勿直接用截图像素取点。",
+                    ),
+            )
+            .apply { if (needle != null) put("query", query) }
             .put("tree", tree)
     }
 

@@ -210,7 +210,10 @@ class BridgeServer(private val context: Context) {
         )
         return when (capability) {
             "host.ui.dump" -> {
-                val dump = service.dump()
+                val dump = service.dump(
+                    maxNodes = args.optInt("maxNodes", 400),
+                    query = args.optString("query").takeIf { it.isNotBlank() },
+                )
                     ?: return fail("DUMP_FAILED", "读不到当前窗口节点树（锁屏或窗口不可见）。")
                 ok(
                     "界面结构：${dump.optString("package")}，" +

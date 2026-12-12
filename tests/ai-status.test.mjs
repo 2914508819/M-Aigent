@@ -61,7 +61,7 @@ test('AI 状态派生：申请权限优先于工具执行', () => {
   );
   assert.equal(status.kind, 'approval');
   assert.equal(status.label, '申请权限');
-  assert.equal(status.detail, 'shell_exec');
+  assert.match(status.detail, /执行命令（shell_exec）/);
 });
 
 test('AI 状态派生：工具动词与未知工具回退', () => {
@@ -84,7 +84,7 @@ test('AI 状态派生：工具动词与未知工具回退', () => {
     }),
   );
   assert.equal(unknown.label, '执行工具');
-  assert.equal(unknown.detail, 'mcp_thing');
+  assert.match(unknown.detail, /mcp_thing/);
   const host = deriveAiStatus(
     true,
     streaming({

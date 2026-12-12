@@ -27,6 +27,7 @@ import {
   type PermissionMode,
 } from '../tools-runtime';
 import type { StatusTab } from '../domain/types';
+import { toolDisplayName } from '../tool-names';
 
 // Real status page (no demo data): tasks = in-flight generations +
 // tool-call logs, permissions = live permission tier / tool switches /
@@ -807,7 +808,7 @@ export function StatusPage({
                     <article className="task-card" key={`${log.at ?? ''}-${index}`}>
                       <div className="task-content">
                         <div className="task-title">
-                          <h3>{log.tool ?? '工具'}</h3>
+                          <h3 title={log.tool}>{toolDisplayName(log.tool)}</h3>
                           <Badge
                             tone={
                               log.status === 'succeeded'

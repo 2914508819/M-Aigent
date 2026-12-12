@@ -202,6 +202,14 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 30_000,
   },
   {
+    capability: 'host.browser.push',
+    tool: 'browser_push',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 15_000,
+  },
+  {
     capability: 'host.ask',
     tool: 'host_ask',
     risk: 'read',
@@ -572,7 +580,7 @@ const TOOL_SPECS = [
   {
     tool: 'browser_open',
     description:
-      '内建浏览器打开公开 http/https 网页（自有桥 WebView，用户可在宿主「能力·工具」打开浏览器观看/接管）。' +
+      '内建浏览器打开公开 http/https 网页（自有桥 WebView，默认后台运行不打扰对话；需要用户看/接管时用 browser_push 推到对话前台）。' +
       '打开后用 browser_read 读正文和元素 index；本机/局域网地址会被拒绝。',
     approvalPrompt: '在内建浏览器打开 {url}',
     inputSchema: {
@@ -608,7 +616,7 @@ const TOOL_SPECS = [
     tool: 'browser_type',
     description:
       '向内建浏览器页面输入框填文本（自有桥）：index/selector 定位，text 为输入内容，submit=true 时提交表单或按回车。' +
-      '密码等敏感输入不要代填，请用户在浏览器里手动接管。',
+      '密码等敏感输入不要代填，用 browser_push 把页面推到前台请用户手动接管。',
     approvalPrompt: '在内建浏览器输入文本',
     inputSchema: {
       type: 'object',
@@ -626,6 +634,18 @@ const TOOL_SPECS = [
     tool: 'browser_screenshot',
     description: '截内建浏览器当前页（自有桥，value.image 为 JPEG base64），看版式/验证码/图片内容时用。',
     inputSchema: noArgs,
+  },
+  {
+    tool: 'browser_push',
+    description:
+      '把内建浏览器页面推送到对话前台（自有桥）：网页直接弹到用户眼前，用户可观看、手动接管登录/验证码，关闭后回到对话、页面保留后台。' +
+      '不带 url 推当前页；带 url 先打开该公开网页再推；message 为可选提示语。需要用户看或动手时才推，不要频繁打扰。',
+    approvalPrompt: '把网页推送到对话前台 {url}',
+    inputSchema: {
+      type: 'object',
+      properties: { url: str(2000), message: str(200) },
+      additionalProperties: false,
+    },
   },
   {
     tool: 'host_ask',

@@ -2,6 +2,7 @@ package com.maigent.host
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -203,6 +204,7 @@ object BrowserEngine {
                     "host.browser.click" -> click(context, args)
                     "host.browser.type" -> type(context, args)
                     "host.browser.screenshot" -> screenshot(context)
+                    "host.browser.push" -> push(context, args)
                     else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
                 }
             } catch (e: Exception) {
@@ -489,6 +491,58 @@ object BrowserEngine {
             "网页截图 ${shot.optInt("width")}x${shot.optInt("height")}（JPEG base64 在 value.image）",
             shot,
         )
+    }
+
+    /**
+     * Push the browser page to the foreground over the chat, like
+     * handing the page to the user: they watch / take over (login,
+     * captcha), closing returns to the conversation with the page
+     * kept in the background engine. Optional url opens that page
+     * first (visible loading, no blocking wait); without url the
+     * current page is pushed. Optional message is shown as a toast.
+     */
+    private fun push(context: Context, args: JSONObject): JSONObject {
+        val raw = args.optString("url")
+        val url = if (raw.isBlank()) null else normalizeUrl(raw)
+            ?: return fail(
+                "URL_REFUSED",
+                "只推送公开 http/https 网页，本机/局域网地址和非网页链接不推送：$raw",
+            )
+        if (url == null && currentUrl.isEmpty()) {
+            return fail(
+                "NO_PAGE",
+                "内建浏览器还没有打开页面：先 browser_open，或给 browser_push 带 url。",
+            )
+        }
+        ensure(context)
+        if (url != null) {
+            pageLatch = CountDownLatch(1)
+            loadError = null
+            onMain(context) { it.loadUrl(url) }
+        }
+        val message = args.optString("message").trim().take(200)
+        val intent = Intent(context, BrowserActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+            if (message.isNotEmpty()) putExtra(BrowserActivity.EXTRA_PUSH_MESSAGE, message)
+        }
+        return try {
+            context.startActivity(intent)
+            val shownUrl = url ?: currentUrl
+            ok(
+                "已把网页推送到对话前台：${currentTitle.ifEmpty { shownUrl }}（$shownUrl），" +
+                    "用户可观看/接管，关闭后回到对话。",
+                JSONObject()
+                    .put("pushed", true)
+                    .put("url", shownUrl)
+                    .put("title", currentTitle),
+            )
+        } catch (e: Exception) {
+            fail("PUSH_FAILED", "推送网页到前台失败：${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     /** Visible-browser helpers for BrowserActivity. */

@@ -35,6 +35,7 @@ object Capabilities {
         Spec("host.browser.click", "点击网页", "点内建浏览器页面元素", false),
         Spec("host.browser.type", "网页输入", "向内建浏览器页面输入框填文本", false),
         Spec("host.browser.screenshot", "网页截图", "截内建浏览器当前页", false),
+        Spec("host.browser.push", "推送网页", "把内建浏览器页面推到对话前台给用户看/接管", false),
         Spec("host.ask", "询问用户", "弹窗向用户提问（需授权）", true),
         Spec("host.location", "定位", "读取当前位置（需定位授权）", true),
     )

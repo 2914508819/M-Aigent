@@ -58,6 +58,7 @@ const TOOL_VERBS: Record<string, string> = {
   browser_click: '点网页',
   browser_type: '在网页输入',
   browser_screenshot: '截网页',
+  browser_push: '推网页到前台',
   host_ask: '向你提问',
   host_location: '读位置',
 };

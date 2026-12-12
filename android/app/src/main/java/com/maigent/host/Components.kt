@@ -21,7 +21,7 @@ object Components {
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
     const val VERSION = "0.2.5.4" // Magpie TLS alignment fix; must redownload
-    const val APP_VERSION = "2.7.10"
+    const val APP_VERSION = "2.7.11"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 

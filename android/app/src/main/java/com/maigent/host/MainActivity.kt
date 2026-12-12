@@ -1227,18 +1227,9 @@ class MainActivity : Activity() {
     private fun buildToolsSection(): LinearLayout {
         val page = LinearLayout(this)
         page.orientation = LinearLayout.VERTICAL
-        val browserCard = card()
-        browserCard.addView(label("内建浏览器", 16f, textColor, bold = true))
-        browserCard.addView(label(
-            "AI 用 browser_* 工具打开/读取/点击/输入/截图的同一个浏览器，" +
-                "点开可看它在干什么，也能手动接管登录、验证码。",
-            13f, secondary,
-        ).apply { setPadding(0, dp(8), 0, 0) })
-        val openBrowser = ghostButton("打开浏览器") {
-            startActivity(Intent(this, BrowserActivity::class.java))
-        }
-        browserCard.addView(openBrowser, buttonParams(12))
-        page.addView(browserCard, cardParams(16))
+        // No browser entry card here: browser_* are normal capability
+        // switches in the list below; the AI pushes the page to the
+        // foreground with browser_push when the user should see it.
         page.addView(buildPrivilegeCard(), cardParams(16))
         page.addView(label(
             "自有桥能力开关，关闭后桥 health 不再声明、invoke 直接拒绝。",

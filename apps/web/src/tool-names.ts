@@ -45,6 +45,7 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   browser_click: '点击网页',
   browser_type: '网页输入',
   browser_screenshot: '网页截图',
+  browser_push: '推送网页',
   host_ask: '向用户提问',
   host_location: '读取位置',
 };

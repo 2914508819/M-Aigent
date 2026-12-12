@@ -1,6 +1,7 @@
 package com.maigent.host
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -22,6 +23,10 @@ import android.widget.Toast
  * offscreen engine; the page/session survives.
  */
 class BrowserActivity : Activity() {
+    companion object {
+        const val EXTRA_PUSH_MESSAGE = "push_message"
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var address: EditText
     private lateinit var titleText: TextView
@@ -128,10 +133,24 @@ class BrowserActivity : Activity() {
         )
         setContentView(root)
         BrowserEngine.attachTo(holder, this)
+        showPushMessage(intent)
         if (BrowserEngine.currentUrl.isEmpty()) {
             address.requestFocus()
         } else {
             address.setText(BrowserEngine.currentUrl)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        showPushMessage(intent)
+    }
+
+    private fun showPushMessage(intent: Intent?) {
+        val message = intent?.getStringExtra(EXTRA_PUSH_MESSAGE)?.trim().orEmpty()
+        if (message.isNotEmpty()) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
 

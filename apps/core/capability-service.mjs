@@ -280,7 +280,8 @@ export async function createCapabilityService(options) {
       settings.ownBridge?.configured ||
       process.env.MAIGENT_BRIDGE_URL ||
       process.env.MAIGENT_BRIDGE_TOKEN ||
-      process.env.MAIGENT_BRIDGE_TOKEN_FILE,
+      process.env.MAIGENT_BRIDGE_TOKEN_FILE ||
+      process.env.MAIGENT_EMBEDDED_ANDROID === '1',
     );
     return (await runtime.listTools()).map((tool) => {
       const definition = tool.definition ?? {};

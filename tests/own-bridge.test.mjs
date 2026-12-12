@@ -246,6 +246,27 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   assert.deepEqual(browserOpen.inputSchema.required, ['url']);
 });
 
+test('内嵌 Android：桥默认已配置，browser_* 工具可下发', async () => {
+  // Regression: the APK never injected MAIGENT_BRIDGE_URL, so bridge
+  // tools (host_*/browser_*) were filtered out of the model tool list.
+  const client = new OwnBridgeClient({
+    env: { MAIGENT_EMBEDDED_ANDROID: '1' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          protocol: OWN_BRIDGE_PROTOCOL,
+          host: { app: 'M-Aigent' },
+          capabilities: ['host.browser.open'],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  const status = await client.status({ force: true });
+  assert.equal(status.configured, true);
+  assert.equal(status.reachable, true);
+  assert.equal(status.baseUrl, 'http://127.0.0.1:3190');
+});
+
 test('状态页/API：自有桥真实状态、工具不可用、桥服务操作接口', async (t) => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'maigent-bridge-app-'));
   const rootDirectory = path.join(temporary, 'root');
@@ -278,7 +299,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '2.7.7');
+  assert.equal(status.device.version, '2.7.8');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

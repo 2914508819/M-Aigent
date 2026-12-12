@@ -89,6 +89,10 @@ class NodeService : Service() {
                 env("MAIGENT_MAGPIE_LINKER", "1")
             }
             env("MAIGENT_EMBEDDED_ANDROID", "1")
+            // Own bridge lives in this APK (BridgeServer :3190); without
+            // this the server treats bridge tools (host_*/browser_*) as
+            // unconfigured and never hands them to the model.
+            env("MAIGENT_BRIDGE_URL", "http://127.0.0.1:3190")
 
             BootLog.append(
                 this,

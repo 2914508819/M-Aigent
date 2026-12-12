@@ -277,7 +277,11 @@ export class OwnBridgeClient {
       token: typeof token === 'string' ? token.slice(0, 512) : '',
       tokenFile: typeof tokenFile === 'string' ? tokenFile : '',
       tokenSource,
-      configured: stored.configured === true || fromEnv,
+      // Embedded in the Android host: the bridge is this same APK on
+      // loopback, so it is configured by construction (older APKs did
+      // not inject MAIGENT_BRIDGE_URL and bridge tools never shipped).
+      configured:
+        stored.configured === true || fromEnv || this.#env.MAIGENT_EMBEDDED_ANDROID === '1',
       fromEnv,
     };
   }

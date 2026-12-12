@@ -410,12 +410,14 @@ class MainActivity : Activity() {
         row.orientation = LinearLayout.HORIZONTAL
         restartButton = ghostButton("↻  重启") { restartServiceManually() }
         stopButton = ghostButton("■  停止") { stopServiceManually() }
-        val addressButton = ghostButton("访问地址") { showAddressDialog() }
         row.addView(restartButton, buttonParams(12, 1f).apply { rightMargin = dp(6) })
-        row.addView(stopButton, buttonParams(12, 1f).apply { rightMargin = dp(6) })
-        row.addView(addressButton, buttonParams(12, 1f))
+        row.addView(stopButton, buttonParams(12, 1f))
         statusCard.addView(row)
         page.addView(statusCard, cardParams(0))
+
+        // 访问地址：单独一个按钮，夹在运行卡与版本卡之间
+        val addressButton = ghostButton("访问地址") { showAddressDialog() }
+        page.addView(addressButton, buttonParams(14))
 
         // 运行组件（下载）：全部下载后首页隐藏，设置页可拉取更新
         compCard = card()
@@ -901,10 +903,11 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Update = re-pull + rebuild + restart. Pull/build happen in
+     * Update = re-pull + rebuild only. Pull/build happen in
      * staging; the live tree is only swapped after a successful
-     * build, with the service stopped, then relaunched if it was
-     * running (or desired) before.
+     * build, with the service stopped. Never auto-start after a
+     * build (2.7.4, user direction): desired is cleared so the
+     * watchdog stays out, and the user taps 启动 themselves.
      */
     private fun pullAndBuild() {
         if (pulling || downloading) return
@@ -947,38 +950,28 @@ class MainActivity : Activity() {
                 }
                 setPhase("切换源码")
                 SourcePull.promote(this)
-                if (wasDesired) {
-                    BootLog.append(this, "用新源码重新拉起服务…")
-                    // Restart the timer: the final line reports the
-                    // start duration, not pull+build time.
-                    beginLoading("正在启动")
-                    Prefs.setServiceDesired(this, true)
-                    startHostService()
-                    startNodeService()
-                    setPhase("等待健康检查")
-                    waitHealthy()
-                    BootLog.append(this, if (healthy) "更新完成，服务已就绪。" else "更新完成，但服务还没起来，看上方日志。")
-                    if (healthy) lastStartSeconds = loadingSeconds()
-                    else statusNote = "更新完成，服务还没起来，看下方日志"
-                } else {
-                    BootLog.append(this, "拉取构建完成，点「启动 M-Aigent」。")
-                    statusNote = "拉取构建完成"
-                }
+                // Manual start only: do not relaunch here even if
+                // the service was running before the update.
+                Prefs.setServiceDesired(this, false)
+                healthy = false
+                lastStartSeconds = null
+                BootLog.append(this, "拉取构建完成，点「启动 M-Aigent」。")
+                statusNote = "拉取构建完成，点「启动 M-Aigent」"
                 endLoading()
                 runOnUiThread {
                     pulling = false
                     refreshHome()
-                    toast(if (healthy || !wasDesired) "拉取构建完成" else "服务还没起来，看日志")
+                    toast("拉取构建完成，点「启动 M-Aigent」")
                 }
             } catch (error: Exception) {
                 endLoading()
                 statusNote = "拉取构建失败，看下方日志"
                 BootLog.append(this, "拉取构建失败：${error.message}（旧源码未动）")
                 if (wasDesired && !healthy) {
-                    // Restore the previous tree's service.
-                    Prefs.setServiceDesired(this, true)
-                    startHostService()
-                    startNodeService()
+                    // Service was stopped for the swap and the swap
+                    // failed: stay stopped, manual start only.
+                    Prefs.setServiceDesired(this, false)
+                    BootLog.append(this, "服务保持停止，点「启动 M-Aigent」手动拉起。")
                 }
                 runOnUiThread {
                     pulling = false

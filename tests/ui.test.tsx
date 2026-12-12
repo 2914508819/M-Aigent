@@ -1091,6 +1091,31 @@ globalThis.fetch = async (input, options) => {
       headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
     });
   }
+  const appendPath = path.match(/^\/api\/conversations\/([^/]+)\/messages\/append$/);
+  if (appendPath && method === 'POST') {
+    const conversation = serverConversations.get(decodeURIComponent(appendPath[1]));
+    if (!conversation) return json({ error: '对话未登记' }, 404);
+    const body = JSON.parse(String(options?.body));
+    const now = new Date().toISOString();
+    conversation.messages.push({
+      ...body,
+      role: 'user',
+      kind: 'message',
+      status: 'completed',
+      createdAt: now,
+      updatedAt: now,
+    });
+    conversation.updatedAt = now;
+    return json(
+      {
+        conversation,
+        queued: true,
+        replayed: false,
+        note: '已追加：模型会在下一工具轮/下一段看到你的纠偏；若本轮已结束，将自动作为下一轮发送。',
+      },
+      202,
+    );
+  }
   const messagePath = path.match(/^\/api\/conversations\/([^/]+)\/messages(?:\/stream)?$/);
   if (messagePath && method === 'POST') {
     const conversationId = decodeURIComponent(messagePath[1]);
@@ -4701,6 +4726,46 @@ test('对话追加 UI：干活中空输入只有暂停，有内容暂停与发�
   await waitFor(() => assert.ok(screen.getByText(/已追加：改成蓝色/)));
   // Draft cleared after append: back to pause only.
   assert.equal(screen.queryByRole('button', { name: '追加发送', exact: true }), null);
+});
+
+test('追加回归：生成中追加不误判空闲，流式输出不截断', async () => {
+  scriptedStream = {
+    frames: [
+      `event: delta\ndata: ${JSON.stringify({ text: '前半段输出' })}\n\n`,
+      `event: tool_call\ndata: ${JSON.stringify({ callId: 'bt1', name: 'browser_type', argumentsSummary: 'index=10 text=猫', risk: 'write', status: 'running' })}\n\n`,
+    ],
+    assistantText: '后半段完成。',
+  };
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '现在试试');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() =>
+    assert.ok(screen.getByRole('button', { name: '停止生成', exact: true })),
+  );
+  await waitFor(() => assert.ok(screen.getByText(/前半段输出/)));
+  assert.equal(outbox().length, 1);
+  // Append mid-generation: server conversation already contains the
+  // original user message, which used to drop the outbox entry and
+  // flip the UI to idle, hiding the streaming reply.
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '把网页页面推送给我');
+  await user.click(screen.getByRole('button', { name: '追加发送', exact: true }));
+  await waitFor(() => assert.ok(screen.getByText(/已追加：把网页页面推送给我/)));
+  assert.equal(outbox().length, 1, '追加后原发送仍在 outbox');
+  assert.ok(
+    screen.getByRole('button', { name: '停止生成', exact: true }),
+    '追加后仍是干活态，有暂停按钮',
+  );
+  assert.equal(
+    screen.getByRole('textbox', { name: '消息内容' }).getAttribute('placeholder'),
+    'AI 干活中，可追加纠偏…',
+  );
+  assert.ok(screen.getByText(/前半段输出/), '流式输出仍在，不被截断');
+  await act(async () => finishScriptedStream?.());
+  await waitFor(() => assert.ok(screen.getByText(/后半段完成/)));
+  await waitFor(() => assert.equal(outbox().length, 0));
+  await waitFor(() =>
+    assert.equal(screen.queryByRole('button', { name: '停止生成', exact: true }), null),
+  );
 });
 
 test('文件预览卡：点开只读预览，Markdown 渲染，可关闭', async () => {

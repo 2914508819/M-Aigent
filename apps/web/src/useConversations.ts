@@ -240,6 +240,15 @@ export function useConversations({
     ) => {
       const remaining = outboxRef.current.filter(
         (pending) =>
+          // An in-flight send stays in the outbox until its stream
+          // settles: it is also the UI's "AI is working" signal
+          // (chatSending). A mid-generation append returns a
+          // conversation that already contains the original user
+          // message; dropping the entry here flipped the UI to idle,
+          // hid the streaming reply mid-output (追加截断) and let a
+          // second send race the live run. deliver() removes the id
+          // from inflight right before its final apply.
+          inflight.current.has(pending.id) ||
           !conversations.some(
             (conversation) =>
               conversation.id === pending.conversationId &&
@@ -762,7 +771,7 @@ export function useConversations({
         // A stale local conversation id (e.g. after switching model/project
         // against an older cache) is recreated in its project and retried
         // once instead of surfacing 未找到该会话.
-        let observed;
+        let observed: Awaited<ReturnType<typeof getConversation>>;
         try {
           observed = await getConversation(pending.conversationId);
         } catch (failure) {
@@ -794,15 +803,18 @@ export function useConversations({
               if (controller.signal.aborted) break;
               const status = await generationStatus(pending.conversationId).catch(() => null);
               if (!status?.active) {
-                apply([await getConversation(pending.conversationId)]);
+                observed = await getConversation(pending.conversationId);
                 break;
               }
               await new Promise((resolve) => setTimeout(resolve, 2000));
-              const latest = await getConversation(pending.conversationId);
-              apply([latest]);
-              if (answered(latest)) break;
+              observed = await getConversation(pending.conversationId);
+              apply([observed]);
+              if (answered(observed)) break;
             }
           }
+          // Settled: let the final apply drop the outbox entry.
+          inflight.current.delete(pending.id);
+          apply([observed]);
           return;
         }
         const stream = streamHandlers(pending.conversationId, controller.signal);
@@ -829,6 +841,8 @@ export function useConversations({
           throw failure;
         }
         await stream.smoother.finish();
+        // Settled: let this apply drop the outbox entry (see apply).
+        inflight.current.delete(pending.id);
         apply([result.conversation]);
         recordUsage(pending.conversationId, result);
         if (result.modelError && !result.stopped && alive.current)
@@ -843,6 +857,7 @@ export function useConversations({
           try {
             const observed = await getConversation(pending.conversationId);
             if (observed.messages.some((message) => message.role === 'assistant')) {
+              inflight.current.delete(pending.id);
               apply([observed]);
               if (alive.current) context.current.notify('已停止生成。');
               return;

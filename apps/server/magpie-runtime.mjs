@@ -86,6 +86,7 @@ const lockedDirectories = new Set();
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failure = (status, code, message) => new AppError(status, code, message);
 const changed = () => failure(409, 'MAGPIE_START_CHANGED', '内置 Magpie 操作已取消。');
+const stopped = () => failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
 const dataBusy = () => failure(409, 'MAGPIE_DATA_BUSY', '内置 Magpie 数据目录正在使用。');
 const validTimeout = (value) =>
   Number.isSafeInteger(value) && value >= 1 && value <= MAX_TIMEOUT_MS;
@@ -385,7 +386,13 @@ async function lockDirectory(directory) {
 function requestOptions(options, gateway = false) {
   if (
     !record(options) ||
-    Object.keys(options).some((key) => !['method', 'body', 'timeoutMs'].includes(key))
+    Object.keys(options).some((key) => !['method', 'body', 'timeoutMs', 'signal'].includes(key))
+  )
+    throw failure(400, 'MAGPIE_INVALID_REQUEST', '内置 Magpie 请求参数无效。');
+  if (
+    options.signal !== undefined &&
+    (typeof options.signal?.addEventListener !== 'function' ||
+      typeof options.signal?.removeEventListener !== 'function')
   )
     throw failure(400, 'MAGPIE_INVALID_REQUEST', '内置 Magpie 请求参数无效。');
   const method = options.method ?? 'GET';
@@ -407,7 +414,7 @@ function requestOptions(options, gateway = false) {
     if (Buffer.byteLength(body) > MAX_REQUEST_BYTES)
       throw failure(413, 'MAGPIE_REQUEST_TOO_LARGE', '内置 Magpie 请求超过大小限制。');
   }
-  return { method, body, timeoutMs: options.timeoutMs };
+  return { method, body, timeoutMs: options.timeoutMs, signal: options.signal };
 }
 
 function gatewayPath(requestPath, periodOverride, tzOverride) {
@@ -1000,11 +1007,16 @@ export class EmbeddedMagpieRuntime {
         (path === '/v1/chat/completions' || path === '/v1/responses') &&
         request.body !== undefined);
     if (!allowed) throw failure(400, 'MAGPIE_INVALID_METHOD', '内置 Magpie 请求方法无效。');
+    if (request.signal?.aborted) throw stopped();
     await this.ensureRunning();
+    if (request.signal?.aborted) throw stopped();
     const run = this.#running();
     try {
       return await this.#requestRaw(run, run.gatewayPort, path, request);
     } catch (error) {
+      // A user stop destroys the gateway connection (real cancel);
+      // never "recover" by replaying the request on a fresh run.
+      if (request.signal?.aborted) throw stopped();
       if (error?.code !== 'MAGPIE_UNAVAILABLE' || !(await this.#recover(run))) throw error;
       const fresh = this.#running();
       return this.#requestRaw(fresh, fresh.gatewayPort, path, request);
@@ -1224,17 +1236,21 @@ export class EmbeddedMagpieRuntime {
       timeoutMs = this.#timeoutMs,
       raw = false,
       headers = {},
+      signal,
     } = options;
+    if (signal?.aborted) return Promise.reject(stopped());
     return new Promise((resolve, reject) => {
       let done = false;
       let request;
       let response;
       let timer;
       let chunks = [];
+      const onAbort = () => finish(stopped());
       const finish = (error, value) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         run.pending.delete(cancel);
         chunks = [];
         if (error) {
@@ -1245,6 +1261,10 @@ export class EmbeddedMagpieRuntime {
       };
       const cancel = () => finish(changed());
       run.pending.add(cancel);
+      // User stop = destroy the HTTP connection to Magpie, so its
+      // request context cancels and it can abort the upstream call
+      // instead of running to completion and billing the tokens.
+      signal?.addEventListener('abort', onAbort, { once: true });
       timer = setTimeout(
         () => finish(failure(504, 'MAGPIE_TIMEOUT', '内置 Magpie 请求超时。')),
         timeoutMs,

@@ -185,18 +185,29 @@ function joinEndpoint(base, suffix) {
 // Direct JSON POST via global fetch. Node fetch honours proxy env vars
 // when NODE_USE_ENV_PROXY=1 (sandboxed VMs); on a normal machine with no
 // proxy vars it connects directly.
-async function postJson(url, headers, payload, env) {
+async function postJson(url, headers, payload, env, signal) {
+  if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
   const response = await fetch(url, {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    // Caller stop destroys the upstream connection too, not just
+    // the local wait.
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   }).catch((error) => {
+    if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError')
       throw failure(504, 'DIRECT_UPSTREAM_TIMEOUT', '直连模型请求超时（120 秒）。');
     throw error;
   });
-  const text = await response.text();
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+    throw error;
+  }
   if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES)
     throw failure(502, 'DIRECT_RESPONSE_TOO_LARGE', '直连模型响应过大。');
   return { status: response.status, text };
@@ -482,7 +493,7 @@ export async function directChat(entry, modelName, messages, env = process.env, 
   );
   let result;
   try {
-    result = await postJson(url, headers, payload, env);
+    result = await postJson(url, headers, payload, env, options.signal);
   } catch (error) {
     if (error instanceof AppError) throw error;
     const detail = sanitizeUpstreamMessage(error?.message ?? String(error));

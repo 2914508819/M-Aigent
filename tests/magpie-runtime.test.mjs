@@ -17,10 +17,12 @@ import http from 'node:http';
 const web = process.argv.find((arg) => arg.startsWith('--web='))?.slice(6);
 const gateway = process.env.MAGPIE_ADDR;
 const response = (res, body, status = 200, headers = {}) => { res.writeHead(status, {'content-type':'application/json', ...headers}); res.end(JSON.stringify(body)); };
+let abortedResponses = 0;
 const gw = http.createServer((req,res) => {
+  if (req.url.startsWith('/v1/responses')) { req.resume(); req.on('close', () => { abortedResponses += 1; }); return; }
   if (req.url === '/') return response(res, {name:'magpie',version:'fixture-1'});
   if (req.url.startsWith('/v1/models')) return response(res, {object:'list',data:[]});
-  if (req.url.startsWith('/v1/magpie/usage')) return response(res, {period:new URL(req.url,'http://x').searchParams.get('period'),calls:0});
+  if (req.url.startsWith('/v1/magpie/usage')) return response(res, {period:new URL(req.url,'http://x').searchParams.get('period'),calls:abortedResponses});
   return response(res, {error:'no'}, 404);
 });
 const ui = http.createServer((req,res) => {
@@ -268,4 +270,25 @@ test('子进程被杀后自动重启，proxyWeb 请求自愈恢复', async (t) =
   const stopped = await fetch(`${url}/magpie/`);
   assert.equal(stopped.status, 409);
   assert.equal((await stopped.json()).code, 'MAGPIE_NOT_RUNNING');
+});
+
+test('gatewayRequest abort destroys the Magpie connection (true cancel)', async (t) => {
+  const { runtime } = await fixture(t);
+  await runtime.start();
+  const controller = new AbortController();
+  const pending = runtime.gatewayRequest('/v1/responses', {
+    method: 'POST',
+    body: { model: 'p/one', input: [] },
+    timeoutMs: 5_000,
+    signal: controller.signal,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  controller.abort();
+  await assert.rejects(pending, { code: 'MODEL_STREAM_STOPPED' });
+  // The fixture counts client disconnects on the hanging responses
+  // route: abort must close the socket, not just stop waiting.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const usage = await runtime.gatewayRequest('/v1/magpie/usage?period=7d&tz=UTC');
+  assert.ok(usage.calls >= 1, `gateway saw disconnect, calls=${usage.calls}`);
+  assert.deepEqual(await runtime.gatewayRequest('/v1/models'), { object: 'list', data: [] });
 });

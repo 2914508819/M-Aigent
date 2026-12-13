@@ -58,6 +58,13 @@ export type ReplySegment =
       summary?: string;
       approvalPrompt?: string;
       decision?: 'approve' | 'deny' | 'timeout';
+    }
+  | {
+      // Webpage card pushed by browser_push into the conversation.
+      type: 'webpage';
+      url: string;
+      title?: string;
+      message?: string;
     };
 export interface ConversationSource {
   legacyProjectId: string;

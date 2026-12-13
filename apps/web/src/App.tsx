@@ -284,9 +284,14 @@ export function App() {
   // Live AI activity for the chat secondary bar, from real stream
   // state of the active conversation (approvals / tool steps /
   // reasoning / text), plus how long this turn has been running.
+  // Only an in-flight send counts as working. A failed/待核对 outbox
+  // entry stays for 核对并重试; counting it kept 正在思考 + the pause
+  // button up forever, and pause could not stop a run that had
+  // already settled (暂停停不下).
   const chatSending =
-    chats.outbox.some((message) => message.conversationId === activeConversation.id) ||
-    chats.regenerating.has(activeConversation.id);
+    chats.outbox.some(
+      (message) => message.conversationId === activeConversation.id && message.status === 'sending',
+    ) || chats.regenerating.has(activeConversation.id);
   const aiStatus = deriveAiStatus(chatSending, chats.streaming[activeConversation.id]);
   const [aiStatusSince, setAiStatusSince] = useState<{ id: string; at: number } | null>(null);
   const [aiStatusNow, setAiStatusNow] = useState(() => Date.now());

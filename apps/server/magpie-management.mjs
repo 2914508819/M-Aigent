@@ -21,6 +21,7 @@ const invalidInput = () => failure(400, 'MAGPIE_INVALID_INPUT', 'Magpie 管理�
 const invalidResponse = () =>
   failure(502, 'MAGPIE_INVALID_RESPONSE', 'Magpie 返回的数据结构无效。');
 const changed = () => failure(409, 'MAGPIE_CONNECTION_CHANGED', 'Magpie 私有实例已停止或更换。');
+const stopped = () => failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
 const now = () => new Date().toISOString();
 
 // Never copy an upstream cause, URL query or filesystem path. A sanitized
@@ -838,16 +839,22 @@ export class EmbeddedMagpieManagement {
     requestPath,
     options = { method: 'GET' },
     gateway = false,
-    { upstreamCode = false } = {},
+    { upstreamCode = false, signal } = {},
   ) {
+    if (signal?.aborted) throw stopped();
     this.#assertGeneration(generation);
     try {
+      const transport = signal ? { ...options, signal } : options;
       const result = gateway
-        ? await this.#runtime.gatewayRequest(requestPath, options)
-        : await this.#runtime.request(requestPath, options);
+        ? await this.#runtime.gatewayRequest(requestPath, transport)
+        : await this.#runtime.request(requestPath, transport);
+      // A stop that landed while the reply was in flight wins over
+      // the generation token: report 已停止生成， not a token failure.
+      if (signal?.aborted) throw stopped();
       this.#assertGeneration(generation);
       return result;
     } catch (error) {
+      if (signal?.aborted || error?.code === 'MODEL_STREAM_STOPPED') throw stopped();
       this.#assertGeneration(generation);
       throw safeError(error, { upstreamCode });
     }
@@ -1082,13 +1089,17 @@ export class EmbeddedMagpieManagement {
     // end, while the app layer heartbeats so the UI shows 正在回复。
     // Tools are still attempted through the gateway (see chat()); if the
     // upstream rejects them the reply carries toolsFallback: true.
-    const reply = await this.chat(value);
-    if (signal?.aborted) throw failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
+    // The stop signal rides into chat(): pausing destroys the gateway
+    // connection instead of letting Magpie run the request to
+    // completion and only discarding the reply afterwards.
+    const reply = await this.chat(value, { signal });
+    if (signal?.aborted) throw stopped();
     if (reply.content) onDelta(reply.content);
     return reply;
   }
 
-  async chat(value = {}) {
+  async chat(value = {}, { signal } = {}) {
+    if (signal?.aborted) throw stopped();
     const { messages, tools, channel, reasoningEffort } = this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
@@ -1103,6 +1114,7 @@ export class EmbeddedMagpieManagement {
         reply = await directChat(direct.entry, direct.modelName, messages, process.env, {
           tools,
           reasoningEffort,
+          signal,
         });
       } catch (error) {
         throw this.#channelError(error, '直连');
@@ -1179,7 +1191,7 @@ export class EmbeddedMagpieManagement {
           timeoutMs: 240_000,
         },
         true,
-        { upstreamCode: true },
+        { upstreamCode: true, signal },
       );
       const toolCalls = withTools ? toolCallsFromResponsesOutput(body?.output) : [];
       const content =
@@ -1210,6 +1222,8 @@ export class EmbeddedMagpieManagement {
       try {
         return await gatewayCall(true);
       } catch (error) {
+        // Never replay as plain chat after a user stop.
+        if (signal?.aborted || error?.code === 'MODEL_STREAM_STOPPED') throw stopped();
         if (
           ['MAGPIE_NOT_RUNNING', 'MODEL_NOT_CONFIGURED', 'MAGPIE_MANAGEMENT_CLOSED'].includes(
             error?.code,

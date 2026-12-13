@@ -888,22 +888,39 @@ export function useConversations({
         recordUsage(pending.conversationId, result);
         if (result.modelError && !result.stopped && alive.current)
           context.current.notify(`模型调用失败：${result.modelError.message}`);
+        else if (result.stopped && alive.current) context.current.notify('已停止生成。');
       } catch (failure) {
         const stopped =
           controller.signal.aborted ||
           (failure instanceof ApiError && failure.code === 'MODEL_STREAM_STOPPED');
         if (stopped) {
-          // The server saves the partial reply on disconnect; pull it in
-          // instead of leaving a failed outbox entry behind.
-          try {
-            const observed = await getConversation(pending.conversationId);
-            if (observed.messages.some((message) => message.role === 'assistant')) {
-              inflight.current.delete(pending.id);
-              apply([observed]);
-              if (alive.current) context.current.notify('已停止生成。');
-              return;
-            }
-          } catch {}
+          // Fallback path (grace-period fetch abort): the server is
+          // cancelling upstream and persisting the stopped reply;
+          // poll until that reply lands after this user message
+          // instead of mistaking an older assistant reply for it or
+          // leaving a failed outbox entry behind.
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            try {
+              const observed = await getConversation(pending.conversationId);
+              const userIndex = observed.messages.findIndex(
+                (message) => message.id === pending.id,
+              );
+              const answered =
+                userIndex >= 0 &&
+                observed.messages
+                  .slice(userIndex + 1)
+                  .some((message) => message.role === 'assistant');
+              if (answered) {
+                inflight.current.delete(pending.id);
+                apply([observed]);
+                if (alive.current) context.current.notify('已停止生成。');
+                return;
+              }
+              const status = await generationStatus(pending.conversationId).catch(() => null);
+              if (status && !status.active) break;
+            } catch {}
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
         }
         const unknown =
           !stopped &&
@@ -1017,11 +1034,23 @@ export function useConversations({
   );
 
   const stopStreaming = useCallback((conversationId: string) => {
-    // Explicit stop endpoint first: disconnect alone no longer
-    // cancels server-side, so aborting the fetch is not enough.
+    // True cancel: the stop endpoint aborts the server run, which
+    // destroys the upstream/gateway connection and persists the
+    // stopped reply, then closes this stream with a final event.
+    // Keep the stream open to receive that settlement instead of
+    // cutting the UI instantly while the gateway kept running.
+    // Only if the stream has not settled after a grace period do
+    // we abort the fetch locally (deliver then polls for the
+    // persisted stopped reply).
     void stopGeneration(conversationId).catch(() => {});
-    for (const entry of streamControllers.current.values())
-      if (entry.conversationId === conversationId) entry.controller.abort();
+    const entries = [...streamControllers.current.entries()].filter(
+      ([, entry]) => entry.conversationId === conversationId,
+    );
+    if (!entries.length) return;
+    setTimeout(() => {
+      for (const [id, entry] of entries)
+        if (streamControllers.current.get(id) === entry) entry.controller.abort();
+    }, 4_000);
   }, []);
 
   const send = useCallback(

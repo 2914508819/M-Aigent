@@ -131,6 +131,15 @@ function validConversation(value: unknown): value is ServerConversation {
                   (segment.type === 'append' &&
                     typeof segment.messageId === 'string' &&
                     typeof segment.text === 'string') ||
+                  // Webpage card pushed by browser_push (2.7.12+).
+                  // Missing here, every conversation containing a card
+                  // failed validation forever: sends reported
+                  // 数据格式有误/待核对 and refresh could not recover.
+                  (segment.type === 'webpage' &&
+                    typeof segment.url === 'string' &&
+                    /^https?:\/\//i.test(segment.url) &&
+                    (segment.title === undefined || typeof segment.title === 'string') &&
+                    (segment.message === undefined || typeof segment.message === 'string')) ||
                   ((segment.type === 'tool' || segment.type === 'approval') &&
                     typeof segment.name === 'string')),
             ))),
@@ -670,6 +679,18 @@ async function streamReply(
             messageId: parsed.messageId,
             text: typeof parsed.text === 'string' ? parsed.text : '',
             ...(Array.isArray(parsed.attachments) ? { attachments: parsed.attachments } : {}),
+          });
+      } else if (event === 'webpage_card') {
+        // Live webpage card at the point browser_push ran; without
+        // this dispatch the card only existed in the persisted
+        // segments and never appeared during the reply.
+        if (typeof parsed.url === 'string' && /^https?:\/\//i.test(parsed.url))
+          handlers.onWebpageCard?.({
+            url: parsed.url,
+            ...(typeof parsed.title === 'string' && parsed.title ? { title: parsed.title } : {}),
+            ...(typeof parsed.message === 'string' && parsed.message
+              ? { message: parsed.message }
+              : {}),
           });
       } else if (event === 'append_injected' || event === 'append_next_turn') {
         // Receipt only: bubble already placed by append_received.

@@ -1697,6 +1697,14 @@ test('发送响应丢失后刷新按 outbox 同 ID 核对，服务端不会重�
   loseMessageResponse = true;
   await sendMessage(user, '响应丢失但已保存');
   await waitFor(() => assert.ok(screen.getByText('发送结果待核对', { exact: true })));
+  // Settled-but-unconfirmed is not "AI working": no pause button and
+  // the composer is back to idle (2.7.15: failed outbox kept
+  // 正在思考 + 暂停 up forever and pause stopped nothing).
+  assert.equal(screen.queryByRole('button', { name: '停止生成', exact: true }), null);
+  assert.notEqual(
+    screen.getByLabelText('消息内容').getAttribute('placeholder'),
+    'AI 干活中，可追加纠偏…',
+  );
   assert.equal(rootConversation().messages.length, 2);
   assert.equal(messagePosts.length, 1);
   const messageId = messagePosts[0].id;

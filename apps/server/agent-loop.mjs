@@ -371,7 +371,7 @@ export async function runAgentLoop({
           onReasoning,
         });
       }
-      const reply = await modelGateway.chat(input);
+      const reply = await modelGateway.chat(input, { signal });
       if (signal?.aborted) throw stoppedError();
       return reply;
     };

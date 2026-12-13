@@ -1193,26 +1193,31 @@ export async function createApp(options = {}) {
         } catch {}
       }
       // Keep already-generated text when stopped, or when tool steps
-      // already ran before a later round failed.
+      // already ran before a later round failed. A user stop is not
+      // a reply failure even with zero partial text (gateway channel
+      // streams nothing until the end): persist it as a completed
+      // 已停止生成 reply, never 模型调用失败.
       const keepPartial = generated.trim() && (stopped || (error?.toolSteps ?? 0) > 0);
+      const stoppedNote =
+        stopReason === 'user_stop'
+          ? '已停止生成（你点了暂停）'
+          : `已停止生成（${terminationReason}）`;
       try {
         const result = await persist({
-          text: keepPartial
-            ? `${generated}\n\n[${
-                stopped
-                  ? stopReason === 'user_stop'
-                    ? '已停止生成（你点了暂停）'
-                    : `已停止生成（${terminationReason}）`
-                  : `生成中断：${modelError.message}`
-              }]`
-            : `模型调用失败（${modelError.code}）：${modelError.message}`,
-          status: keepPartial ? 'completed' : 'failed',
+          text: stopped
+            ? generated.trim()
+              ? `${generated}\n\n[${stoppedNote}]`
+              : `[${stoppedNote}]`
+            : keepPartial
+              ? `${generated}\n\n[生成中断：${modelError.message}]`
+              : `模型调用失败（${modelError.code}）：${modelError.message}`,
+          status: stopped || keepPartial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
           segments: error?.segments ?? [],
           ...(error?.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天仍失败' } : {}),
           stats: { model, durationMs: Date.now() - startedAt, usage: error?.usage ?? null },
         });
-        sendEvent(keepPartial ? 'done' : 'error', {
+        sendEvent(stopped || keepPartial ? 'done' : 'error', {
           conversation: result.conversation,
           replayed,
           modelError,

@@ -261,7 +261,7 @@ test('生成中断：客户端断连不取消，显式停止才取消且记原�
     gateway(
       async () => ({ model: 'fake/m', content: '好' }),
       async ({ messages }, { onDelta, signal }) => {
-        onDelta('开始');
+        if (!lastUser(messages).includes('无输出')) onDelta('开始');
         await Promise.race([
           gate,
           new Promise((resolve) => signal?.addEventListener('abort', resolve, { once: true })),
@@ -321,6 +321,31 @@ test('生成中断：客户端断连不取消，显式停止才取消且记原�
   const body2 = await (await stream2).text();
   assert.match(body2, /terminationReason/);
   assert.match(body2, /user_stop/);
+  // 3) Stop with zero partial text (gateway channel shape): still a
+  // completed 已停止生成 reply, never 模型调用失败/failed.
+  gate = new Promise((resolve) => (release = resolve));
+  const stream3 = fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id: 'm-disc-3', text: '无输出停止测试', toolsEnabled: false }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const stop3 = await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}/generation/stop`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  assert.equal((await stop3.json()).stopped, true);
+  const body3 = await (await stream3).text();
+  assert.match(body3, /user_stop/);
+  const { conversation: stoppedConversation } = await (
+    await fetch(`${f.url}/api/conversations/${ROOT_CONVERSATION_ID}`)
+  ).json();
+  const stoppedReply = stoppedConversation.messages.at(-1);
+  assert.equal(stoppedReply.role, 'assistant');
+  assert.equal(stoppedReply.status, 'completed');
+  assert.match(stoppedReply.text, /已停止生成（你点了暂停）/);
+  assert.doesNotMatch(stoppedReply.text, /模型调用失败/);
   const status = await (await fetch(`${f.url}/api/status`)).json();
   const events = status.tasks.generationLog.map((entry) => entry.event);
   assert.ok(events.includes('client_disconnected'), `应记断连：${events}`);

@@ -294,7 +294,13 @@ function fixture(t, options = {}) {
       return { key: TOKEN, body: HIDDEN, path: PRIVATE_PATH };
     },
     async gatewayRequest(requestPath, requestOptions) {
-      calls.push({ kind: 'gateway', path: requestPath, options: clone(requestOptions) });
+      const { signal, ...rest } = requestOptions ?? {};
+      calls.push({
+        kind: 'gateway',
+        path: requestPath,
+        options: clone(rest),
+        hasSignal: Boolean(signal),
+      });
       if (options.gateway) {
         const override = await options.gateway(requestPath, requestOptions, data);
         if (override !== undefined) return clone(override);
@@ -1735,4 +1741,38 @@ test('inference channel: gateway forces Magpie gateway, direct bypasses, failure
     f.management.chat({ model: 'direct/gpt-fixture', messages, channel: 'gateway' }),
     /当前推理通道：Magpie 代理/,
   );
+});
+
+test('gateway chatStream stop: signal reaches gateway, no plain-chat replay', async (t) => {
+  let responsesCalls = 0;
+  const f = fixture(t, {
+    gateway: async (requestPath, requestOptions) => {
+      if (requestPath !== '/v1/responses') return undefined;
+      responsesCalls += 1;
+      assert.ok(requestOptions.signal, 'stop signal must reach the gateway request');
+      await new Promise((resolve) => {
+        if (requestOptions.signal.aborted) resolve();
+        else requestOptions.signal.addEventListener('abort', resolve, { once: true });
+      });
+      const error = new Error('已停止生成。');
+      error.code = 'MODEL_STREAM_STOPPED';
+      error.status = 499;
+      throw error;
+    },
+  });
+  await f.management.connect({});
+  const controller = new AbortController();
+  const pending = f.management.chatStream(
+    {
+      model: 'p/one',
+      channel: 'gateway',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ name: 'noop', description: 'noop', parameters: { type: 'object' } }],
+    },
+    { signal: controller.signal },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  controller.abort();
+  await assert.rejects(pending, { code: 'MODEL_STREAM_STOPPED' });
+  assert.equal(responsesCalls, 1, 'stopped gateway call must not replay without tools');
 });

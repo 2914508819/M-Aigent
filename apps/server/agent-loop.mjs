@@ -742,8 +742,34 @@ export async function runAgentLoop({
     if (signal?.aborted) throw stoppedError();
 
     const value = result.result?.value;
+    // Own-bridge tools return an envelope { ok, state, code, output,
+    // value }; the runtime reports the dispatch itself as succeeded
+    // even when the host failed. Unwrap it: card data lives in
+    // value.value (the old code read value.url, so real browser_push
+    // calls never produced a card segment), and ok:false is a real
+    // tool failure, not a success with an error buried in the text.
+    const envelope =
+      value && typeof value === 'object' && typeof value.ok === 'boolean' &&
+      typeof value.code === 'string'
+        ? value
+        : null;
+    const payload = envelope ? envelope.value : value;
     if (result.state === 'succeeded' && value?.timedOut === true) {
       return finish('timeout', toolOutputText(value), `命令超时（${value.timeoutMs ?? ''}ms）`);
+    }
+    if (result.state === 'succeeded' && envelope && !envelope.ok) {
+      const code = envelope.code || 'BRIDGE_ERR';
+      return finish(
+        code === 'TOOL_TIMEOUT' ? 'timeout' : 'failed',
+        toolOutputText({
+          error: {
+            code,
+            message: redactText(envelope.output ?? envelope.error?.message ?? '宿主执行失败。', 500),
+          },
+          ...(envelope.hint ? { hint: redactText(envelope.hint, 500) } : {}),
+        }),
+        redactText(envelope.output ?? '宿主执行失败', 200),
+      );
     }
     if (result.state === 'succeeded') {
       // browser_push delivers a webpage card into the conversation
@@ -751,18 +777,18 @@ export async function runAgentLoop({
       // point of the reply and stream it live.
       if (
         displayName === 'browser_push' &&
-        value &&
-        typeof value.url === 'string' &&
-        /^https?:\/\//i.test(value.url)
+        payload &&
+        typeof payload.url === 'string' &&
+        /^https?:\/\//i.test(payload.url)
       ) {
         const card = {
           type: 'webpage',
-          url: value.url.slice(0, 2000),
-          ...(typeof value.title === 'string' && value.title
-            ? { title: value.title.slice(0, 300) }
+          url: payload.url.slice(0, 2000),
+          ...(typeof payload.title === 'string' && payload.title
+            ? { title: payload.title.slice(0, 300) }
             : {}),
-          ...(typeof value.message === 'string' && value.message
-            ? { message: value.message.slice(0, 300) }
+          ...(typeof payload.message === 'string' && payload.message
+            ? { message: payload.message.slice(0, 300) }
             : {}),
         };
         segments.push(card);
@@ -771,7 +797,7 @@ export async function runAgentLoop({
       return finish(
         'succeeded',
         toolOutputText(value),
-        resultSummary(displayName, value, 'succeeded'),
+        resultSummary(displayName, payload ?? value, 'succeeded'),
       );
     }
     const error = result.error ?? {

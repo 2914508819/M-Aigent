@@ -226,12 +226,16 @@ object BrowserEngine {
         latch.await(15, TimeUnit.SECONDS)
     }
 
-    private fun waitPage(timeoutMs: Long) {
+    private fun waitPage(timeoutMs: Long, settleMs: Long = 600) {
         val latch = pageLatch ?: return
         latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         // SPA settle: let late JS paint before read/screenshot.
-        Thread.sleep(600)
+        if (settleMs > 0) Thread.sleep(settleMs)
     }
+
+    /** Same page ignoring a trailing slash (example.com vs example.com/). */
+    private fun samePage(a: String, b: String): Boolean =
+        a.trimEnd('/') == b.trimEnd('/')
 
     private fun open(context: Context, args: JSONObject): JSONObject {
         val raw = args.optString("url")
@@ -519,16 +523,25 @@ object BrowserEngine {
             )
         }
         ensure(context)
-        if (url != null && url != currentUrl) {
+        // Reloading the page that is already open (often just a
+        // trailing-slash difference in the url the model passes)
+        // made card pushes wait on a fresh load and, with the old
+        // 15s bridge timeout, lose the reply as EXECUTION_UNKNOWN
+        // while open/read/screenshot stayed fine. Same page: no
+        // reload, answer at once. New page: load in background and
+        // wait only briefly for the title — the card must return
+        // fast; the page keeps loading in the engine either way.
+        val reloading = url != null && !samePage(url, currentUrl)
+        if (reloading) {
             pageLatch = CountDownLatch(1)
             loadError = null
+            currentTitle = ""
             onMain(context) { it.loadUrl(url) }
-            // Card mode waits (bounded) so the card carries the real
-            // title; foreground mode shows loading live instead.
-            if (!args.optBoolean("foreground", false)) waitPage(8_000)
+            if (!args.optBoolean("foreground", false)) waitPage(2_500, settleMs = 0)
         }
         val message = args.optString("message").trim().take(200)
-        val shownUrl = currentUrl.ifEmpty { url ?: "" }
+        val shownUrl = if (reloading) (url ?: currentUrl)
+            else currentUrl.ifEmpty { url ?: "" }
         if (!args.optBoolean("foreground", false)) {
             return ok(
                 "已把网页卡片推送到对话：${currentTitle.ifEmpty { shownUrl }}（$shownUrl），" +

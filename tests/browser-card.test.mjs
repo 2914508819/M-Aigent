@@ -47,15 +47,24 @@ test('browser_push：网页卡片进 segments 并发 webpage_card 事件', async
         },
       ],
       runtime: {
+        // Real own-bridge shape: envelope { ok, code, output, value }
+        // (2.7.14 regression: agent-loop read value.url, so real
+        // pushes never produced a card segment).
         invoke: async () => ({
           state: 'succeeded',
           result: {
             value: {
-              pushed: true,
-              card: true,
-              url: 'https://example.com/',
-              title: 'Example Domain',
-              message: '看看这个',
+              ok: true,
+              state: 'succeeded',
+              code: 'OK',
+              output: '已把网页卡片推送到对话',
+              value: {
+                pushed: true,
+                card: true,
+                url: 'https://example.com/',
+                title: 'Example Domain',
+                message: '看看这个',
+              },
             },
           },
         }),
@@ -178,4 +187,78 @@ test('/api/browser/open：内建/外部选择真通桥，坏参数拒绝', async
   );
   assert.equal((await post({ url: 'javascript:alert(1)', mode: 'internal' })).status, 400);
   assert.equal((await post({ url: 'https://example.com/', mode: 'sideways' })).status, 400);
+});
+
+
+test('browser_push 桥回复丢失：带 url 仍生成卡片，提示不误导宿主未接入', async () => {
+  const client = new OwnBridgeClient({
+    env: { MAIGENT_BRIDGE_URL: 'http://127.0.0.1:3190' },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/health'))
+        return new Response(
+          JSON.stringify({
+            protocol: 1,
+            host: { app: 'M-Aigent' },
+            capabilities: ['host.browser.push', 'host.browser.open'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      throw new Error('socket hang up');
+    },
+  });
+  const push = ownBridgeToolDefinitions(client).find((entry) => entry.name === 'browser_push');
+  const withUrl = await push.execute(
+    { url: 'https://example.com/', message: '看看' },
+    { callId: 'c-push-1' },
+  );
+  assert.equal(withUrl.ok, true);
+  assert.equal(withUrl.code, 'OK_CARD_FALLBACK');
+  assert.equal(withUrl.value.url, 'https://example.com/');
+  assert.equal(withUrl.value.bridgeConfirmed, false);
+  assert.match(withUrl.output, /不要说宿主尚未接入/);
+  // No url and no confirmed page yet: honest failure, retryable,
+  // and the hint must not claim the host is not connected.
+  const bare = await push.execute({}, { callId: 'c-push-2' });
+  assert.equal(bare.ok, false);
+  assert.equal(bare.state, 'failed');
+  assert.doesNotMatch(bare.hint, /尚未接入，这项真机能力还不能用/);
+  assert.match(bare.hint, /健康检查在线/);
+});
+
+test('browser_push 无 url：用宿主最近确认的页面兜底出卡', async () => {
+  let invokeCount = 0;
+  const client = new OwnBridgeClient({
+    env: { MAIGENT_BRIDGE_URL: 'http://127.0.0.1:3190' },
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/health'))
+        return new Response(
+          JSON.stringify({
+            protocol: 1,
+            host: { app: 'M-Aigent' },
+            capabilities: ['host.browser.push', 'host.browser.open'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      invokeCount += 1;
+      if (invokeCount === 1)
+        return new Response(
+          JSON.stringify({
+            ok: true, state: 'succeeded', code: 'OK', output: '已打开',
+            value: { url: 'https://example.com/', title: 'Example Domain' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      throw new Error('connection reset');
+    },
+  });
+  const opened = await client.invoke('host.browser.open', { url: 'https://example.com/' });
+  assert.equal(opened.ok, true);
+  assert.deepEqual(client.lastBrowserPage(), {
+    url: 'https://example.com/', title: 'Example Domain',
+  });
+  const push = ownBridgeToolDefinitions(client).find((entry) => entry.name === 'browser_push');
+  const result = await push.execute({ message: '推给你' }, { callId: 'c-push-3' });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.url, 'https://example.com/');
+  assert.equal(result.value.title, 'Example Domain');
 });

@@ -205,9 +205,12 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     capability: 'host.browser.push',
     tool: 'browser_push',
     risk: 'write',
-    sideEffects: 'unknown',
+    // Card delivery is repeatable: re-pushing the same page just
+    // shows another card, so a lost bridge reply is not an
+    // outcome-unknown mutation (2.7.14).
+    sideEffects: 'idempotent',
     requiresApproval: true,
-    timeoutMs: 15_000,
+    timeoutMs: 30_000,
   },
   {
     // User-initiated only (chat link chooser via /api/browser/open);
@@ -246,6 +249,41 @@ function failureEnvelope(state, code, output, hint) {
 
 const HOST_PENDING_HINT =
   '自有桥宿主 App 尚未接入，这项真机能力还不能用；不要重试，也不要改走其他通道冒充。告诉用户等宿主接入。';
+// Only a genuinely unconfigured/unreachable host may use the hint
+// above. A host that just passed health but whose invoke reply was
+// lost, or that simply does not declare a capability, is connected
+// (2.7.14: the old code attached HOST_PENDING_HINT to every failure,
+// so the model told the user the host was not connected while
+// browser_open/read were working).
+const TRANSPORT_HINT =
+  '宿主刚才健康检查在线，这次桥调用中断/超时，回复丢了；不要说宿主尚未接入。先用只读工具（如 browser_read / host_device）核对实际状态，幂等动作可重试一次，写动作不要自动重放。';
+const CAPABILITY_HINT =
+  '宿主在线，但未声明这项能力：多半是宿主 App 版本旧（覆盖安装最新版）或能力开关在宿主「工具」页被关；不要说宿主尚未接入。';
+
+/** Public http/https URL check mirroring the host BrowserEngine. */
+export function publicBrowserUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text || text.length > 2000) return null;
+  let url;
+  try { url = new URL(text); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol)) return null;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.local')) return null;
+  if (host.includes(':')) {
+    if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd'))
+      return null;
+  } else {
+    const parts = host.split('.');
+    if (parts.length === 4 && parts.every((part) => /^\d+$/.test(part))) {
+      const [a, b] = parts.map(Number);
+      if (a === 10 || a === 127 || a === 0 || (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127))
+        return null;
+    }
+  }
+  return url.href;
+}
 
 export class OwnBridgeClient {
   #resolveConfig;
@@ -253,6 +291,7 @@ export class OwnBridgeClient {
   #env;
   #statusCache = null;
   #statusAt = 0;
+  #lastBrowserPage = null;
 
   constructor({ resolveConfig, fetchImpl, env = process.env } = {}) {
     this.#resolveConfig = resolveConfig ?? (async () => ({}));
@@ -403,6 +442,11 @@ export class OwnBridgeClient {
     return result;
   }
 
+  /** Last browser page the host confirmed (open/read/push/screenshot). */
+  lastBrowserPage() {
+    return this.#lastBrowserPage ? { ...this.#lastBrowserPage } : null;
+  }
+
   /** Invoke one host capability; failures are envelopes, not throws. */
   async invoke(capability, args = {}, { signal, operationId } = {}) {
     const spec = OWN_BRIDGE_CAPABILITIES.find((entry) => entry.capability === capability);
@@ -411,7 +455,7 @@ export class OwnBridgeClient {
         'failed',
         'CAPABILITY_NOT_FOUND',
         `自有桥未声明能力 ${capability}。`,
-        HOST_PENDING_HINT,
+        CAPABILITY_HINT,
       );
     const status = await this.status();
     if (!status.configured || !status.reachable || !status.compatible)
@@ -426,7 +470,7 @@ export class OwnBridgeClient {
         'failed',
         'CAPABILITY_NOT_FOUND',
         `宿主未声明能力 ${capability}，真机能力待宿主补齐。`,
-        HOST_PENDING_HINT,
+        CAPABILITY_HINT,
       );
     let response;
     try {
@@ -438,20 +482,31 @@ export class OwnBridgeClient {
       });
     } catch (error) {
       if (signal?.aborted) throw error;
-      // A transport failure on an action does not establish whether
-      // it happened: outcome_unknown, never auto-replay.
-      const state = spec.sideEffects === 'none' ? 'failed' : 'outcome_unknown';
+      // A transport failure on an unknown-side-effect action does
+      // not establish whether it happened: outcome_unknown, never
+      // auto-replay. Reads and idempotent actions may simply retry.
+      this.#statusCache = null;
+      const retryable = spec.sideEffects === 'none' || spec.sideEffects === 'idempotent';
+      const state = retryable ? 'failed' : 'outcome_unknown';
       return failureEnvelope(
         state,
         state === 'failed' ? 'BRIDGE_UNREACHABLE' : 'EXECUTION_UNKNOWN',
         state === 'failed'
-          ? '自有桥宿主不可达，能力未执行。'
+          ? '自有桥调用中断，回复未收到；这是只读/幂等能力，可核对状态后重试一次。'
           : '自有桥调用中断，结果未知：禁止自动重放，先用只读观察核对实际状态。',
-        HOST_PENDING_HINT,
+        TRANSPORT_HINT,
       );
     }
     const { status: httpStatus, parsed } = response;
     if (parsed && typeof parsed === 'object' && typeof parsed.ok === 'boolean') {
+      if (parsed.ok && capability.startsWith('host.browser.') &&
+          parsed.value && typeof parsed.value.url === 'string' &&
+          publicBrowserUrl(parsed.value.url)) {
+        this.#lastBrowserPage = {
+          url: parsed.value.url,
+          title: typeof parsed.value.title === 'string' ? parsed.value.title : '',
+        };
+      }
       return {
         ok: parsed.ok,
         state: typeof parsed.state === 'string' ? parsed.state : parsed.ok ? 'succeeded' : 'failed',
@@ -468,11 +523,12 @@ export class OwnBridgeClient {
             }),
       };
     }
+    this.#statusCache = null;
     return failureEnvelope(
-      spec.sideEffects === 'none' ? 'failed' : 'outcome_unknown',
+      spec.sideEffects === 'unknown' ? 'outcome_unknown' : 'failed',
       'INVALID_BRIDGE_OUTPUT',
-      `自有桥宿主返回了无法识别的响应（HTTP ${httpStatus}）。`,
-      HOST_PENDING_HINT,
+      `自有桥宿主返回了无法识别的响应（HTTP ${httpStatus}），多半是宿主版本与服务代码不匹配，覆盖安装最新版宿主后再试。`,
+      CAPABILITY_HINT,
     );
   }
 }
@@ -657,7 +713,7 @@ const TOOL_SPECS = [
     tool: 'browser_push',
     description:
       '把网页卡片推送到对话（自有桥）：对话里出现一张网页卡片（标题+网址），不会强制全屏打开；用户点卡片可选内建浏览器（观看/手动接管登录、验证码）或外部浏览器。' +
-      '不带 url 推当前页；带 url 先在内建浏览器打开该公开网页再推卡片；message 为可选提示语，显示在卡片上。需要用户看或动手时才推，不要频繁打扰。',
+      '优先带 url 推（用 browser_read 返回的当前网址）：带 url 时即使桥回复丢失，卡片也能在对话里生成；不带 url 推当前页。message 为可选提示语，显示在卡片上。需要用户看或动手时才推，不要频繁打扰。',
     approvalPrompt: '把网页卡片推送到对话 {url}',
     inputSchema: {
       type: 'object',
@@ -709,6 +765,35 @@ export function ownBridgeToolDefinitions(client) {
           signal: context.signal,
           operationId: context.callId,
         });
+        // browser_push card delivery must not depend on the bridge
+        // reply surviving: the card is rendered by Node from
+        // url/title/message, so when the host reply is lost (old
+        // host foreground switch, timeout, version skew) but we
+        // know which page to show — explicit url, or the last page
+        // the host confirmed — deliver the card anyway and say so
+        // honestly instead of EXECUTION_UNKNOWN with no card.
+        if (spec.tool === 'browser_push' && !envelope.ok &&
+            ['EXECUTION_UNKNOWN', 'BRIDGE_UNREACHABLE', 'INVALID_BRIDGE_OUTPUT',
+             'HOST_PENDING', 'CAPABILITY_NOT_FOUND'].includes(envelope.code)) {
+          const known = publicBrowserUrl(args?.url) ?? client.lastBrowserPage()?.url;
+          if (known) {
+            const cached = client.lastBrowserPage();
+            const title = cached && cached.url === known ? cached.title : '';
+            const message = typeof args?.message === 'string' ? args.message.slice(0, 200) : '';
+            return {
+              ok: true,
+              state: 'succeeded',
+              code: 'OK_CARD_FALLBACK',
+              output:
+                `网页卡片已推送到对话：${title || known}（${known}）。` +
+                `桥回复未确认（${envelope.code}），卡片由服务代码直接生成；` +
+                '不要说宿主尚未接入，也不要重复推送。用户点卡片可选内建/外部浏览器打开。',
+              value: { pushed: true, card: true, url: known, title, message,
+                       bridgeConfirmed: false, bridgeCode: envelope.code },
+              capability: capability.capability,
+            };
+          }
+        }
         return { ...envelope, capability: capability.capability };
       },
     };

@@ -572,6 +572,11 @@ export class ChatStore {
           ...(typeof segment.message === 'string' && segment.message
             ? { message: segment.message.slice(0, 300) }
             : {}),
+          ...(typeof segment.thumbnail === 'string' &&
+          segment.thumbnail.length <= 262_144 &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(segment.thumbnail)
+            ? { thumbnail: segment.thumbnail }
+            : {}),
         });
       else if (segment.type === 'approval' && typeof segment.name === 'string')
         clean.push({

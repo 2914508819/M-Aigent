@@ -8006,24 +8006,24 @@ select {
 }
 
 /* Webpage card pushed by browser_push + chat link chooser
-   (内建浏览器 / 外部浏览器), 2.7.12 */
+   (内建浏览器 / 外部浏览器), 2.7.12; preview card 2.7.16 */
 .webpage-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  display: grid;
+  gap: 10px;
   width: min(430px, 100%);
   margin-top: 8px;
-  padding: 12px 14px;
+  padding: 14px;
   border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent);
-  border-radius: 16px;
+  border-radius: 20px;
   background: var(--surface);
   color: inherit;
   text-align: left;
-  cursor: pointer;
   font: inherit;
 }
-.webpage-card:active {
-  background: var(--purple-soft);
+.webpage-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 .webpage-card-icon {
   display: grid;
@@ -8031,7 +8031,7 @@ select {
   flex: none;
   width: 40px;
   height: 40px;
-  border-radius: 12px;
+  border-radius: 50%;
   background: var(--purple-soft);
   color: var(--purple);
 }
@@ -8052,6 +8052,44 @@ select {
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+.webpage-card-preview {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--purple-soft);
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+}
+.webpage-card-preview img {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+  object-fit: cover;
+  object-position: top;
+}
+.webpage-card-placeholder {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  min-height: 180px;
+  color: var(--muted);
+  font-size: 0.95em;
+}
+.webpage-card-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.webpage-card-page-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .webpage-card-url {
   font-size: 0.82em;
   color: var(--muted);
@@ -8060,9 +8098,19 @@ select {
   white-space: nowrap;
 }
 .webpage-card-open {
-  flex: none;
-  color: var(--purple);
+  width: 100%;
+  padding: 12px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--purple-soft);
+  color: inherit;
+  font: inherit;
   font-weight: 600;
+  cursor: pointer;
+}
+.webpage-card-open:active,
+.webpage-card-preview:active {
+  filter: brightness(0.97);
 }
 .link-open-backdrop {
   position: fixed;

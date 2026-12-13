@@ -51,6 +51,15 @@ object BrowserEngine {
     @Volatile var loading: Boolean = false
         private set
     @Volatile private var loadError: String? = null
+    // 真接管 (2.7.16): while the user holds control from
+    // BrowserActivity's takeover bar, agent browser_* calls are
+    // refused instead of fighting the user for the shared WebView.
+    // User-initiated paths stay open: external browser, and the
+    // foreground push that opens this page from a chat card.
+    @Volatile var userControl: Boolean = false
+        private set
+
+    fun setUserControl(on: Boolean) { userControl = on }
     @Volatile private var pageLatch: CountDownLatch? = null
 
     const val OFFSCREEN_WIDTH = 1080
@@ -197,6 +206,15 @@ object BrowserEngine {
     /** Bridge entry: host.browser.* dispatch. Runs on a bridge thread. */
     fun invoke(context: Context, capability: String, args: JSONObject): JSONObject =
         lock.withLock {
+            if (userControl && capability != "host.browser.external" &&
+                !(capability == "host.browser.push" &&
+                    args.optBoolean("foreground", false))
+            ) {
+                return@withLock fail(
+                    "USER_TAKEOVER",
+                    "用户正在接管内建浏览器，浏览器工具暂停；等用户点「交还」后再继续，不要重试。",
+                )
+            }
             try {
                 when (capability) {
                     "host.browser.open" -> open(context, args)
@@ -453,12 +471,16 @@ object BrowserEngine {
         )
     }
 
-    private fun screenshot(context: Context): JSONObject {
-        requirePage()?.let { return it }
+    /**
+     * Draw the shared WebView to a JPEG (base64). Blocking; runs the
+     * draw on the main thread. Null when capture fails/times out.
+     */
+    private fun captureJpeg(
+        context: Context, maxWidth: Int, quality: Int,
+    ): JSONObject? {
         val view = ensure(context)
         val latch = CountDownLatch(1)
         var payload: JSONObject? = null
-        var error: String? = null
         main.post {
             try {
                 layoutOffscreen(view)
@@ -468,13 +490,14 @@ object BrowserEngine {
                 val canvas = Canvas(bitmap)
                 canvas.drawColor(android.graphics.Color.WHITE)
                 view.draw(canvas)
-                val scaled = if (width > 1080) {
+                val scaled = if (width > maxWidth) {
                     Bitmap.createScaledBitmap(
-                        bitmap, 1080, (height * 1080 / width).coerceAtLeast(1), true,
+                        bitmap, maxWidth,
+                        (height * maxWidth / width).coerceAtLeast(1), true,
                     )
                 } else bitmap
                 val bytes = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, bytes)
                 payload = JSONObject()
                     .put("format", "jpeg")
                     .put("encoding", "base64")
@@ -483,15 +506,20 @@ object BrowserEngine {
                     .put("url", currentUrl)
                     .put("title", currentTitle)
                     .put("image", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
-            } catch (e: Exception) {
-                error = e.message
+            } catch (_: Exception) {
+                payload = null
             } finally {
                 latch.countDown()
             }
         }
         latch.await(20, TimeUnit.SECONDS)
-        val shot = payload
-            ?: return fail("SCREENSHOT_FAILED", "网页截图失败：${error ?: "超时"}")
+        return payload
+    }
+
+    private fun screenshot(context: Context): JSONObject {
+        requirePage()?.let { return it }
+        val shot = captureJpeg(context, 1080, 70)
+            ?: return fail("SCREENSHOT_FAILED", "网页截图失败：超时或绘制失败")
         return ok(
             "网页截图 ${shot.optInt("width")}x${shot.optInt("height")}（JPEG base64 在 value.image）",
             shot,
@@ -543,15 +571,24 @@ object BrowserEngine {
         val shownUrl = if (reloading) (url ?: currentUrl)
             else currentUrl.ifEmpty { url ?: "" }
         if (!args.optBoolean("foreground", false)) {
+            // Card preview (2.7.16): a downscaled real screenshot of
+            // the page as it stands (720 wide, JPEG q60, tens of KB)
+            // rides along so the chat card shows the page, not just
+            // an icon. Still loading: no thumbnail rather than a
+            // blank/stale image pretending to be the page.
+            val thumbnail = if (loading) null
+                else captureJpeg(context, 720, 60)?.optString("image")
+                    ?.takeIf { it.isNotEmpty() && it.length <= 262_144 }
+            val value = JSONObject()
+                .put("pushed", true)
+                .put("card", true)
+                .put("url", shownUrl)
+                .put("title", currentTitle)
+                .put("message", message)
+            if (thumbnail != null) value.put("thumbnail", thumbnail)
             return ok(
-                "已把网页卡片推送到对话：${currentTitle.ifEmpty { shownUrl }}（$shownUrl），" +
-                    "用户点卡片可选内建/外部浏览器打开。",
-                JSONObject()
-                    .put("pushed", true)
-                    .put("card", true)
-                    .put("url", shownUrl)
-                    .put("title", currentTitle)
-                    .put("message", message),
+                "网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。",
+                value,
             )
         }
         val intent = Intent(context, BrowserActivity::class.java).apply {

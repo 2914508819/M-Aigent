@@ -38,6 +38,8 @@ export type ReplySegment =
       url: string;
       title?: string;
       message?: string;
+      /** Real page preview, JPEG base64 (no data: prefix). */
+      thumbnail?: string;
     }
   | {
       type: 'approval';

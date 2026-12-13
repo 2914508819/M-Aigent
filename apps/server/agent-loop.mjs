@@ -790,9 +790,30 @@ export async function runAgentLoop({
           ...(typeof payload.message === 'string' && payload.message
             ? { message: payload.message.slice(0, 300) }
             : {}),
+          // Real page preview from the host (720-wide JPEG base64,
+          // 2.7.16); fallback cards have none and render a
+          // placeholder instead of a fake/stale image.
+          ...(typeof payload.thumbnail === 'string' &&
+          payload.thumbnail.length <= 262_144 &&
+          /^[A-Za-z0-9+/]+={0,2}$/.test(payload.thumbnail)
+            ? { thumbnail: payload.thumbnail }
+            : {}),
         };
         segments.push(card);
         sendEvent('webpage_card', card);
+      }
+      // browser_push: the model only needs the human sentence.
+      // The raw envelope carries internal codes, bridge state and
+      // now a base64 thumbnail — all of which used to leak into
+      // the reply verbatim (or burn context).
+      if (displayName === 'browser_push') {
+        return finish(
+          'succeeded',
+          typeof envelope?.output === 'string' && envelope.output
+            ? envelope.output
+            : '网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。',
+          resultSummary(displayName, payload ?? value, 'succeeded'),
+        );
       }
       return finish(
         'succeeded',

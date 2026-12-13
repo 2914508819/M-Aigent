@@ -12,10 +12,12 @@ import {
 // browser is a user-initiated capability, not a model tool.
 test('browser_push：网页卡片进 segments 并发 webpage_card 事件', async () => {
   const events = [];
+  const modelSeen = [];
   let round = 0;
   const result = await runAgentLoop({
     modelGateway: {
-      chat: async () => {
+      chat: async (request) => {
+        modelSeen.push(JSON.stringify(request));
         round += 1;
         if (round === 1)
           return {
@@ -64,6 +66,7 @@ test('browser_push：网页卡片进 segments 并发 webpage_card 事件', async
                 url: 'https://example.com/',
                 title: 'Example Domain',
                 message: '看看这个',
+                thumbnail: 'aGVsbG8tdGh1bWI=',
               },
             },
           },
@@ -86,10 +89,15 @@ test('browser_push：网页卡片进 segments 并发 webpage_card 事件', async
     url: 'https://example.com/',
     title: 'Example Domain',
     message: '看看这个',
+    thumbnail: 'aGVsbG8tdGh1bWI=',
   });
   const live = events.find((entry) => entry.event === 'webpage_card');
   assert.equal(live?.data.url, 'https://example.com/');
   assert.equal(live?.data.title, 'Example Domain');
+  assert.equal(live?.data.thumbnail, 'aGVsbG8tdGh1bWI=');
+  // 2.7.16: the model only ever sees the human sentence — no
+  // envelope codes, no base64 thumbnail to recite or burn context.
+  assert.doesNotMatch(modelSeen.at(-1), /OK_CARD_FALLBACK|BRIDGE_UNREACHABLE|aGVsbG8tdGh1bWI=/);
 });
 
 test('host.browser.external：用户点链接专用，不是模型工具', async () => {
@@ -215,7 +223,13 @@ test('browser_push 桥回复丢失：带 url 仍生成卡片，提示不误导�
   assert.equal(withUrl.code, 'OK_CARD_FALLBACK');
   assert.equal(withUrl.value.url, 'https://example.com/');
   assert.equal(withUrl.value.bridgeConfirmed, false);
-  assert.match(withUrl.output, /不要说宿主尚未接入/);
+  assert.equal(withUrl.value.thumbnail, undefined, 'fallback 无截图不许假图');
+  assert.doesNotMatch(
+    withUrl.output,
+    /OK_CARD_FALLBACK|BRIDGE_UNREACHABLE|桥回复|宿主尚未接入/,
+    'output 只留人话，内部码只在 value.bridgeCode',
+  );
+  assert.match(withUrl.output, /网页卡片已推送到对话/);
   // No url and no confirmed page yet: honest failure, retryable,
   // and the hint must not claim the host is not connected.
   const bare = await push.execute({}, { callId: 'c-push-2' });

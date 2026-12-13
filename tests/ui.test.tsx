@@ -5153,6 +5153,12 @@ test('网页卡片与链接弹窗：点卡片/外链选内建或外部浏览器�
                 url: 'https://example.com/',
                 title: 'Example Domain',
                 message: '看看这个',
+                thumbnail: 'aGVsbG8tdGh1bWI=',
+              } as any,
+              {
+                type: 'webpage',
+                url: 'https://example.org/',
+                title: 'No Preview',
               } as any,
               { type: 'text', text: '链接在这：[示例](https://example.org/page)' } as any,
             ]}
@@ -5163,9 +5169,17 @@ test('网页卡片与链接弹窗：点卡片/外链选内建或外部浏览器�
     await waitFor(() => assert.ok(document.querySelector('.webpage-card')));
     assert.match(document.querySelector('.webpage-card')?.textContent ?? '', /Example Domain/);
     assert.match(document.querySelector('.webpage-card')?.textContent ?? '', /看看这个/);
+    // 2.7.16: real preview image + full-width 打开浏览器 button;
+    // a card without a thumbnail shows the honest placeholder.
+    const preview = document.querySelector('.webpage-card-preview img') as HTMLImageElement;
+    assert.ok(preview, '带缩略图的卡片要有预览图');
+    assert.match(preview.src, /^data:image\/jpeg;base64,aGVsbG8tdGh1bWI=$/);
+    assert.ok(document.querySelector('.webpage-card-placeholder'), '无图卡片占位');
     const user = userEvent.setup();
-    // Card tap -> chooser, internal choice goes to the host endpoint.
-    await user.click(document.querySelector('.webpage-card') as HTMLElement);
+    // 打开浏览器 button -> chooser, internal choice to the host.
+    await user.click(
+      document.querySelector('.webpage-card-open') as HTMLElement,
+    );
     await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '打开链接' })));
     await user.click(screen.getByRole('button', { name: /内建浏览器/ }));
     await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null));

@@ -89,7 +89,7 @@ export type StreamingTimelineItem =
       text: string;
       attachments?: import('./domain/types').MessageAttachment[];
     }
-  | { kind: 'webpage'; url: string; title?: string; message?: string }
+  | { kind: 'webpage'; url: string; title?: string; message?: string; thumbnail?: string }
   | { kind: 'note'; text: string };
 const emptyStreaming = (): StreamingState => ({
   text: '',
@@ -710,6 +710,7 @@ export function useConversations({
                     url: event.url,
                     ...(event.title ? { title: event.title } : {}),
                     ...(event.message ? { message: event.message } : {}),
+                    ...(event.thumbnail ? { thumbnail: event.thumbnail } : {}),
                   },
                 ],
               },

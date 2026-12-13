@@ -139,7 +139,10 @@ function validConversation(value: unknown): value is ServerConversation {
                     typeof segment.url === 'string' &&
                     /^https?:\/\//i.test(segment.url) &&
                     (segment.title === undefined || typeof segment.title === 'string') &&
-                    (segment.message === undefined || typeof segment.message === 'string')) ||
+                    (segment.message === undefined || typeof segment.message === 'string') &&
+                    (segment.thumbnail === undefined ||
+                      (typeof segment.thumbnail === 'string' &&
+                        segment.thumbnail.length <= 262_144))) ||
                   ((segment.type === 'tool' || segment.type === 'approval') &&
                     typeof segment.name === 'string')),
             ))),
@@ -515,7 +518,7 @@ export interface StreamHandlers {
     text: string;
     attachments?: import('./domain/types').MessageAttachment[];
   }) => void;
-  onWebpageCard?: (event: { url: string; title?: string; message?: string }) => void;
+  onWebpageCard?: (event: { url: string; title?: string; message?: string; thumbnail?: string }) => void;
   signal?: AbortSignal;
 }
 
@@ -690,6 +693,10 @@ async function streamReply(
             ...(typeof parsed.title === 'string' && parsed.title ? { title: parsed.title } : {}),
             ...(typeof parsed.message === 'string' && parsed.message
               ? { message: parsed.message }
+              : {}),
+            ...(typeof parsed.thumbnail === 'string' &&
+            parsed.thumbnail.length <= 262_144
+              ? { thumbnail: parsed.thumbnail }
               : {}),
           });
       } else if (event === 'append_injected' || event === 'append_next_turn') {

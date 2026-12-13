@@ -672,6 +672,7 @@ export function HistorySegments({
           url={segment.url}
           title={segment.title}
           message={segment.message}
+          thumbnail={segment.thumbnail}
         />,
       );
     else if (segment.type === 'append')
@@ -1578,6 +1579,7 @@ export function ChatPage({
                 url={item.url}
                 title={item.title}
                 message={item.message}
+                thumbnail={item.thumbnail}
               />,
             );
           } else if (item.kind === 'append') {

@@ -784,10 +784,14 @@ export function ownBridgeToolDefinitions(client) {
               ok: true,
               state: 'succeeded',
               code: 'OK_CARD_FALLBACK',
+              // Model-facing output is human words only (2.7.16):
+              // internal codes (OK_CARD_FALLBACK/BRIDGE_UNREACHABLE)
+              // and bridge mechanics used to ride along here and
+              // the model recited them to the user. The code stays
+              // in value.bridgeCode, which agent-loop never shows
+              // the model for browser_push.
               output:
-                `网页卡片已推送到对话：${title || known}（${known}）。` +
-                `桥回复未确认（${envelope.code}），卡片由服务代码直接生成；` +
-                '不要说宿主尚未接入，也不要重复推送。用户点卡片可选内建/外部浏览器打开。',
+                '网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。',
               value: { pushed: true, card: true, url: known, title, message,
                        bridgeConfirmed: false, bridgeCode: envelope.code },
               capability: capability.capability,

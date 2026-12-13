@@ -526,3 +526,163 @@ test('assist 接管取消倒计时，交还唤醒 AI', async (t) => {
   assert.ok(controlRows.length >= 2);
   assert.ok(controlRows.every((message) => message.hidden === true));
 });
+
+// 2.7.19: the webpage card is a live window, not a static
+// screenshot. host.browser.preview is a user-UI capability (no
+// model tool), proxied by GET /api/browser/preview.
+test('实时预览：preview 能力非模型工具，接口代理一帧', async (t) => {
+  assert.ok(
+    OWN_BRIDGE_CAPABILITIES.some((entry) => entry.capability === 'host.browser.preview'),
+  );
+  const probe = new OwnBridgeClient({ env: {} });
+  assert.ok(
+    !ownBridgeToolDefinitions(probe).some((entry) => entry.name === 'browser_preview'),
+    'preview 不下发给模型',
+  );
+  const http = await import('node:http');
+  const seen = [];
+  const bridge = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      const send = (payload) => {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify(payload));
+      };
+      if (request.url === '/bridge/v1/health')
+        return send({
+          protocol: 1,
+          host: { app: 'M-Aigent' },
+          capabilities: ['host.browser.preview'],
+        });
+      seen.push(JSON.parse(body));
+      return send({
+        ok: true, state: 'succeeded', code: 'OK', output: '实时预览帧',
+        value: {
+          url: 'https://www.baidu.com/', title: '百度一下', loading: false,
+          userControl: false, width: 540, height: 960, image: 'aGVsbG8=',
+        },
+      });
+    });
+  });
+  await new Promise((resolve) => bridge.listen(0, '127.0.0.1', resolve));
+  const { createApp } = await import('../apps/server/app.mjs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { mkdtemp, mkdir, rm } = await import('node:fs/promises');
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-browser-preview-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const previous = process.env.MAIGENT_BRIDGE_URL;
+  process.env.MAIGENT_BRIDGE_URL = `http://127.0.0.1:${bridge.address().port}`;
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async () => ({ model: 'fake/m', content: '好' }),
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    bridge.close();
+    if (previous === undefined) delete process.env.MAIGENT_BRIDGE_URL;
+    else process.env.MAIGENT_BRIDGE_URL = previous;
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const response = await fetch(
+    `http://127.0.0.1:${app.address().port}/api/browser/preview`,
+  );
+  assert.equal(response.status, 200);
+  const envelope = await response.json();
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.value.image, 'aGVsbG8=');
+  assert.equal(envelope.value.title, '百度一下');
+  assert.equal(seen.at(-1).capability, 'host.browser.preview');
+});
+
+// 2.7.19: the handover wake turn streams live. It has no SSE
+// client, so the generation endpoint serves a snapshot (text /
+// tool steps) the chat polls — output appears while the agent
+// works, not only when the finished reply lands.
+test('交还唤醒实时输出：generation 接口带 live 快照', async (t) => {
+  const { createApp } = await import('../apps/server/app.mjs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { mkdtemp, mkdir, rm } = await import('node:fs/promises');
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-browser-live-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async () => ({ model: 'fake/m', content: '不该走非流式' }),
+      chatStream: async (input, { onDelta }) => {
+        onDelta('正在核对页面…');
+        await gate;
+        onDelta('核对完了，继续原任务。');
+        return { model: 'fake/m', content: '正在核对页面…核对完了，继续原任务。' };
+      },
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    release();
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+  const post = (body) =>
+    fetch(`${url}/api/browser/control-event`, {
+      method: 'POST', headers, body: JSON.stringify(body),
+    });
+  const takeover = await (await post({
+    event: 'takeover', url: 'https://example.com/', title: 'Example Domain',
+    eventId: 'evt-live-takeover',
+  })).json();
+  const handover = await (await post({
+    event: 'handover', url: 'https://example.com/', title: 'Example Domain',
+    eventId: 'evt-live-handover',
+  })).json();
+  assert.equal(handover.delivered, 'wake');
+  // While the woken turn is still working, its partial output is
+  // already visible through the generation endpoint.
+  let live = null;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const status = await (
+      await fetch(`${url}/api/conversations/${takeover.conversationId}/generation`)
+    ).json();
+    if (status.active && status.live?.text) { live = status; break; }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(live, '干活中就能看到 live 快照');
+  assert.equal(live.browserWake, true);
+  assert.match(live.live.text, /正在核对页面/);
+  release();
+  let done = false;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const list = await (await fetch(`${url}/api/conversations`)).json();
+    const conversation = list.conversations.find(
+      (entry) => entry.id === takeover.conversationId,
+    );
+    if (conversation?.messages.some(
+      (message) => message.role === 'assistant' && /核对完了/.test(message.text),
+    )) { done = true; break; }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(done, '唤醒回复最终落盘');
+});

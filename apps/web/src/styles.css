@@ -8053,6 +8053,7 @@ select {
   overflow-wrap: anywhere;
 }
 .webpage-card-preview {
+  position: relative;
   display: block;
   width: 100%;
   padding: 0;
@@ -8070,6 +8071,18 @@ select {
   max-height: 420px;
   object-fit: cover;
   object-position: top;
+}
+.webpage-card-live {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgb(20 18 30 / 72%);
+  color: #fff;
+  font-size: 0.78em;
+  font-weight: 600;
+  pointer-events: none;
 }
 .webpage-card-placeholder {
   display: grid;

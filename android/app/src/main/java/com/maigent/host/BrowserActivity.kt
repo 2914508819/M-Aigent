@@ -51,6 +51,7 @@ class BrowserActivity : Activity() {
     private lateinit var takeoverButton: TextView
     private lateinit var handoverButton: TextView
     private lateinit var bar: LinearLayout
+    private lateinit var shield: View
     private var editing = false
 
     private val hideBar = Runnable {
@@ -100,6 +101,8 @@ class BrowserActivity : Activity() {
             // offers 接管.
             takeoverButton.visibility = if (control) View.GONE else View.VISIBLE
             handoverButton.visibility = if (control) View.VISIBLE else View.GONE
+            if (::shield.isInitialized)
+                shield.visibility = if (control) View.GONE else View.VISIBLE
             handler.postDelayed(this, 600)
         }
     }
@@ -181,6 +184,7 @@ class BrowserActivity : Activity() {
             visibility = View.GONE
             setOnClickListener {
                 BrowserEngine.setUserControl(false, this@BrowserActivity)
+                if (::shield.isInitialized) shield.visibility = View.VISIBLE
                 handler.removeCallbacks(ticker)
                 handler.post(ticker)
                 handler.removeCallbacks(hideBar)
@@ -306,6 +310,7 @@ class BrowserActivity : Activity() {
             setPadding(dp(22), dp(10), dp(22), dp(10))
             setOnClickListener {
                 BrowserEngine.setUserControl(true, this@BrowserActivity)
+                if (::shield.isInitialized) shield.visibility = View.GONE
                 handler.removeCallbacks(ticker)
                 handler.post(ticker)
                 showBar()
@@ -328,6 +333,32 @@ class BrowserActivity : Activity() {
             ) showBar()
             false
         }
+        // Touch shield (2.7.19): before 接管 the page is watch-only.
+        // Taps/swipes used to fall straight through to the WebView,
+        // so the user could click and type without ever taking
+        // control — fighting the agent and skipping the takeover
+        // notification entirely. The shield eats page touches (and
+        // reveals the takeover bar) until control is taken; then it
+        // lifts and the page is fully interactive.
+        shield = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            visibility =
+                if (BrowserEngine.userControl) View.GONE else View.VISIBLE
+            setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                    event.actionMasked == MotionEvent.ACTION_MOVE
+                ) showBar()
+                true
+            }
+        }
+        holder.addView(
+            shield,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         showPushMessage(intent)
         if (BrowserEngine.currentUrl.isEmpty()) {
             expandSearch()

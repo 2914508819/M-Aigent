@@ -246,8 +246,21 @@ object BrowserEngine {
             .put("code", code).put("output", output)
 
     /** Bridge entry: host.browser.* dispatch. Runs on a bridge thread. */
-    fun invoke(context: Context, capability: String, args: JSONObject): JSONObject =
-        lock.withLock {
+    fun invoke(context: Context, capability: String, args: JSONObject): JSONObject {
+        // Live card preview (2.7.19): a small window into what the
+        // browser is doing right now. It must not queue behind the
+        // operation lock (a long open/type would freeze the window
+        // exactly while there is something to watch) and must keep
+        // working during user takeover (watching the user operate
+        // is the point). Capture itself runs on the main thread.
+        if (capability == "host.browser.preview") {
+            return try {
+                preview(context)
+            } catch (e: Exception) {
+                fail("BROWSER_FAILED", "实时预览失败：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+        return lock.withLock {
             if (userControl && capability != "host.browser.external" &&
                 !(capability == "host.browser.push" &&
                     args.optBoolean("foreground", false))
@@ -272,6 +285,26 @@ object BrowserEngine {
                 fail("BROWSER_FAILED", "内建浏览器执行失败：${e.message ?: e.javaClass.simpleName}")
             }
         }
+    }
+
+    /** One live-preview frame: current page, small and cheap. */
+    private fun preview(context: Context): JSONObject {
+        if (currentUrl.isEmpty())
+            return fail("NO_PAGE", "内建浏览器还没有打开页面。")
+        val shot = captureJpeg(context, 540, 55, timeoutMs = 5_000)
+            ?: return fail("PREVIEW_FAILED", "实时预览帧捕获失败。")
+        return ok(
+            "实时预览帧",
+            JSONObject()
+                .put("url", currentUrl)
+                .put("title", currentTitle)
+                .put("loading", loading)
+                .put("userControl", userControl)
+                .put("width", shot.optInt("width"))
+                .put("height", shot.optInt("height"))
+                .put("image", shot.optString("image")),
+        )
+    }
 
     private fun onMain(context: Context, block: (WebView) -> Unit) {
         val view = ensure(context)
@@ -518,7 +551,7 @@ object BrowserEngine {
      * draw on the main thread. Null when capture fails/times out.
      */
     private fun captureJpeg(
-        context: Context, maxWidth: Int, quality: Int,
+        context: Context, maxWidth: Int, quality: Int, timeoutMs: Long = 20_000,
     ): JSONObject? {
         val view = ensure(context)
         val latch = CountDownLatch(1)
@@ -554,7 +587,7 @@ object BrowserEngine {
                 latch.countDown()
             }
         }
-        latch.await(20, TimeUnit.SECONDS)
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         return payload
     }
 
@@ -617,11 +650,18 @@ object BrowserEngine {
             // Card preview (2.7.16): a downscaled real screenshot of
             // the page as it stands (720 wide, JPEG q60, tens of KB)
             // rides along so the chat card shows the page, not just
-            // an icon. Still loading: no thumbnail rather than a
-            // blank/stale image pretending to be the page.
-            val thumbnail = if (loading) null
-                else captureJpeg(context, 720, 60)?.optString("image")
-                    ?.takeIf { it.isNotEmpty() && it.length <= 262_144 }
+            // an icon. A page still loading at push time (2.7.19:
+            // browser_open timed out its wait, then push found
+            // loading=true and shipped a placeholder card) gets a
+            // bounded extra wait for the paint, then is captured as
+            // it stands; an oversized capture retries smaller
+            // instead of dropping the preview entirely.
+            if (loading) waitPage(6_000, settleMs = 400)
+            val thumbnail = listOf(720 to 60, 480 to 50, 360 to 45)
+                .firstNotNullOfOrNull { (width, quality) ->
+                    captureJpeg(context, width, quality)?.optString("image")
+                        ?.takeIf { it.isNotEmpty() && it.length <= 262_144 }
+                }
             val value = JSONObject()
                 .put("pushed", true)
                 .put("card", true)

@@ -230,10 +230,39 @@ export async function stopGeneration(conversationId: string) {
     {},
   );
 }
+/** Live snapshot of a server-side wake turn (browser handover /
+ * assist timeout): no SSE client exists for it, so the chat polls
+ * this and renders the streaming bubble from the snapshot. */
+export interface LiveGenerationSnapshot {
+  text: string;
+  reasoning: string;
+  toolSteps: Array<{
+    callId: string;
+    name: string;
+    argumentsSummary: string;
+    risk: 'read' | 'write' | 'execute';
+    status: 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'denied' | 'timeout';
+    durationMs?: number;
+    summary?: string;
+  }>;
+  approvals: ApprovalRequestEvent[];
+  timeline: Array<
+    | { kind: 'text'; text: string }
+    | { kind: 'tool'; callId: string }
+    | { kind: 'approval'; approvalId: string }
+    | { kind: 'webpage'; url: string; title?: string; message?: string; thumbnail?: string }
+    | { kind: 'note'; text: string }
+  >;
+  toolsFallback?: string;
+}
 export async function generationStatus(conversationId: string) {
-  return request<{ active: boolean; startedAt: string | null; queuedAppends: number }>(
-    `/api/conversations/${encodeURIComponent(conversationId)}/generation`,
-  );
+  return request<{
+    active: boolean;
+    startedAt: string | null;
+    queuedAppends: number;
+    browserWake?: boolean;
+    live?: LiveGenerationSnapshot | null;
+  }>(`/api/conversations/${encodeURIComponent(conversationId)}/generation`);
 }
 export async function appendMessage(
   conversationId: string,

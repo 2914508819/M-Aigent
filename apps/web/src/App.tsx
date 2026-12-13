@@ -291,7 +291,10 @@ export function App() {
   const chatSending =
     chats.outbox.some(
       (message) => message.conversationId === activeConversation.id && message.status === 'sending',
-    ) || chats.regenerating.has(activeConversation.id);
+    ) ||
+    chats.regenerating.has(activeConversation.id) ||
+    // Browser handover wake turn running server-side (2.7.19).
+    chats.wakeActive.has(activeConversation.id);
   const aiStatus = deriveAiStatus(chatSending, chats.streaming[activeConversation.id]);
   const [aiStatusSince, setAiStatusSince] = useState<{ id: string; at: number } | null>(null);
   const [aiStatusNow, setAiStatusNow] = useState(() => Date.now());

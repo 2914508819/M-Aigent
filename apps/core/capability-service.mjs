@@ -380,6 +380,10 @@ export async function createCapabilityService(options) {
       if (mode === 'external') return ownBridgeClient.invoke('host.browser.external', { url });
       return ownBridgeClient.invoke('host.browser.push', { url, foreground: true });
     },
+    // One live-preview frame for the webpage card window (2.7.19).
+    async browserPreview() {
+      return ownBridgeClient.invoke('host.browser.preview', {});
+    },
     recordToolLog(entry) {
       return toolSettings.record(entry);
     },

@@ -207,6 +207,11 @@ export function useConversations({
   const [regenerating, setRegenerating] = useState<ReadonlySet<string>>(new Set());
   const decidedApprovals = useRef(new Set<string>());
   const [streaming, setStreaming] = useState<Record<string, StreamingState>>({});
+  // Conversations with a server-side browser wake turn running
+  // (handover / assist timeout): counts as AI working for the
+  // status bar, composer and pause button, like a local send.
+  const [wakeActive, setWakeActive] = useState<ReadonlySet<string>>(new Set());
+  const wakeStreamingIds = useRef(new Set<string>());
   // Per-conversation usage totals (upstream usage when reported), kept
   // locally for the composer stats line.
   const [usageStats, setUsageStats] = useState<Record<string, UsageStats>>(() => {
@@ -337,6 +342,16 @@ export function useConversations({
   // built-in browser), and keep polling while a handover message is
   // still waiting for the woken reply. Quiet: no loading flicker,
   // and apply() protects in-flight sends.
+  const wakeConversationIds = state.projects.flatMap((project) =>
+    project.conversations
+      .filter((conversation) => {
+        const last = conversation.messages.at(-1);
+        return Boolean(
+          last && last.role === 'user' && last.hidden && last.text.startsWith('[内建浏览器]'),
+        );
+      })
+      .map((conversation) => conversation.id),
+  );
   const awaitingBrowserReply = state.projects.some((project) =>
     project.conversations.some((conversation) => {
       const last = conversation.messages.at(-1);
@@ -375,6 +390,74 @@ export function useConversations({
     }, 3000);
     return () => clearInterval(timer);
   }, [runtime, refresh, awaitingBrowserReply]);
+  // Live output for the wake turn (2.7.19): it runs server-side
+  // with no SSE stream here, so poll its snapshot from the
+  // generation endpoint and render the normal streaming bubble
+  // (tool steps + text as they happen) instead of showing nothing
+  // until the finished reply lands. On settle, refresh history
+  // and drop the snapshot so the reply is not shown twice.
+  const wakeIdsKey = wakeConversationIds.join('|');
+  useEffect(() => {
+    if (!runtime || !wakeIdsKey) return;
+    let stopped = false;
+    const ids = wakeIdsKey.split('|');
+    const poll = async () => {
+      for (const id of ids) {
+        if (stopped) return;
+        const status = await generationStatus(id).catch(() => null);
+        if (stopped || !status) continue;
+        if (status.active) {
+          const alreadyStreaming = wakeStreamingIds.current.has(id);
+          wakeStreamingIds.current.add(id);
+          setWakeActive((current) =>
+            current.has(id) ? current : new Set([...current, id]),
+          );
+          if (status.live) {
+            const live = status.live;
+            setStreaming((current) => ({
+              ...current,
+              [id]: {
+                text: live.text ?? '',
+                reasoning: live.reasoning ?? '',
+                toolSteps: live.toolSteps ?? [],
+                approvals: live.approvals ?? [],
+                timeline: live.timeline ?? [],
+                ...(live.toolsFallback ? { toolsFallback: live.toolsFallback } : {}),
+              },
+            }));
+          } else if (!alreadyStreaming) {
+            setStreaming((current) =>
+              current[id] ? current : { ...current, [id]: emptyStreaming() },
+            );
+          }
+        } else if (wakeStreamingIds.current.has(id)) {
+          wakeStreamingIds.current.delete(id);
+          setWakeActive((current) => {
+            if (!current.has(id)) return current;
+            const next = new Set(current);
+            next.delete(id);
+            return next;
+          });
+          await refresh(runtime, true).catch(() => {});
+          if (!stopped)
+            setStreaming((current) => {
+              if (!current[id]) return current;
+              const next = { ...current };
+              delete next[id];
+              return next;
+            });
+        }
+      }
+    };
+    void poll();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void poll();
+    }, 1000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [runtime, refresh, wakeIdsKey]);
 
   const ensureProject = useCallback(async (projectId: string) => {
     const records = await loadConversations();
@@ -1520,6 +1603,7 @@ export function useConversations({
     rollbackMessage,
     editMessage,
     streaming,
+    wakeActive,
     usageStats,
     stopStreaming,
     decideApproval,

@@ -7,8 +7,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -64,28 +64,57 @@ class BridgeServer(private val context: Context) {
     private fun handle(client: Socket) {
         client.use { sock ->
             try {
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-                val requestLine = reader.readLine() ?: return
-                val parts = requestLine.split(" ")
+                // Byte-accurate request read (2.7.19): Content-Length
+                // counts BYTES, but the old code read that many CHARS
+                // through a UTF-8 reader. Any invoke whose JSON held
+                // Chinese (browser_push message, browser_type text)
+                // therefore blocked waiting for characters that would
+                // never arrive, until Node timed out and closed —
+                // only then did the invoke run, against a dead socket:
+                // card fallback with no thumbnail, EXECUTION_UNKNOWN
+                // for typing that had actually happened. Read the
+                // header block and body as raw bytes, decode after.
+                sock.soTimeout = 60_000
+                val input = BufferedInputStream(sock.getInputStream())
+                val headBytes = ByteArrayOutputStream()
+                var matched = 0
+                while (headBytes.size() < 65_536) {
+                    val b = input.read()
+                    if (b < 0) break
+                    headBytes.write(b)
+                    matched = when {
+                        matched == 0 && b == '\r'.code -> 1
+                        matched == 1 && b == '\n'.code -> 2
+                        matched == 2 && b == '\r'.code -> 3
+                        matched == 3 && b == '\n'.code -> 4
+                        b == '\r'.code -> 1
+                        else -> 0
+                    }
+                    if (matched == 4) break
+                }
+                val headLines = headBytes.toString(Charsets.UTF_8.name())
+                    .split("\r\n")
+                val parts = (headLines.firstOrNull() ?: "").split(" ")
                 val method = parts.getOrNull(0) ?: ""
                 val path = parts.getOrNull(1) ?: ""
                 val headers = mutableMapOf<String, String>()
-                while (true) {
-                    val line = reader.readLine() ?: break
+                for (line in headLines.drop(1)) {
                     if (line.isEmpty()) break
                     val idx = line.indexOf(':')
                     if (idx > 0) headers[line.substring(0, idx).trim().lowercase()] =
                         line.substring(idx + 1).trim()
                 }
-                val length = headers["content-length"]?.toIntOrNull() ?: 0
-                val bodyChars = CharArray(length.coerceIn(0, 1_048_576))
+                val length = (headers["content-length"]?.toIntOrNull() ?: 0)
+                    .coerceIn(0, 1_048_576)
+                val bodyBytes = ByteArray(length)
                 var read = 0
-                while (read < bodyChars.size) {
-                    val n = reader.read(bodyChars, read, bodyChars.size - read)
+                while (read < length) {
+                    val n = input.read(bodyBytes, read, length - read)
                     if (n < 0) break
                     read += n
                 }
-                val body = String(bodyChars, 0, read)
+                val body = String(bodyBytes, 0, read, Charsets.UTF_8)
+                sock.soTimeout = 0
 
                 val expectedToken = Prefs.bridgeToken(context)
                 if (expectedToken.isNotEmpty() &&

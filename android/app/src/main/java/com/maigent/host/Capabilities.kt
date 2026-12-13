@@ -37,6 +37,7 @@ object Capabilities {
         Spec("host.browser.screenshot", "网页截图", "截内建浏览器当前页", false),
         Spec("host.browser.push", "推送网页", "把网页卡片推送到对话，用户点卡片默认内建浏览器打开", false),
         Spec("host.browser.external", "外部浏览器", "内建浏览器菜单里用系统浏览器打开网页", false),
+        Spec("host.browser.preview", "网页实时预览", "对话网页卡片实时显示内建浏览器当前画面", false),
         Spec("host.ask", "询问用户", "弹窗向用户提问（需授权）", true),
         Spec("host.location", "定位", "读取当前位置（需定位授权）", true),
     )

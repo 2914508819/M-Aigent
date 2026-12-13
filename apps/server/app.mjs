@@ -789,13 +789,93 @@ export async function createApp(options = {}) {
     const generationId = randomUUID();
     const controller = new AbortController();
     const startedAt = Date.now();
+    // Live snapshot of the woken turn (2.7.19): this run has no
+    // SSE client, so its deltas/tool steps used to be discarded
+    // and the chat showed nothing until the finished reply landed
+    // （交还后 AI 干活没输出，干完才显示）. The run now records a
+    // snapshot the generation endpoint serves; the chat page polls
+    // it and renders the same streaming bubble as a normal send.
+    const live = { text: '', reasoning: '', toolSteps: [], approvals: [], timeline: [] };
+    const liveText = (text) => {
+      live.text += text;
+      const last = live.timeline.at(-1);
+      if (last?.kind === 'text') last.text += text;
+      else live.timeline.push({ kind: 'text', text });
+    };
+    const liveEvent = (event, data) => {
+      if (event === 'tool_call') {
+        const exists = live.toolSteps.some((step) => step.callId === data.callId);
+        if (exists) {
+          for (const step of live.toolSteps)
+            if (step.callId === data.callId) step.status = data.status;
+        } else {
+          live.toolSteps.push({
+            callId: data.callId,
+            name: data.name,
+            argumentsSummary: data.argumentsSummary ?? '',
+            risk: data.risk ?? 'write',
+            status: data.status,
+          });
+          live.timeline.push({ kind: 'tool', callId: data.callId });
+        }
+      } else if (event === 'tool_result') {
+        const step = live.toolSteps.find((entry) => entry.callId === data.callId);
+        if (step) {
+          step.status = data.status;
+          step.durationMs = data.durationMs;
+          step.summary = data.summary;
+        } else {
+          live.toolSteps.push({
+            callId: data.callId,
+            name: data.name,
+            argumentsSummary: '',
+            risk: 'write',
+            status: data.status,
+            durationMs: data.durationMs,
+            summary: data.summary,
+          });
+          live.timeline.push({ kind: 'tool', callId: data.callId });
+        }
+      } else if (event === 'approval_request') {
+        if (!live.approvals.some((item) => item.approvalId === data.approvalId)) {
+          live.approvals.push({ ...data });
+          live.timeline.push({ kind: 'approval', approvalId: data.approvalId });
+        }
+      } else if (event === 'webpage_card') {
+        live.timeline.push({
+          kind: 'webpage',
+          url: data.url,
+          ...(data.title ? { title: data.title } : {}),
+          ...(data.message ? { message: data.message } : {}),
+          ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
+        });
+      } else if (event === 'tools_fallback') {
+        live.text = '';
+        live.timeline = live.timeline.filter((item) => item.kind !== 'text');
+        live.timeline.push({
+          kind: 'note',
+          text: data?.reason || '该模型不支持工具，已回退纯聊天',
+        });
+        live.toolsFallback = data?.reason || '该模型不支持工具，已回退纯聊天';
+      }
+    };
+    const resetLive = () => {
+      live.text = '';
+      live.reasoning = '';
+      live.toolSteps = [];
+      live.approvals = [];
+      live.timeline = [];
+      delete live.toolsFallback;
+    };
     const run = {
       queue: [],
       pending: 0,
       accepting: true,
       // No live SSE client: approvals surface through the pending
-      // poll in the chat page, the reply persists when done.
-      sendEvent: () => {},
+      // poll in the chat page; progress rides run.live instead.
+      sendEvent: liveEvent,
+      live,
+      browserWake: true,
       generationId,
       startedAt: new Date(startedAt).toISOString(),
       stop: () => {
@@ -853,10 +933,12 @@ export async function createApp(options = {}) {
             [...conversation.messages].reverse().find((message) => message.stats?.model)
               ?.stats.model ?? process.env.MAIGENT_MODEL,
           signal: controller.signal,
-          sendEvent: () => {},
+          sendEvent: liveEvent,
           drainAppend,
-          onDelta: () => {},
-          onReasoning: () => {},
+          onDelta: liveText,
+          onReasoning: (text) => {
+            live.reasoning += text;
+          },
         });
         await chatStore.appendAssistantMessage(conversationId, {
           text: reply.content || '（模型没有返回文本）',
@@ -870,6 +952,9 @@ export async function createApp(options = {}) {
           },
           anchorUserMessageId,
         });
+        // Persisted: the chat now renders this reply from history,
+        // so the live snapshot restarts empty for any follow-up turn.
+        resetLive();
         while (run.pending > 0) await new Promise((resolve) => setTimeout(resolve, 10));
         // Takeover already happened mid-generation: the hidden note
         // is persisted for the handover wake's history; do not run
@@ -1938,6 +2023,13 @@ export async function createApp(options = {}) {
             throw new AppError(400, 'INVALID_MODE', 'mode 仅接受 internal 或 external。');
           const envelope = await capabilities.openBrowserLink(url, payload.mode);
           sendJson(response, envelope.ok ? 200 : 502, envelope);
+        } else if (pathname === '/api/browser/preview') {
+          // Live webpage-card window (2.7.19): one small frame of
+          // what the built-in browser shows right now, polled by
+          // visible cards in the chat.
+          allowMethod(request, response, ['GET']);
+          const envelope = await capabilities.browserPreview();
+          sendJson(response, envelope.ok ? 200 : 502, envelope);
         } else if (pathname === '/api/browser/control-event') {
           // Host BrowserActivity takeover/handover: tell the agent
           // the user is operating the page, and on handover that
@@ -2366,6 +2458,12 @@ export async function createApp(options = {}) {
             generationId: run?.generationId ?? null,
             startedAt: run?.startedAt ?? null,
             queuedAppends: run?.queue.length ?? 0,
+            // Server-side wake turn (browser handover / assist
+            // timeout) has no SSE client: serve its live snapshot
+            // so the chat renders progress while it works.
+            ...(run?.browserWake
+              ? { browserWake: true, live: run.live ?? null }
+              : {}),
           });
         } else if (/^\/api\/conversations\/[^/]+\/generation\/stop$/.test(pathname)) {
           // The ONLY client-driven cancellation: user pressed 暂停.

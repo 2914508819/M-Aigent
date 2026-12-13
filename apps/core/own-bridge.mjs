@@ -213,6 +213,17 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 30_000,
   },
   {
+    // Live webpage-card preview (2.7.19): the chat card is a small
+    // window into the built-in browser, polled by the web UI via
+    // /api/browser/preview. Deliberately no model tool spec.
+    capability: 'host.browser.preview',
+    tool: 'browser_preview',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 10_000,
+  },
+  {
     // User-initiated only (chat link chooser via /api/browser/open);
     // deliberately no model tool spec, so the AI cannot open the
     // external browser on its own.

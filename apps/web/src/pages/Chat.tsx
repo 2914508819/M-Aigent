@@ -60,12 +60,9 @@ import type {
   ReplySegment,
   ToolStepSummary,
 } from '../domain/types';
-import {
-  attachmentUrl,
-  uploadAttachment,
-  type ReasoningEffort,
-} from '../conversation-runtime';
+import { attachmentUrl, uploadAttachment, type ReasoningEffort } from '../conversation-runtime';
 import { normalizeAttachmentFile } from '../attachment-files';
+import { WebpageCard } from '../link-open';
 import { modelGatewayClient, type GatewayModel } from '../gateway-runtime';
 import type { PendingApproval, StreamingState, UsageStats } from '../useConversations';
 import {
@@ -362,7 +359,9 @@ export function ToolStepsDetails({
               </span>
               <span className="tool-step-body">
                 <span className="tool-step-head">
-                  <span className="tool-step-name" title={step.name}>{toolDisplayName(step.name)}</span>
+                  <span className="tool-step-name" title={step.name}>
+                    {toolDisplayName(step.name)}
+                  </span>
                   {step.risk && <Badge tone={RISK_TONE[step.risk]}>{RISK_LABEL[step.risk]}</Badge>}
                   <span className="tool-step-status">
                     {TOOL_STEP_STATUS_LABEL[step.status] ?? step.status}
@@ -666,6 +665,15 @@ export function HistorySegments({
     flushTools(`tools-${index}`);
     if (segment.type === 'approval')
       nodes.push(<ApprovalHistoryLine key={`approval-${index}`} segment={segment} />);
+    else if (segment.type === 'webpage')
+      nodes.push(
+        <WebpageCard
+          key={`webpage-${index}`}
+          url={segment.url}
+          title={segment.title}
+          message={segment.message}
+        />,
+      );
     else if (segment.type === 'append')
       nodes.push(
         <AppendBubble
@@ -1489,15 +1497,11 @@ export function ChatPage({
   // Context-window ring: dialogue estimated from visible messages,
   // system/tools from the server estimate; window from the selected
   // model's declared contextWindow (unknown -> ring shows usage only).
-  const dialogueTokens = visibleMessages.reduce(
-    (sum, m) => sum + estimateTokens(m.text ?? ''),
-    0,
-  );
+  const dialogueTokens = visibleMessages.reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
   const systemTokens = contextEstimate?.systemTokens ?? 0;
   const toolTokens = permissionMode === 'off' ? 0 : (contextEstimate?.toolTokens ?? 0);
   const contextUsed = systemTokens + toolTokens + dialogueTokens;
-  const contextWindow =
-    models?.find((model) => model.id === selectedModel)?.contextWindow ?? null;
+  const contextWindow = models?.find((model) => model.id === selectedModel)?.contextWindow ?? null;
   const contextPercent =
     contextWindow && contextWindow > 0
       ? Math.min(100, Math.round((contextUsed / contextWindow) * 100))
@@ -1567,6 +1571,15 @@ export function ChatPage({
                   onDecide={(approvalId, decision) => decideApproval?.(approvalId, decision)}
                 />,
               );
+          } else if (item.kind === 'webpage') {
+            nodes.push(
+              <WebpageCard
+                key={`webpage-${index}`}
+                url={item.url}
+                title={item.title}
+                message={item.message}
+              />,
+            );
           } else if (item.kind === 'append') {
             nodes.push(
               <AppendBubble
@@ -1873,7 +1886,10 @@ export function ChatPage({
                                     重写
                                   </button>
                                 )}
-                              <CopyMessageButton text={stripMessageBreaks(message.text)} label="复制回复" />
+                              <CopyMessageButton
+                                text={stripMessageBreaks(message.text)}
+                                label="复制回复"
+                              />
                               <MessageStatsPill message={message} estimateTokens={estimateTokens} />
                               {message.kind !== 'legacy' && conversation.storage === 'server' && (
                                 <>
@@ -2362,7 +2378,11 @@ export function ChatPage({
                 )}
                 <span className="composer-menu-wrap">
                   {composerMenu === 'model' && (
-                    <span className="composer-menu composer-menu-model" role="menu" aria-label="选择模型">
+                    <span
+                      className="composer-menu composer-menu-model"
+                      role="menu"
+                      aria-label="选择模型"
+                    >
                       <span className="composer-menu-head">
                         <span>模型</span>
                         <small>{selectedModel || '未选择'}</small>
@@ -2413,9 +2433,7 @@ export function ChatPage({
                     aria-expanded={composerMenu === 'model'}
                     aria-label={`选择模型，当前${selectedModel || '未选择'}`}
                     title={selectedModel ? `模型：${selectedModel}` : '选择模型'}
-                    onClick={() =>
-                      setComposerMenu(composerMenu === 'model' ? null : 'model')
-                    }
+                    onClick={() => setComposerMenu(composerMenu === 'model' ? null : 'model')}
                   >
                     <span className="model-db-icon">
                       <Database size={16} aria-hidden="true" />
@@ -2454,9 +2472,7 @@ export function ChatPage({
                               {option.label} · {option.en}
                             </span>
                           </span>
-                          {reasoningEffort === option.id && (
-                            <Check size={17} aria-hidden="true" />
-                          )}
+                          {reasoningEffort === option.id && <Check size={17} aria-hidden="true" />}
                         </button>
                       ))}
                     </span>
@@ -2468,9 +2484,7 @@ export function ChatPage({
                     aria-expanded={composerMenu === 'effort'}
                     aria-label={`推理等级，当前${effortOption.label} ${effortOption.en}`}
                     title={`推理等级：${effortOption.label} · ${effortOption.en}`}
-                    onClick={() =>
-                      setComposerMenu(composerMenu === 'effort' ? null : 'effort')
-                    }
+                    onClick={() => setComposerMenu(composerMenu === 'effort' ? null : 'effort')}
                   >
                     <Zap
                       size={16}
@@ -2493,9 +2507,7 @@ export function ChatPage({
                       <span className="context-head">
                         <span>
                           上下文已用{' '}
-                          <strong>
-                            {contextPercent != null ? `${contextPercent}%` : '—'}
-                          </strong>
+                          <strong>{contextPercent != null ? `${contextPercent}%` : '—'}</strong>
                         </span>
                         <span>
                           ~{formatCompactTokens(contextUsed)}
@@ -2549,9 +2561,7 @@ export function ChatPage({
                     aria-expanded={composerMenu === 'context'}
                     aria-label={`上下文用量${contextPercent != null ? ` ${contextPercent}%` : ''}`}
                     title="上下文用量"
-                    onClick={() =>
-                      setComposerMenu(composerMenu === 'context' ? null : 'context')
-                    }
+                    onClick={() => setComposerMenu(composerMenu === 'context' ? null : 'context')}
                   >
                     <svg viewBox="0 0 36 36" className="context-ring" aria-hidden="true">
                       <circle className="context-ring-track" cx="18" cy="18" r="15.5" />
@@ -2565,47 +2575,47 @@ export function ChatPage({
                     </svg>
                   </button>
                 </span>
-              {sending ? (
-                <span className="composer-send-actions">
-                  <button
-                    type="button"
-                    className="send-button stop-button"
-                    aria-label="停止生成"
-                    // Keep the textarea focused: blurring closes the soft
-                    // keyboard, the composer jumps, and the tap can miss.
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => setConfirmStop(true)}
-                  >
-                    <Square size={15} strokeWidth={2} />
-                  </button>
-                  {(draft.trim() || attachments.length > 0) && (
+                {sending ? (
+                  <span className="composer-send-actions">
                     <button
-                      type="submit"
-                      className="send-button append-send-button"
-                      disabled={!writable || uploading}
-                      aria-label="追加发送"
-                      title="追加纠偏：模型下一轮看到，不用暂停"
+                      type="button"
+                      className="send-button stop-button"
+                      aria-label="停止生成"
+                      // Keep the textarea focused: blurring closes the soft
+                      // keyboard, the composer jumps, and the tap can miss.
                       onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => setConfirmStop(true)}
                     >
-                      <ArrowUp size={19} strokeWidth={2} />
+                      <Square size={15} strokeWidth={2} />
                     </button>
-                  )}
-                </span>
-              ) : (
-                <button
-                  type="submit"
-                  className="send-button"
-                  disabled={!writable || uploading || (!draft.trim() && attachments.length === 0)}
-                  aria-label="发送消息"
-                  // One tap must send: without this, tapping send first
-                  // blurs the textarea, the keyboard closes and the
-                  // composer moves before the click lands, so the first
-                  // tap only dismisses the keyboard.
-                  onMouseDown={(event) => event.preventDefault()}
-                >
-                  <ArrowUp size={19} strokeWidth={2} />
-                </button>
-              )}
+                    {(draft.trim() || attachments.length > 0) && (
+                      <button
+                        type="submit"
+                        className="send-button append-send-button"
+                        disabled={!writable || uploading}
+                        aria-label="追加发送"
+                        title="追加纠偏：模型下一轮看到，不用暂停"
+                        onMouseDown={(event) => event.preventDefault()}
+                      >
+                        <ArrowUp size={19} strokeWidth={2} />
+                      </button>
+                    )}
+                  </span>
+                ) : (
+                  <button
+                    type="submit"
+                    className="send-button"
+                    disabled={!writable || uploading || (!draft.trim() && attachments.length === 0)}
+                    aria-label="发送消息"
+                    // One tap must send: without this, tapping send first
+                    // blurs the textarea, the keyboard closes and the
+                    // composer moves before the click lands, so the first
+                    // tap only dismisses the keyboard.
+                    onMouseDown={(event) => event.preventDefault()}
+                  >
+                    <ArrowUp size={19} strokeWidth={2} />
+                  </button>
+                )}
               </div>
             </div>
           </form>

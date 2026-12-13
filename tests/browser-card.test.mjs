@@ -1,0 +1,181 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ApprovalRegistry, runAgentLoop } from '../apps/server/agent-loop.mjs';
+import {
+  OWN_BRIDGE_CAPABILITIES,
+  OwnBridgeClient,
+  ownBridgeToolDefinitions,
+} from '../apps/core/own-bridge.mjs';
+
+// 2.7.12: browser_push delivers a webpage card into the conversation
+// (segment + live event), never a fullscreen takeover; the external
+// browser is a user-initiated capability, not a model tool.
+test('browser_push：网页卡片进 segments 并发 webpage_card 事件', async () => {
+  const events = [];
+  let round = 0;
+  const result = await runAgentLoop({
+    modelGateway: {
+      chat: async () => {
+        round += 1;
+        if (round === 1)
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [
+              {
+                id: 'c1',
+                name: 'browser_push',
+                arguments: JSON.stringify({ message: '看看这个' }),
+              },
+            ],
+          };
+        return { model: 'fake/m', content: '卡片推好了' };
+      },
+    },
+    capabilities: {
+      getToolSettings: async () => ({ permissionMode: 'full' }),
+      agentConfig: { maxSteps: null, approvalTimeoutMs: 1000 },
+      toolCatalog: async () => [
+        {
+          name: 'browser_push',
+          description: '推送网页卡片',
+          inputSchema: { type: 'object', properties: {} },
+          enabled: true,
+          risk: 'write',
+          requiresApproval: true,
+          reference: { kind: 'builtin', toolId: 'browser_push' },
+        },
+      ],
+      runtime: {
+        invoke: async () => ({
+          state: 'succeeded',
+          result: {
+            value: {
+              pushed: true,
+              card: true,
+              url: 'https://example.com/',
+              title: 'Example Domain',
+              message: '看看这个',
+            },
+          },
+        }),
+        cancel: async () => {},
+      },
+      recordToolLog: async () => {},
+    },
+    approvals: new ApprovalRegistry(),
+    conversationId: 'conv-card',
+    history: [{ role: 'user', content: '推送给我看' }],
+    permissionMode: 'full',
+    sendEvent: (event, data) => events.push({ event, data }),
+    onDelta: () => {},
+    onReasoning: () => {},
+  });
+  const card = result.segments.find((segment) => segment.type === 'webpage');
+  assert.deepEqual(card, {
+    type: 'webpage',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    message: '看看这个',
+  });
+  const live = events.find((entry) => entry.event === 'webpage_card');
+  assert.equal(live?.data.url, 'https://example.com/');
+  assert.equal(live?.data.title, 'Example Domain');
+});
+
+test('host.browser.external：用户点链接专用，不是模型工具', async () => {
+  assert.ok(OWN_BRIDGE_CAPABILITIES.some((entry) => entry.capability === 'host.browser.external'));
+  const seen = [];
+  const client = new OwnBridgeClient({
+    env: { MAIGENT_BRIDGE_URL: 'http://127.0.0.1:3190' },
+    fetchImpl: async (url, init) => {
+      seen.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+      const payload = String(url).endsWith('/health')
+        ? {
+            protocol: 1,
+            host: { app: 'M-Aigent' },
+            capabilities: ['host.browser.push', 'host.browser.external'],
+          }
+        : { ok: true, state: 'succeeded', code: 'OK', output: 'ok', value: { external: true } };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  const definitions = ownBridgeToolDefinitions(client);
+  assert.equal(
+    definitions.some((entry) => entry.name === 'browser_external'),
+    false,
+    '外部浏览器不能下发给模型',
+  );
+  const push = definitions.find((entry) => entry.name === 'browser_push');
+  assert.match(push.description, /网页卡片/);
+  assert.match(push.description, /不会强制全屏/);
+  const opened = await client.invoke('host.browser.external', { url: 'https://example.com/' });
+  assert.equal(opened.ok, true);
+  assert.equal(seen.at(-1).body.capability, 'host.browser.external');
+});
+
+test('/api/browser/open：内建/外部选择真通桥，坏参数拒绝', async (t) => {
+  const { createApp } = await import('../apps/server/app.mjs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { mkdtemp, mkdir, rm } = await import('node:fs/promises');
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-browser-open-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const invokes = [];
+  process.env.MAIGENT_BRIDGE_URL = 'http://127.0.0.1:3190';
+  t.after(() => delete process.env.MAIGENT_BRIDGE_URL);
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    capabilityOptions: {
+      ownBridgeFetch: async (url, init) => {
+        const payload = String(url).endsWith('/health')
+          ? {
+              protocol: 1,
+              host: { app: 'M-Aigent' },
+              capabilities: ['host.browser.push', 'host.browser.external'],
+            }
+          : { ok: true, state: 'succeeded', code: 'OK', output: 'ok', value: {} };
+        if (init?.body) invokes.push(JSON.parse(init.body));
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    },
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async () => ({ model: 'fake/m', content: '好' }),
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+  const post = (body) =>
+    fetch(`${url}/api/browser/open`, { method: 'POST', headers, body: JSON.stringify(body) });
+  const internal = await post({ url: 'https://example.com/', mode: 'internal' });
+  assert.equal(internal.status, 200);
+  const external = await post({ url: 'https://example.com/', mode: 'external' });
+  assert.equal(external.status, 200);
+  assert.deepEqual(
+    invokes.map((entry) => [entry.capability, entry.arguments]),
+    [
+      ['host.browser.push', { url: 'https://example.com/', foreground: true }],
+      ['host.browser.external', { url: 'https://example.com/' }],
+    ],
+  );
+  assert.equal((await post({ url: 'javascript:alert(1)', mode: 'internal' })).status, 400);
+  assert.equal((await post({ url: 'https://example.com/', mode: 'sideways' })).status, 400);
+});

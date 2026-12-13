@@ -48,6 +48,7 @@ import {
 } from './runtime';
 import type { Conversation, Page, Project, StatusTab } from './domain/types';
 import { ChatPage } from './pages/Chat';
+import { LinkOpenDialog } from './link-open';
 import { deriveAiStatus } from './ai-status';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
@@ -974,6 +975,7 @@ export function App() {
     <div
       className={`app-shell ${state.settings.compact ? 'is-compact' : ''} ui-scale-${state.settings.uiScale ?? 'small'}`}
     >
+      <LinkOpenDialog />
       {sidebarOpen && (
         <button
           className="sidebar-scrim"
@@ -1216,8 +1218,7 @@ export function App() {
                       ...current,
                       settings: {
                         ...current.settings,
-                        theme:
-                          document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
+                        theme: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark',
                       },
                     }))
                   }
@@ -1246,8 +1247,7 @@ export function App() {
               )}
               {aiStatusElapsed != null && (
                 <span className="chat-subbar-elapsed">
-                  {Math.floor(aiStatusElapsed / 60)}:
-                  {String(aiStatusElapsed % 60).padStart(2, '0')}
+                  {Math.floor(aiStatusElapsed / 60)}:{String(aiStatusElapsed % 60).padStart(2, '0')}
                 </span>
               )}
             </div>

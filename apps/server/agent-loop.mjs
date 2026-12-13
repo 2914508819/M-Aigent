@@ -584,8 +584,7 @@ export async function runAgentLoop({
     //              still ask
     //  full        everything runs without asking (high risk)
     //  auto-review write/execute ask per call (the former ask mode)
-    const workspaceAuto =
-      permission === 'workspace' && displayName === 'file_write';
+    const workspaceAuto = permission === 'workspace' && displayName === 'file_write';
     if (needsApproval && permission === 'read-only') {
       announceTool('running');
       return finish(
@@ -747,6 +746,28 @@ export async function runAgentLoop({
       return finish('timeout', toolOutputText(value), `命令超时（${value.timeoutMs ?? ''}ms）`);
     }
     if (result.state === 'succeeded') {
+      // browser_push delivers a webpage card into the conversation
+      // (not a fullscreen takeover): persist it as a segment at this
+      // point of the reply and stream it live.
+      if (
+        displayName === 'browser_push' &&
+        value &&
+        typeof value.url === 'string' &&
+        /^https?:\/\//i.test(value.url)
+      ) {
+        const card = {
+          type: 'webpage',
+          url: value.url.slice(0, 2000),
+          ...(typeof value.title === 'string' && value.title
+            ? { title: value.title.slice(0, 300) }
+            : {}),
+          ...(typeof value.message === 'string' && value.message
+            ? { message: value.message.slice(0, 300) }
+            : {}),
+        };
+        segments.push(card);
+        sendEvent('webpage_card', card);
+      }
       return finish(
         'succeeded',
         toolOutputText(value),
@@ -778,8 +799,7 @@ export async function runAgentLoop({
     for (const append of appends) {
       messages.push({
         role: 'user',
-        content:
-          `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
+        content: `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
         ...(append.images?.length ? { images: append.images } : {}),
       });
       if (append.id)

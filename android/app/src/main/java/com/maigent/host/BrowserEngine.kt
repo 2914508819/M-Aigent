@@ -205,6 +205,7 @@ object BrowserEngine {
                     "host.browser.type" -> type(context, args)
                     "host.browser.screenshot" -> screenshot(context)
                     "host.browser.push" -> push(context, args)
+                    "host.browser.external" -> external(context, args)
                     else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
                 }
             } catch (e: Exception) {
@@ -494,12 +495,15 @@ object BrowserEngine {
     }
 
     /**
-     * Push the browser page to the foreground over the chat, like
-     * handing the page to the user: they watch / take over (login,
-     * captcha), closing returns to the conversation with the page
-     * kept in the background engine. Optional url opens that page
-     * first (visible loading, no blocking wait); without url the
-     * current page is pushed. Optional message is shown as a toast.
+     * Push the browser page to the user as a card in the conversation
+     * (browser_push tool): the page is loaded/kept in the background
+     * engine and only card data (url/title/message) returns over the
+     * bridge — no activity is started, so the bridge reply cannot be
+     * lost to a foreground switch (the old startActivity push showed
+     * the page fullscreen yet reported EXECUTION_UNKNOWN). The user
+     * taps the card and chooses 内建浏览器 / 外部浏览器; the internal
+     * choice comes back here with foreground=true and only then is
+     * BrowserActivity raised over the chat.
      */
     private fun push(context: Context, args: JSONObject): JSONObject {
         val raw = args.optString("url")
@@ -515,12 +519,28 @@ object BrowserEngine {
             )
         }
         ensure(context)
-        if (url != null) {
+        if (url != null && url != currentUrl) {
             pageLatch = CountDownLatch(1)
             loadError = null
             onMain(context) { it.loadUrl(url) }
+            // Card mode waits (bounded) so the card carries the real
+            // title; foreground mode shows loading live instead.
+            if (!args.optBoolean("foreground", false)) waitPage(8_000)
         }
         val message = args.optString("message").trim().take(200)
+        val shownUrl = currentUrl.ifEmpty { url ?: "" }
+        if (!args.optBoolean("foreground", false)) {
+            return ok(
+                "已把网页卡片推送到对话：${currentTitle.ifEmpty { shownUrl }}（$shownUrl），" +
+                    "用户点卡片可选内建/外部浏览器打开。",
+                JSONObject()
+                    .put("pushed", true)
+                    .put("card", true)
+                    .put("url", shownUrl)
+                    .put("title", currentTitle)
+                    .put("message", message),
+            )
+        }
         val intent = Intent(context, BrowserActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -531,17 +551,37 @@ object BrowserEngine {
         }
         return try {
             context.startActivity(intent)
-            val shownUrl = url ?: currentUrl
             ok(
-                "已把网页推送到对话前台：${currentTitle.ifEmpty { shownUrl }}（$shownUrl），" +
-                    "用户可观看/接管，关闭后回到对话。",
+                "已在内建浏览器打开：${currentTitle.ifEmpty { shownUrl }}（$shownUrl）",
                 JSONObject()
                     .put("pushed", true)
+                    .put("foreground", true)
                     .put("url", shownUrl)
                     .put("title", currentTitle),
             )
         } catch (e: Exception) {
-            fail("PUSH_FAILED", "推送网页到前台失败：${e.message ?: e.javaClass.simpleName}")
+            fail("PUSH_FAILED", "内建浏览器打开失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** Open a public web page in the system (external) browser. */
+    private fun external(context: Context, args: JSONObject): JSONObject {
+        val raw = args.optString("url")
+        val url = normalizeUrl(raw)
+            ?: return fail(
+                "URL_REFUSED",
+                "只用外部浏览器打开公开 http/https 网页：$raw",
+            )
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return try {
+            context.startActivity(intent)
+            ok(
+                "已用外部浏览器打开 $url",
+                JSONObject().put("external", true).put("url", url),
+            )
+        } catch (e: Exception) {
+            fail("EXTERNAL_FAILED", "外部浏览器打开失败：${e.message ?: e.javaClass.simpleName}")
         }
     }
 

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useHistoryBackClose } from './history-back';
+import { requestOpenLink } from './link-open';
 import {
   Check,
   ChevronDown,
@@ -815,10 +816,24 @@ export const MarkdownMessage = memo(function MarkdownMessage({
             </FilePreviewCard>
           );
         }
+        if (external)
+          // Never navigate the workbench WebView to an external page:
+          // ask 内建浏览器 / 外部浏览器 first.
+          return (
+            <a
+              href={href}
+              onClick={(event) => {
+                event.preventDefault();
+                requestOpenLink(href);
+              }}
+            >
+              {children}
+              <ExternalLink size={11} className="md-external-icon" aria-hidden />
+            </a>
+          );
         return (
           <a href={mediaUrl(href, conversationId)} target="_blank" rel="noreferrer noopener">
             {children}
-            {external && <ExternalLink size={11} className="md-external-icon" aria-hidden />}
           </a>
         );
       },

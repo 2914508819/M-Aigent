@@ -506,6 +506,7 @@ export interface StreamHandlers {
     text: string;
     attachments?: import('./domain/types').MessageAttachment[];
   }) => void;
+  onWebpageCard?: (event: { url: string; title?: string; message?: string }) => void;
   signal?: AbortSignal;
 }
 
@@ -672,8 +673,7 @@ async function streamReply(
           });
       } else if (event === 'append_injected' || event === 'append_next_turn') {
         // Receipt only: bubble already placed by append_received.
-      }
-      else if (event === 'done' || event === 'error') final = parsed;
+      } else if (event === 'done' || event === 'error') final = parsed;
     };
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array>;

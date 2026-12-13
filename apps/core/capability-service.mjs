@@ -371,6 +371,14 @@ export async function createCapabilityService(options) {
     ownBridgeStatus(force = false) {
       return ownBridgeClient.status({ force });
     },
+    // Chat link chooser: the user tapped a link / webpage card and
+    // picked 内建浏览器 (foreground BrowserActivity via host.browser.push
+    // foreground=true) or 外部浏览器 (system browser). User-initiated,
+    // so no approval card; the host still validates the URL.
+    async openBrowserLink(url, mode) {
+      if (mode === 'external') return ownBridgeClient.invoke('host.browser.external', { url });
+      return ownBridgeClient.invoke('host.browser.push', { url, foreground: true });
+    },
     recordToolLog(entry) {
       return toolSettings.record(entry);
     },

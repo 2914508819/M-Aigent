@@ -557,6 +557,22 @@ export class ChatStore {
               }
             : {}),
         });
+      else if (
+        segment.type === 'webpage' &&
+        typeof segment.url === 'string' &&
+        /^https?:\/\//i.test(segment.url)
+      )
+        // Webpage card pushed by browser_push into the conversation.
+        clean.push({
+          type: 'webpage',
+          url: segment.url.slice(0, 2000),
+          ...(typeof segment.title === 'string' && segment.title
+            ? { title: segment.title.slice(0, 300) }
+            : {}),
+          ...(typeof segment.message === 'string' && segment.message
+            ? { message: segment.message.slice(0, 300) }
+            : {}),
+        });
       else if (segment.type === 'approval' && typeof segment.name === 'string')
         clean.push({
           type: 'approval',

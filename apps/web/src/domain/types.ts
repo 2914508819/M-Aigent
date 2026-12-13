@@ -32,6 +32,14 @@ export type ReplySegment =
       argumentsSummary?: string;
     }
   | {
+      // Webpage card pushed by browser_push into the conversation;
+      // tapping it asks 内建浏览器 / 外部浏览器.
+      type: 'webpage';
+      url: string;
+      title?: string;
+      message?: string;
+    }
+  | {
       type: 'approval';
       name: string;
       risk?: 'read' | 'write' | 'execute';

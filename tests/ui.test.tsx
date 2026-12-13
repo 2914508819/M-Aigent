@@ -4739,9 +4739,7 @@ test('追加回归：生成中追加不误判空闲，流式输出不截断', as
   const user = await start();
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '现在试试');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
-  await waitFor(() =>
-    assert.ok(screen.getByRole('button', { name: '停止生成', exact: true })),
-  );
+  await waitFor(() => assert.ok(screen.getByRole('button', { name: '停止生成', exact: true })));
   await waitFor(() => assert.ok(screen.getByText(/前半段输出/)));
   assert.equal(outbox().length, 1);
   // Append mid-generation: server conversation already contains the
@@ -4974,17 +4972,16 @@ test('助手多气泡：message_break 分条渲染，标记不显示，流式半
       <div>
         <HistorySegments
           conversationId="c1"
-          segments={[
-            { type: 'text', text: '结论第一条。<message_break/>细节第二条。' } as any,
-          ]}
+          segments={[{ type: 'text', text: '结论第一条。<message_break/>细节第二条。' } as any]}
         />
-        <StreamingText conversationId="c1" text={'流式第一条<message_break/>流式第二条<message_br'} />
+        <StreamingText
+          conversationId="c1"
+          text={'流式第一条<message_break/>流式第二条<message_br'}
+        />
       </div>,
     );
   });
-  await waitFor(() =>
-    assert.equal(document.querySelectorAll('.assistant-bubble').length, 4),
-  );
+  await waitFor(() => assert.equal(document.querySelectorAll('.assistant-bubble').length, 4));
   const bubbles = [...document.querySelectorAll('.assistant-bubble')].map(
     (node) => node.textContent,
   );
@@ -5120,4 +5117,66 @@ test('追加断点气泡：历史 segments 内渲染，独立追加行隐藏', a
   assert.ok(text.indexOf('干活中') < text.indexOf('追加测试XYZ'));
   assert.ok(text.lastIndexOf('追加测试XYZ') < text.indexOf('已回应'));
   cleanup();
+});
+
+test('网页卡片与链接弹窗：点卡片/外链选内建或外部浏览器，不导航工作台', async () => {
+  const { HistorySegments } = await import('../apps/web/src/pages/Chat');
+  const { LinkOpenDialog } = await import('../apps/web/src/link-open');
+  const { MarkdownMessage } = await import('../apps/web/src/Markdown');
+  const calls: any[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any) => {
+    calls.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as any;
+  try {
+    await act(async () => {
+      render(
+        <div>
+          <LinkOpenDialog />
+          <HistorySegments
+            conversationId="c1"
+            segments={[
+              {
+                type: 'webpage',
+                url: 'https://example.com/',
+                title: 'Example Domain',
+                message: '看看这个',
+              } as any,
+              { type: 'text', text: '链接在这：[示例](https://example.org/page)' } as any,
+            ]}
+          />
+        </div>,
+      );
+    });
+    await waitFor(() => assert.ok(document.querySelector('.webpage-card')));
+    assert.match(document.querySelector('.webpage-card')?.textContent ?? '', /Example Domain/);
+    assert.match(document.querySelector('.webpage-card')?.textContent ?? '', /看看这个/);
+    const user = userEvent.setup();
+    // Card tap -> chooser, internal choice goes to the host endpoint.
+    await user.click(document.querySelector('.webpage-card') as HTMLElement);
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '打开链接' })));
+    await user.click(screen.getByRole('button', { name: /内建浏览器/ }));
+    await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null));
+    assert.deepEqual(calls.at(-1), {
+      url: '/api/browser/open',
+      body: { url: 'https://example.com/', mode: 'internal' },
+    });
+    // Markdown external link -> same chooser, external choice.
+    const link = await screen.findByRole('link', { name: /示例/ });
+    await user.click(link);
+    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '打开链接' })));
+    await user.click(screen.getByRole('button', { name: /外部浏览器/ }));
+    await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null));
+    assert.deepEqual(calls.at(-1), {
+      url: '/api/browser/open',
+      body: { url: 'https://example.org/page', mode: 'external' },
+    });
+    cleanup();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

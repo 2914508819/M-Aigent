@@ -58,7 +58,7 @@ const TOOL_VERBS: Record<string, string> = {
   browser_click: '点网页',
   browser_type: '在网页输入',
   browser_screenshot: '截网页',
-  browser_push: '推网页到前台',
+  browser_push: '推送网页卡片',
   host_ask: '向你提问',
   host_location: '读位置',
 };
@@ -82,10 +82,7 @@ function joinDetail(parts: Array<string | undefined | false>): string | undefine
   return kept.length ? kept.join(' · ') : undefined;
 }
 
-export function deriveAiStatus(
-  sending: boolean,
-  streaming: StreamingState | undefined,
-): AiStatus {
+export function deriveAiStatus(sending: boolean, streaming: StreamingState | undefined): AiStatus {
   const steps = streaming?.toolSteps ?? [];
   const settled = steps.filter((step) =>
     ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status),

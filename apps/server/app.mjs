@@ -991,9 +991,7 @@ export async function createApp(options = {}) {
         ...entry,
         id: stored[index]?.id,
         text: stored[index]?.text ?? entry.content,
-        ...(stored[index]?.attachments?.length
-          ? { attachments: stored[index].attachments }
-          : {}),
+        ...(stored[index]?.attachments?.length ? { attachments: stored[index].attachments } : {}),
       }));
     };
     const drainAppend = async () => {
@@ -1502,9 +1500,7 @@ export async function createApp(options = {}) {
                 ? capabilities.personaMemory
                     .search(query, id)
                     .then((results) => ({ results, projectId: id }))
-                : capabilities.personaMemory
-                    .list(id)
-                    .then((files) => ({ files, projectId: id }));
+                : capabilities.personaMemory.list(id).then((files) => ({ files, projectId: id }));
             let persona;
             try {
               persona = await readPersona(projectId);
@@ -1620,6 +1616,20 @@ export async function createApp(options = {}) {
               );
             sendJson(response, 200, await bridgeServiceAction(payload.action));
           }
+        } else if (pathname === '/api/browser/open') {
+          // Chat link / webpage-card chooser: user picked 内建浏览器
+          // or 外部浏览器. Host validates the URL (public http/https).
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['url', 'mode'], '打开链接请求');
+          const url = typeof payload.url === 'string' ? payload.url.trim() : '';
+          if (!/^https?:\/\/[^\s]+$/i.test(url) || url.length > 2000)
+            throw new AppError(400, 'INVALID_URL', '只打开公开 http/https 链接。');
+          if (!['internal', 'external'].includes(payload.mode))
+            throw new AppError(400, 'INVALID_MODE', 'mode 仅接受 internal 或 external。');
+          const envelope = await capabilities.openBrowserLink(url, payload.mode);
+          sendJson(response, envelope.ok ? 200 : 502, envelope);
         } else if (pathname === '/api/tools/logs') {
           allowMethod(request, response, ['GET']);
           const limitParam = new URL(request.url, origin).searchParams.get('limit');
@@ -1936,7 +1946,11 @@ export async function createApp(options = {}) {
           requireMutationHeaders(request);
           const [, , , id, , messageId] = pathname.split('/');
           const payload = await readJson(request, bodyLimit);
-          fields(payload, ['model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'], '重新生成请求');
+          fields(
+            payload,
+            ['model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
+            '重新生成请求',
+          );
           if (
             payload.model !== undefined &&
             (typeof payload.model !== 'string' ||
@@ -2108,7 +2122,7 @@ export async function createApp(options = {}) {
                   ? payload.model
                   : process.env.MAIGENT_MODEL,
               toolsEnabled: payload.toolsEnabled,
-            reasoningEffort: payload.reasoningEffort,
+              reasoningEffort: payload.reasoningEffort,
               permissionMode: payload.permissionMode,
               initialConversation: saved.conversation,
               replayed: saved.replayed,

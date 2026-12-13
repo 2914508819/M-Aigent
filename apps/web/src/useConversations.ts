@@ -89,6 +89,7 @@ export type StreamingTimelineItem =
       text: string;
       attachments?: import('./domain/types').MessageAttachment[];
     }
+  | { kind: 'webpage'; url: string; title?: string; message?: string }
   | { kind: 'note'; text: string };
 const emptyStreaming = (): StreamingState => ({
   text: '',
@@ -693,6 +694,28 @@ export function useConversations({
           });
         });
       },
+      onWebpageCard: (event) =>
+        smoother.pushEvent(() => {
+          if (!alive.current) return;
+          setStreaming((current) => {
+            const prior = current[conversationId] ?? emptyStreaming();
+            return {
+              ...current,
+              [conversationId]: {
+                ...prior,
+                timeline: [
+                  ...(prior.timeline ?? []),
+                  {
+                    kind: 'webpage' as const,
+                    url: event.url,
+                    ...(event.title ? { title: event.title } : {}),
+                    ...(event.message ? { message: event.message } : {}),
+                  },
+                ],
+              },
+            };
+          });
+        }),
       onAppendBubble: (event) =>
         smoother.pushEvent(() => {
           if (!alive.current) return;

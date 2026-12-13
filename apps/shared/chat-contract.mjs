@@ -89,14 +89,16 @@ function attachmentNames(value) {
       fail('INVALID_ATTACHMENTS', '附件引用仅接受 id、name、mime、size、kind 字段。');
     if (!ATTACHMENT_KINDS.includes(entry.kind))
       fail('INVALID_ATTACHMENTS', '附件 kind 仅接受 image、video、audio、file。');
-    if (typeof entry.mime !== 'string' || !ATTACHMENT_MIME.test(entry.mime))
-      fail('INVALID_ATTACHMENTS', '附件 mime 格式无效。');
+    // Upload refs for text/code files historically carried parameters
+    // ("text/plain; charset=utf-8"); accept and store the bare mime.
+    const mime = typeof entry.mime === 'string' ? entry.mime.split(';')[0].trim() : '';
+    if (!ATTACHMENT_MIME.test(mime)) fail('INVALID_ATTACHMENTS', '附件 mime 格式无效。');
     if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > 64 * 1024 * 1024)
       fail('INVALID_ATTACHMENTS', '附件 size 无效。');
     return {
       id: validateChatId(entry.id, 'attachment.id'),
       name: attachmentName(entry.name),
-      mime: entry.mime.toLowerCase(),
+      mime: mime.toLowerCase(),
       size: entry.size,
       kind: entry.kind,
     };

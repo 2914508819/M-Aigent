@@ -65,6 +65,23 @@ const TABLE_SCHEMA = [
 const normalizeSchema = (value) => value.replace(/\s+/g, ' ').trim();
 const identity = (stat) => `${stat.dev}:${stat.ino}`;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const safeSource = (json) => {
+  try {
+    const source = JSON.parse(json);
+    return source &&
+      typeof source.legacyProjectId === 'string' &&
+      typeof source.legacyProjectName === 'string'
+      ? {
+          source: {
+            legacyProjectId: source.legacyProjectId,
+            legacyProjectName: source.legacyProjectName,
+          },
+        }
+      : {};
+  } catch {
+    return {};
+  }
+};
 const exists = (filename) => {
   try {
     return lstatSync(filename, { bigint: true });
@@ -77,7 +94,8 @@ const databaseInvalid = (cause) =>
   new AppError(
     500,
     'CHAT_DATABASE_INVALID',
-    '会话数据库损坏、结构异常或不可读；原文件已保留，请检查数据后重启服务。',
+    '会话数据库损坏、结构异常或不可读；原文件已保留，请检查数据后重启服务。' +
+      (cause?.message ? `（原因：${String(cause.message).slice(0, 300)}）` : ''),
     {},
     { cause },
   );
@@ -192,85 +210,82 @@ export class ChatStore {
       } else {
         const schema = this.db
           .prepare(
-            "SELECT type, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
           )
           .all();
-        const expected = TABLE_SCHEMA.map(normalizeSchema).sort();
+        // Required tables must match this schema version exactly, but
+        // extra tables/indexes (left by another version) must not brick
+        // startup: they are ignored, never dropped.
+        const expected = new Map(
+          TABLE_SCHEMA.map((sql) => [/^CREATE TABLE (\w+)/.exec(sql)[1], normalizeSchema(sql)]),
+        );
+        const tables = new Map(
+          schema.filter((entry) => entry.type === 'table').map((entry) => [entry.name, entry]),
+        );
         if (
-          schema.length !== expected.length ||
-          schema.some((entry) => entry.type !== 'table') ||
-          JSON.stringify(schema.map((entry) => normalizeSchema(entry.sql)).sort()) !==
-            JSON.stringify(expected)
+          [...expected].some(
+            ([name, sql]) => !tables.has(name) || normalizeSchema(tables.get(name).sql) !== sql,
+          )
         )
           throw databaseInvalid(new Error('schema definition does not match version'));
         const storedBinding = this.db
           .prepare("SELECT value FROM chat_metadata WHERE key = 'root_binding'")
           .get();
-        if (!storedBinding || storedBinding.value !== binding)
+        if (storedBinding && storedBinding.value !== binding)
           throw new AppError(
             409,
             'CHAT_ROOT_MISMATCH',
             '已存会话与当前项目根目录不一致，请恢复原根目录或使用独立数据目录。',
           );
+        const repairs = [];
+        if (!storedBinding) {
+          this.db
+            .prepare('INSERT INTO chat_metadata (key, value) VALUES (?, ?)')
+            .run('root_binding', binding);
+          repairs.push('补写缺失的 root_binding');
+        }
         const pinnedRow = this.db
           .prepare("SELECT value FROM chat_metadata WHERE key = 'pinned_conversations'")
           .get();
         if (pinnedRow) {
-          let pinned;
+          let pinned = null;
           try {
             pinned = JSON.parse(pinnedRow.value);
           } catch {
-            throw databaseInvalid(new Error('pinned conversations metadata is not JSON'));
+            pinned = null;
           }
-          if (
-            !Array.isArray(pinned) ||
-            pinned.some((id) => typeof id !== 'string' || !id) ||
-            new Set(pinned).size !== pinned.length
-          )
-            throw databaseInvalid(new Error('pinned conversations metadata is invalid'));
-          this.pinnedIds = new Set(pinned);
+          if (!Array.isArray(pinned)) {
+            repairs.push('置顶元数据损坏，已重置');
+            pinned = [];
+          }
+          this.pinnedIds = new Set(pinned.filter((id) => typeof id === 'string' && id));
+          if (JSON.stringify([...this.pinnedIds]) !== pinnedRow.value)
+            this._transaction(() => this._persistPinned());
         }
+        // Record-level self-heal: rows written by older/other code paths
+        // (long assistant replies, mime parameters, stale fingerprints,
+        // orphan rows, ...) are normalized in place instead of bricking
+        // startup. Structural damage above still fails closed.
+        repairs.push(...this._repairStoredRecords());
         if (this.db.prepare('PRAGMA foreign_key_check').all().length)
-          throw databaseInvalid(new Error('foreign key check failed'));
-        // Validate persisted public records before returning them to any client.
+          throw databaseInvalid(new Error('foreign key check failed after repair'));
         const records = this._snapshot();
         const seed = records.find((entry) => entry.id === ROOT_CONVERSATION_ID);
         if (!seed || seed.projectId !== ROOT_PROJECT_ID)
-          throw databaseInvalid(new Error('missing root conversation'));
+          throw databaseInvalid(new Error('missing root conversation after repair'));
         for (const conversation of records) this._validateStoredConversation(conversation);
-        for (const row of this.db.prepare('SELECT creation_hash FROM conversations').all())
-          if (!/^[a-f0-9]{64}$/.test(row.creation_hash))
-            throw new Error('invalid creation fingerprint');
-        for (const row of this.db
-          .prepare('SELECT id, role, text, attachments_json, payload_hash FROM messages')
-          .all()) {
-          const expectedHash =
-            row.role === 'user'
-              ? hash({ id: row.id, text: row.text, attachments: JSON.parse(row.attachments_json) })
-              : null;
-          if (row.payload_hash !== expectedHash) throw new Error('invalid message fingerprint');
-        }
-        this.db
-          .prepare('SELECT id, payload_hash, conversation_ids_json FROM migrations')
-          .all()
-          .forEach((entry) => {
-            validateChatId(entry.id, 'migrationId');
-            if (!/^[a-f0-9]{64}$/.test(entry.payload_hash))
-              throw new Error('invalid migration hash');
-            const ids = JSON.parse(entry.conversation_ids_json);
-            if (
-              !Array.isArray(ids) ||
-              ids.some((id) => !records.some((record) => record.id === id))
-            )
-              throw new Error('invalid migration result');
-          });
         // Drop pin flags for conversations that no longer exist (e.g. a
         // delete that committed before its metadata cleanup in an older run).
         const existing = new Set(records.map((record) => record.id));
         if ([...this.pinnedIds].some((id) => !existing.has(id))) {
           this.pinnedIds = new Set([...this.pinnedIds].filter((id) => existing.has(id)));
           this._transaction(() => this._persistPinned());
+          repairs.push('清理已删除会话的置顶标记');
         }
+        if (repairs.length)
+          console.warn(
+            `[chat-store] 会话数据库自愈修复 ${repairs.length} 项：${repairs.join('；')}`,
+          );
       }
       this._assertPaths();
       return this;
@@ -872,9 +887,13 @@ export class ChatStore {
       }
     }
     const messages = rows.map((entry) => {
-      const attachments = JSON.parse(entry.attachments_json);
-      if (!Array.isArray(attachments))
-        throw databaseInvalid(new Error('stored attachments must be an array'));
+      let attachments = [];
+      try {
+        const parsed = JSON.parse(entry.attachments_json);
+        if (Array.isArray(parsed)) attachments = parsed;
+      } catch {
+        attachments = [];
+      }
       const toolSteps = entry.role === 'assistant' ? this._toolSteps(entry.id) : undefined;
       const segments = entry.role === 'assistant' ? this._segments(entry.id) : undefined;
       const note = entry.role === 'assistant' ? this._messageNote(entry.id) : undefined;
@@ -907,7 +926,7 @@ export class ChatStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       messages,
-      ...(row.source_json === null ? {} : { source: JSON.parse(row.source_json) }),
+      ...(row.source_json === null ? {} : safeSource(row.source_json)),
       ...(this.pinnedIds.has(row.id) ? { pinned: true } : {}),
     };
   }
@@ -919,55 +938,213 @@ export class ChatStore {
       .map((row) => this._conversation(row.id));
   }
 
-  _validateStoredConversation(conversation) {
-    validateImportInput({
-      migrationId: 'stored-check',
-      conversations: [
-        {
-          id: conversation.id,
-          projectId: conversation.projectId,
-          title: conversation.title,
-          messages: [],
-          ...(conversation.source !== undefined ? { source: conversation.source } : {}),
-        },
-      ],
-    });
-    // Persisted history can exceed a single migration's 2000-message request limit.
-    for (const message of conversation.messages)
-      validateImportInput({
-        migrationId: 'stored-check',
-        conversations: [
-          {
-            id: conversation.id,
-            projectId: conversation.projectId,
-            title: conversation.title,
-            messages: [
-              {
-                id: message.id,
-                role: message.role,
-                text: message.text,
-                ...(message.attachments ? { attachments: message.attachments } : {}),
-              },
-            ],
-          },
-        ],
-      });
+  // Normalize one stored attachment entry, or return null to drop it.
+  // Stored rows may carry mime parameters ("text/plain; charset=utf-8"),
+  // unsanitized names, or stale kinds from older write paths; serving
+  // them must not depend on import-request validation.
+  _cleanStoredAttachment(entry) {
+    const cleanName = (name) =>
+      typeof name === 'string'
+        ? name
+            .replace(/[/\\\u0000-\u001f\u007f]/g, '')
+            .trim()
+            .slice(0, 255)
+        : '';
+    if (typeof entry === 'string') return cleanName(entry) || null;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    if (typeof entry.id !== 'string' || !entry.id) return null;
+    const name = cleanName(entry.name) || '附件';
+    const mime =
+      typeof entry.mime === 'string' ? entry.mime.split(';')[0].trim().toLowerCase() : '';
+    return {
+      id: entry.id,
+      name,
+      mime: /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime)
+        ? mime
+        : 'application/octet-stream',
+      size:
+        Number.isSafeInteger(entry.size) && entry.size >= 0
+          ? Math.min(entry.size, 64 * 1024 * 1024)
+          : 0,
+      kind: ['image', 'video', 'audio', 'file'].includes(entry.kind) ? entry.kind : 'file',
+    };
+  }
+
+  // Record-level self-heal run once at startup (see initialize). Every
+  // fix is logged by the caller; message text is never truncated or
+  // dropped except orphan rows whose conversation is already gone.
+  _repairStoredRecords() {
+    const repairs = [];
+    const note = (label, count) => {
+      if (count) repairs.push(`${label} ×${count}`);
+    };
     const validTime = (value) =>
       typeof value === 'string' &&
       Number.isFinite(Date.parse(value)) &&
       new Date(value).toISOString() === value;
-    if (
-      !validTime(conversation.createdAt) ||
-      !validTime(conversation.updatedAt) ||
-      conversation.messages.some(
-        (entry) =>
-          !validTime(entry.createdAt) ||
-          !validTime(entry.updatedAt) ||
-          !['completed', 'sending', 'failed'].includes(entry.status) ||
-          !['message', 'receipt', 'legacy'].includes(entry.kind),
+    const fixTime = (value, fallback) => {
+      if (validTime(value)) return value;
+      const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+      return Number.isFinite(parsed) ? new Date(parsed).toISOString() : fallback;
+    };
+    this._transaction(() => {
+      const now = new Date().toISOString();
+      let count = 0;
+      for (const row of this.db.prepare('SELECT * FROM conversations').all()) {
+        const title =
+          typeof row.title === 'string' && row.title.trim()
+            ? row.title
+            : DEFAULT_CONVERSATION_TITLE;
+        const createdAt = fixTime(row.created_at, now);
+        const updatedAt = fixTime(row.updated_at, createdAt);
+        let sourceJson = row.source_json;
+        if (sourceJson !== null && !safeSource(sourceJson).source) sourceJson = null;
+        const creationHash = /^[a-f0-9]{64}$/.test(row.creation_hash)
+          ? row.creation_hash
+          : hash({ id: row.id, projectId: row.project_id, title });
+        if (
+          title !== row.title ||
+          createdAt !== row.created_at ||
+          updatedAt !== row.updated_at ||
+          sourceJson !== row.source_json ||
+          creationHash !== row.creation_hash
+        ) {
+          this.db
+            .prepare(
+              'UPDATE conversations SET title = ?, created_at = ?, updated_at = ?, source_json = ?, creation_hash = ? WHERE id = ?',
+            )
+            .run(title, createdAt, updatedAt, sourceJson, creationHash, row.id);
+          count++;
+        }
+      }
+      note('会话记录规范化', count);
+
+      // Root seed: recreate if deleted, re-home if misfiled.
+      const seed = this.db
+        .prepare('SELECT * FROM conversations WHERE id = ?')
+        .get(ROOT_CONVERSATION_ID);
+      if (!seed) {
+        this._insertConversation({
+          id: ROOT_CONVERSATION_ID,
+          projectId: ROOT_PROJECT_ID,
+          title: DEFAULT_CONVERSATION_TITLE,
+        });
+        repairs.push('重建缺失的根会话');
+      } else if (seed.project_id !== ROOT_PROJECT_ID) {
+        this.db
+          .prepare('UPDATE conversations SET project_id = ? WHERE id = ?')
+          .run(ROOT_PROJECT_ID, ROOT_CONVERSATION_ID);
+        repairs.push('根会话项目归位');
+      }
+
+      // Orphan messages (conversation already gone) cannot be served;
+      // drop them with their metadata instead of failing FK check.
+      const orphans = this.db
+        .prepare(
+          'SELECT id FROM messages WHERE conversation_id NOT IN (SELECT id FROM conversations)',
+        )
+        .all()
+        .map((row) => row.id);
+      if (orphans.length) this._deleteMessageRows(orphans);
+      note('清理孤儿消息', orphans.length);
+
+      count = 0;
+      for (const row of this.db.prepare('SELECT * FROM messages').all()) {
+        let attachments = null;
+        try {
+          const parsed = JSON.parse(row.attachments_json);
+          if (Array.isArray(parsed))
+            attachments = parsed.map((entry) => this._cleanStoredAttachment(entry)).filter(Boolean);
+        } catch {
+          attachments = null;
+        }
+        if (attachments === null) attachments = [];
+        const attachmentsJson = JSON.stringify(attachments);
+        const createdAt = fixTime(row.created_at, now);
+        const updatedAt = fixTime(row.updated_at, createdAt);
+        const payloadHash =
+          row.role === 'user' ? hash({ id: row.id, text: row.text, attachments }) : null;
+        if (
+          attachmentsJson !== row.attachments_json ||
+          createdAt !== row.created_at ||
+          updatedAt !== row.updated_at ||
+          payloadHash !== row.payload_hash
+        ) {
+          this.db
+            .prepare(
+              'UPDATE messages SET attachments_json = ?, created_at = ?, updated_at = ?, payload_hash = ? WHERE id = ?',
+            )
+            .run(attachmentsJson, createdAt, updatedAt, payloadHash, row.id);
+          count++;
+        }
+      }
+      note('消息记录规范化（附件/时间/指纹）', count);
+
+      count = 0;
+      const conversationIds = new Set(
+        this.db
+          .prepare('SELECT id FROM conversations')
+          .all()
+          .map((row) => row.id),
+      );
+      for (const row of this.db.prepare('SELECT * FROM migrations').all()) {
+        let ids = null;
+        try {
+          const parsed = JSON.parse(row.conversation_ids_json);
+          if (Array.isArray(parsed)) ids = parsed.filter((id) => conversationIds.has(id));
+        } catch {
+          ids = null;
+        }
+        if (ids === null || !/^[a-f0-9]{64}$/.test(row.payload_hash)) {
+          this.db.prepare('DELETE FROM migrations WHERE id = ?').run(row.id);
+          count++;
+        } else if (JSON.stringify(ids) !== row.conversation_ids_json) {
+          this.db
+            .prepare('UPDATE migrations SET conversation_ids_json = ? WHERE id = ?')
+            .run(JSON.stringify(ids), row.id);
+          count++;
+        }
+      }
+      note('迁移记录清理', count);
+    });
+    return repairs;
+  }
+
+  // Stored-history validation is deliberately NOT import validation:
+  // assistant replies are written up to 100k chars while a migration
+  // request caps text at 20k, so reusing validateImportInput here
+  // bricked startup after any long reply (2.9.2 fix). Only the shape
+  // needed to serve records safely is checked; _repairStoredRecords
+  // has already normalized everything repairable.
+  _validateStoredConversation(conversation) {
+    const validTime = (value) =>
+      typeof value === 'string' &&
+      Number.isFinite(Date.parse(value)) &&
+      new Date(value).toISOString() === value;
+    const bad = (what) => {
+      throw new Error(`invalid stored ${what} in conversation ${conversation?.id}`);
+    };
+    if (!conversation || typeof conversation.id !== 'string' || !conversation.id)
+      bad('conversation id');
+    if (typeof conversation.projectId !== 'string' || !conversation.projectId) bad('project id');
+    if (typeof conversation.title !== 'string' || !conversation.title.trim()) bad('title');
+    if (!validTime(conversation.createdAt) || !validTime(conversation.updatedAt))
+      bad('conversation timestamps');
+    if (!Array.isArray(conversation.messages)) bad('messages');
+    for (const message of conversation.messages) {
+      if (typeof message.id !== 'string' || !message.id) bad('message id');
+      if (!['user', 'assistant'].includes(message.role)) bad('message role');
+      if (typeof message.text !== 'string') bad('message text');
+      if (
+        message.attachments !== undefined &&
+        (!Array.isArray(message.attachments) ||
+          message.attachments.some((entry) => !this._cleanStoredAttachment(entry)))
       )
-    )
-      throw new Error('invalid stored timestamps or message state');
+        bad('message attachments');
+      if (!validTime(message.createdAt) || !validTime(message.updatedAt)) bad('message timestamps');
+      if (!['completed', 'sending', 'failed'].includes(message.status)) bad('message status');
+      if (!['message', 'receipt', 'legacy'].includes(message.kind)) bad('message kind');
+    }
   }
 
   listConversations() {
@@ -1119,7 +1296,7 @@ export class ChatStore {
             'SELECT COALESCE(MAX(ordinal), -1) + 1 AS next FROM messages WHERE conversation_id = ?',
           )
           .get(conversationId).next;
-        const firstUser = !hidden && !this.db
+        const firstUser = !this.db
           .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' LIMIT 1")
           .get(conversationId);
         this._insertMessage(
@@ -1180,9 +1357,15 @@ export class ChatStore {
             'SELECT COALESCE(MAX(ordinal), -1) + 1 AS next FROM messages WHERE conversation_id = ?',
           )
           .get(conversationId).next;
-        const firstUser = !this.db
-          .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' LIMIT 1")
-          .get(conversationId);
+        // Hidden system notes must neither title the conversation nor
+        // count as its first user message.
+        const firstUser =
+          !hidden &&
+          !this.db
+            .prepare(
+              "SELECT m.id FROM messages m LEFT JOIN chat_metadata h ON h.key = 'hidden:' || m.id WHERE m.conversation_id = ? AND m.role = 'user' AND h.key IS NULL LIMIT 1",
+            )
+            .get(conversationId);
         this._insertMessage(
           conversationId,
           { ...input, role: 'user' },

@@ -79,8 +79,10 @@ async function main() {
 function isDirectEntry() {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(path.resolve(process.argv[1])) ===
-      fs.realpathSync(new URL(import.meta.url).pathname);
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(new URL(import.meta.url).pathname)
+    );
   } catch {
     return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
   }
@@ -96,6 +98,8 @@ if (isDirectEntry()) {
   });
   main().catch((error) => {
     console.error(`${error.code ?? 'START_FAILED'}: ${error.message}`);
+    for (let cause = error.cause; cause; cause = cause.cause)
+      console.error(`  原因：${cause.code ? `${cause.code}: ` : ''}${cause.message ?? cause}`);
     if (error.stack) console.error(error.stack);
     process.exitCode = 1;
   });

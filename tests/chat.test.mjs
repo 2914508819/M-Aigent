@@ -632,7 +632,7 @@ test('未知 schema 版本及 root 绑定冲突保留原件，不松掉真实目
   assert.deepEqual(await readFile(f.databasePath), versionBytes);
 });
 
-test('schema 结构被篡改或指纹异常时启动失败且原字节保留', async (t) => {
+test('schema 结构被篡改时启动失败且原字节保留；指纹异常自愈', async (t) => {
   const f = await fixture(t);
   await f.app.shutdown();
   const original = await readFile(f.databasePath);
@@ -646,9 +646,59 @@ test('schema 结构被篡改或指纹异常时启动失败且原字节保留', a
   db = new DatabaseSync(f.databasePath);
   db.exec("UPDATE conversations SET creation_hash = 'not-a-hash';");
   db.close();
-  const badHash = await readFile(f.databasePath);
-  await assert.rejects(createApp(f.config), { code: 'CHAT_DATABASE_INVALID' });
-  assert.deepEqual(await readFile(f.databasePath), badHash);
+  // Record-level damage self-heals (2.9.2): fingerprint is recomputed
+  // and the service starts instead of bricking on CHAT_DATABASE_INVALID.
+  await f.boot();
+  assert.equal((await f.request('/api/conversations')).status, 200);
+});
+
+test('长助手回复（>迁移 20k 上限）重启不误判数据库损坏', async (t) => {
+  const f = await fixture(t);
+  const store = f.app.chatStore;
+  await store.appendUserMessage(ROOT_CONVERSATION_ID, {
+    id: 'u-long',
+    text: '写长报告',
+    attachments: [
+      { id: 'att-js', name: 'a.js', mime: 'text/plain; charset=utf-8', size: 3, kind: 'file' },
+    ],
+  });
+  await store.appendAssistantMessage(ROOT_CONVERSATION_ID, {
+    text: '长'.repeat(25_000),
+    status: 'completed',
+    anchorUserMessageId: 'u-long',
+  });
+  await f.restart();
+  const body = (await f.request('/api/conversations')).body;
+  const messages = body.conversations[0].messages;
+  assert.equal(messages.at(-1).text.length, 25_000);
+  // mime parameters are normalized on the way in.
+  assert.equal(messages[0].attachments[0].mime, 'text/plain');
+});
+
+test('记录级损坏自愈：孤儿消息/坏附件/坏置顶/额外表不砖机', async (t) => {
+  const f = await fixture(t);
+  await f.send('heal-me', '保留我');
+  await f.app.shutdown();
+  const db = new DatabaseSync(f.databasePath);
+  db.exec(
+    "UPDATE messages SET payload_hash = 'bad', attachments_json = '{bad' WHERE id = 'heal-me'",
+  );
+  db.exec(
+    "INSERT INTO chat_metadata (key, value) VALUES ('pinned_conversations', '{bad') " +
+      "ON CONFLICT(key) DO UPDATE SET value = '{bad'",
+  );
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.prepare(
+    'INSERT INTO messages (id, conversation_id, ordinal, role, text, attachments_json, status, kind, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?)',
+  ).run('orphan', 'gone', 'user', 'x', '[]', 'completed', 'message', 'bad-time', 'bad-time');
+  db.exec('CREATE TABLE extra_table (x TEXT)');
+  db.close();
+  await f.boot();
+  const body = (await f.request('/api/conversations')).body;
+  assert.equal(body.conversations[0].messages.length, 2); // user + storage receipt
+  assert.equal(body.conversations[0].messages[0].text, '保留我');
+  await f.restart();
+  assert.equal((await f.request('/api/conversations')).status, 200);
 });
 
 test('数据库 symlink/sidecar symlink 启动前被核对，不读取或改写链接目标', async (t) => {

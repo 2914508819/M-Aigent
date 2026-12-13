@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **2.9.1**（三段式，单一来源 `package.json`；
+当前版本 **2.9.2**（三段式，单一来源 `package.json`；
 旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
 见 [LICENSE](LICENSE)。
 
@@ -68,6 +68,8 @@ Android 宿主（android/，Kotlin，APK 约 1.3MB）
   助手回复是输出气泡：回复中的 `<message_break/>` 把不同信息块
   分成多条气泡依次推送（默认人设话少只报结果、多信息块分气泡）；
   气泡浅灰（夜间浅白），文件/媒体卡单独发送、不包进气泡。
+  启动时记录级损坏（长回复、附件 mime 参数、指纹/孤儿行等）自愈
+  修复并打日志，不再误报数据库损坏砖机；结构损坏仍报错保原件。
 - **附件与文件卡**：图片/视频/音频/文件上传与粘贴，图片多模态组装；
   回复里引用项目文件生成预览卡（内容节选、点开全屏预览、直接下载，
   返回键关预览）。
@@ -213,7 +215,7 @@ npm start
 大改 +0.1，推送前先叠版本号（旧四段式 0.2.7.0 起改为
 2.7.0，历史记录里的旧版本号不回改）。单一来源 `package.json`
 的 `version`，关于页、健康检查、APK 版本跟随；Android
-`versionCode` = major×100 + minor×10 + patch（2.9.1 → 291）。
+`versionCode` = major×100 + minor×10 + patch（2.9.2 → 292）。
 运行组件（Node/Magpie）版本独立，不随应用版本走。
 git 安装在设置页一键更新；APK 端点拉取构建。
 内嵌 Magpie 升级：更新 `scripts/magpie-source-lock.json` 后

@@ -72,10 +72,7 @@ export const ATTACHMENT_TYPES = new Map([
     '.sql',
     '.log',
     '.ini',
-  ].map((ext) => [
-    ext,
-    { mime: 'text/plain; charset=utf-8', kind: 'file', maxBytes: 10 * 1024 * 1024 },
-  ]),
+  ].map((ext) => [ext, { mime: 'text/plain', kind: 'file', maxBytes: 10 * 1024 * 1024 }]),
   ['.svg', { mime: 'image/svg+xml', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
 ]);
 
@@ -364,7 +361,9 @@ async function findUniqueByName(root, base, { skipRootFile = false } = {}) {
 export function serveMediaFile(request, response, { file, size, mime, name, download }) {
   const disposition = `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(name)}`;
   const headers = {
-    'Content-Type': mime,
+    // Stored refs carry the bare mime; text previews need a charset.
+    'Content-Type':
+      mime.startsWith('text/') && !mime.includes('charset') ? `${mime}; charset=utf-8` : mime,
     'Accept-Ranges': 'bytes',
     'Content-Disposition': disposition,
     'Cache-Control': 'private, max-age=3600',

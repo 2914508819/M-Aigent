@@ -688,7 +688,8 @@ const TOOL_SPECS = [
   {
     tool: 'browser_click',
     description:
-      '点击内建浏览器页面元素（自有桥）：优先 index（来自最近一次 browser_read），也可 text 或 CSS selector。',
+      '点击内建浏览器页面元素（自有桥）：优先 index（来自最近一次 browser_read），也可 text 或 CSS selector。' +
+      '返回 value.navigated 表示是否真的发生了跳转，url/title 是等导航结束后的当前页；navigated=false 就是点了但页面没跳（纯 JS 按钮等），不要当成已跳转。',
     approvalPrompt: '在内建浏览器点击元素',
     inputSchema: {
       type: 'object',
@@ -700,6 +701,7 @@ const TOOL_SPECS = [
     tool: 'browser_type',
     description:
       '向内建浏览器页面输入框填文本（自有桥）：index/selector 定位，text 为输入内容，submit=true 时提交表单或按回车。' +
+      'submit 时返回 value.navigated 表示是否真的跳转，url/title 是等导航结束后的当前页；navigated=false 说明填了但没跳，别报已提交成功。' +
       '密码等敏感输入不要代填，用 browser_push 把网页卡片推送到对话，请用户点卡片用内建浏览器打开手动接管。',
     approvalPrompt: '在内建浏览器输入文本',
     inputSchema: {

@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **2.9.0**（三段式，单一来源 `package.json`；
+当前版本 **2.9.1**（三段式，单一来源 `package.json`；
 旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
 见 [LICENSE](LICENSE)。
 
@@ -148,7 +148,9 @@ Kotlin 原生壳，四页 **首页 / 能力 / 设置 / 终端**，全屏沉浸�
   页面；AI 用 `browser_push assist=true` 请求协助时停下工作
   并进入 3 分钟接手倒计时，用户接管取消倒计时、交还唤醒
   AI 核对页面继续，超时没接手则唤醒 AI 自己继续。关闭页面
-  静默恢复，页面保留后台可用。
+  静默恢复，页面保留后台可用。点击/提交等导航结束
+  再回报当前页，返回 `navigated` 区分「点了」与「跳了」，
+  不再拿跳转前的旧网址冒充当前页面。
 - 文件下载走系统下载目录；终端页可跑 shell 命令与一键诊断 Magpie。
 
 ## 本地运行（桌面 / 服务器）
@@ -211,7 +213,7 @@ npm start
 大改 +0.1，推送前先叠版本号（旧四段式 0.2.7.0 起改为
 2.7.0，历史记录里的旧版本号不回改）。单一来源 `package.json`
 的 `version`，关于页、健康检查、APK 版本跟随；Android
-`versionCode` = major×100 + minor×10 + patch（2.9.0 → 290）。
+`versionCode` = major×100 + minor×10 + patch（2.9.1 → 291）。
 运行组件（Node/Magpie）版本独立，不随应用版本走。
 git 安装在设置页一键更新；APK 端点拉取构建。
 内嵌 Magpie 升级：更新 `scripts/magpie-source-lock.json` 后

@@ -245,6 +245,14 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   }
   const browserOpen = definitions.find((entry) => entry.name === 'browser_open');
   assert.deepEqual(browserOpen.inputSchema.required, ['url']);
+  // click/type descriptions must teach the navigated contract
+  // (2.9.1): the host waits for navigation to finish, then
+  // value.navigated says whether the page actually jumped.
+  for (const name of ['browser_click', 'browser_type']) {
+    const def = definitions.find((entry) => entry.name === name);
+    assert.match(def.description, /value\.navigated/, name);
+    assert.match(def.description, /navigated=false/, name);
+  }
   // browser_push: url optional (pushes current page), message optional.
   const browserPush = definitions.find((entry) => entry.name === 'browser_push');
   assert.equal(browserPush.inputSchema.required, undefined);
@@ -305,7 +313,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '2.9.0');
+  assert.equal(status.device.version, '2.9.1');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

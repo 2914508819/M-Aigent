@@ -51,6 +51,11 @@ object BrowserEngine {
     @Volatile var loading: Boolean = false
         private set
     @Volatile private var loadError: String? = null
+    // Main-frame navigation counter (2.9.1): bumped in onPageStarted
+    // so click/type can tell "a navigation actually started" apart
+    // from the page merely still loading from before the action, and
+    // same-URL reloads/submits still count as navigated.
+    @Volatile private var navSeq: Int = 0
     // 真接管 (2.7.16): while the user holds control from
     // BrowserActivity's takeover bar, agent browser_* calls are
     // refused instead of fighting the user for the shared WebView.
@@ -159,6 +164,17 @@ object BrowserEngine {
             override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
                 loading = true
                 loadError = null
+                navSeq++
+                if (url != null) currentUrl = url
+            }
+
+            override fun doUpdateVisitedHistory(
+                v: WebView?, url: String?, isReload: Boolean,
+            ) {
+                // SPA pushState / hash navigation never fires
+                // onPageStarted; keep currentUrl honest so click/type
+                // sampling after such a jump reports the new address
+                // instead of the pre-action one (2.9.1).
                 if (url != null) currentUrl = url
             }
 
@@ -326,6 +342,51 @@ object BrowserEngine {
         if (settleMs > 0) Thread.sleep(settleMs)
     }
 
+    /**
+     * After a click/submit, wait for the navigation it may trigger
+     * to actually finish before sampling url/title (2.9.1). The old
+     * "if loading wait, else sleep 800ms" sampled too early whenever
+     * navigation had not started yet at the check: the tool then
+     * reported ok with the pre-action url while loading=true, and
+     * the model concluded the click had not jumped and repeated it.
+     *
+     * Phase 1 (grace): poll for navigation to start — a new
+     * onPageStarted (navSeq moved, covers same-URL reload/submit)
+     * or the url changing under us (SPA pushState/hash). Nothing
+     * within the grace window means the action genuinely did not
+     * navigate (pure-JS button): return false.
+     * Phase 2: navigation started; poll until loading clears, with
+     * a short settle re-check so a redirect chain that restarts
+     * loading right after onPageFinished is still waited out, and
+     * the title has landed. Bounded by totalMs (bridge timeout for
+     * click/type is 25s); if still loading at the bound the caller
+     * reports navigated=true with loading=true instead of a stale
+     * "current page" claim.
+     */
+    private fun awaitNavigation(
+        beforeUrl: String,
+        beforeSeq: Int,
+        graceMs: Long = 2_500,
+        totalMs: Long = 15_000,
+    ): Boolean {
+        val start = System.currentTimeMillis()
+        fun elapsed() = System.currentTimeMillis() - start
+        fun started() = navSeq != beforeSeq || currentUrl != beforeUrl
+        while (!started()) {
+            if (elapsed() >= graceMs) return false
+            Thread.sleep(100)
+        }
+        while (elapsed() < totalMs) {
+            if (!loading) {
+                Thread.sleep(300)
+                if (!loading) break
+            } else {
+                Thread.sleep(100)
+            }
+        }
+        return true
+    }
+
     /** Same page ignoring a trailing slash (example.com vs example.com/). */
     private fun samePage(a: String, b: String): Boolean =
         a.trimEnd('/') == b.trimEnd('/')
@@ -474,6 +535,8 @@ object BrowserEngine {
             """.trimIndent(),
         ) ?: return fail("INVALID_ARGUMENT", "browser_click 需要 index（来自 browser_read）、text 或 selector。")
         pageLatch = CountDownLatch(1)
+        val beforeUrl = currentUrl
+        val beforeSeq = navSeq
         val result = eval(context, script) as? String
             ?: return fail("CLICK_FAILED", "点击执行失败（页面可能已变化，先 browser_read 重新观察）。")
         val parsed = try { JSONObject(result) } catch (_: Exception) { JSONObject() }
@@ -483,13 +546,24 @@ object BrowserEngine {
                 "找不到要点的元素，先 browser_read 拿最新 index 再点。",
             )
         }
-        // Navigation may follow; wait briefly, then report where we are.
-        if (loading) waitPage(10_000) else Thread.sleep(800)
+        // Wait for any navigation to finish before sampling, and say
+        // plainly whether it navigated (2.9.1): never report the
+        // pre-action url as "current page" mid-jump.
+        val navigated = awaitNavigation(beforeUrl, beforeSeq)
         val label = parsed.optString("text")
+        val clicked = "已点击${if (label.isNotEmpty()) "「$label」" else "元素"}"
         return ok(
-            "已点击${if (label.isNotEmpty()) "「$label」" else "元素"}，当前页面 $currentUrl",
+            when {
+                navigated && loading ->
+                    "$clicked，已开始跳转（$currentUrl），页面仍在加载，" +
+                        "先 browser_read 核对，不要重复点击"
+                navigated ->
+                    "$clicked，已跳转到《$currentTitle》（$currentUrl）"
+                else ->
+                    "$clicked，未发生导航，当前页面 $currentUrl"
+            },
             JSONObject().put("url", currentUrl).put("title", currentTitle)
-                .put("loading", loading),
+                .put("loading", loading).put("navigated", navigated),
         )
     }
 
@@ -530,19 +604,37 @@ object BrowserEngine {
             textLocator = false,
         ) ?: return fail("INVALID_ARGUMENT", "browser_type 需要 index（来自 browser_read）或 selector 定位，并带 text 内容。")
         pageLatch = CountDownLatch(1)
+        val beforeUrl = currentUrl
+        val beforeSeq = navSeq
         val result = eval(context, script) as? String
             ?: return fail("TYPE_FAILED", "输入执行失败（页面可能已变化，先 browser_read 重新观察）。")
         val parsed = try { JSONObject(result) } catch (_: Exception) { JSONObject() }
         if (!parsed.optBoolean("ok")) {
             return fail("ELEMENT_NOT_FOUND", "找不到输入框，先 browser_read 拿最新 index 再输入。")
         }
-        if (submit) {
-            if (loading) waitPage(10_000) else Thread.sleep(800)
+        // Submit gets the same wait-for-navigation sampling as click
+        // (2.9.1); plain typing does not wait, it just reports
+        // whether anything had already moved by sample time.
+        val navigated = if (submit) {
+            awaitNavigation(beforeUrl, beforeSeq)
+        } else {
+            navSeq != beforeSeq || currentUrl != beforeUrl
         }
         return ok(
-            "已输入文本${if (submit) "并提交" else ""}，当前页面 $currentUrl",
+            when {
+                submit && navigated && loading ->
+                    "已输入文本并提交，已开始跳转（$currentUrl），页面仍在加载，" +
+                        "先 browser_read 核对，不要重复提交"
+                submit && navigated ->
+                    "已输入文本并提交，已跳转到《$currentTitle》（$currentUrl）"
+                submit ->
+                    "已输入文本并提交，但未发生导航，当前页面 $currentUrl" +
+                        "（可能需要再点提交按钮，或用 browser_open 直接打开目标网址）"
+                else -> "已输入文本，当前页面 $currentUrl"
+            },
             JSONObject().put("url", currentUrl).put("title", currentTitle)
-                .put("loading", loading),
+                .put("loading", loading).put("navigated", navigated)
+                .put("submitted", submit && parsed.optBoolean("submitted")),
         )
     }
 

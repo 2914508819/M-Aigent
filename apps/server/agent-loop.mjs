@@ -331,6 +331,11 @@ export async function runAgentLoop({
   // segment; a tool call or approval request starts a new segment, so
   // later text lands after it, exactly as it occurred.
   const segments = [];
+  // browser_push assist=true (2.7.18): the model asked the user to
+  // operate the page personally. The loop stops after that tool
+  // batch; the caller starts the 3-minute takeover countdown and
+  // wakes the model on handover or expiry.
+  let browserAssist = null;
   const appendTextSegment = (text) => {
     const last = segments[segments.length - 1];
     if (last?.type === 'text') last.text += text;
@@ -801,6 +806,12 @@ export async function runAgentLoop({
         };
         segments.push(card);
         sendEvent('webpage_card', card);
+        if (args?.assist === true)
+          browserAssist = {
+            url: card.url,
+            title: card.title ?? '',
+            message: card.message ?? '',
+          };
       }
       // browser_push: the model only needs the human sentence.
       // The raw envelope carries internal codes, bridge state and
@@ -844,12 +855,16 @@ export async function runAgentLoop({
   // "没收到追加内容" while the note claimed it had been seen).
   const injectAppends = (appends) => {
     for (const append of appends) {
+      // Hidden system-to-model notes (browser takeover/handover):
+      // injected verbatim, no breakpoint bubble in the reply.
       messages.push({
         role: 'user',
-        content: `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
+        content: append.hidden
+          ? append.content
+          : `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
         ...(append.images?.length ? { images: append.images } : {}),
       });
-      if (append.id)
+      if (append.id && !append.hidden)
         segments.push({
           type: 'append',
           messageId: append.id,
@@ -911,6 +926,19 @@ export async function runAgentLoop({
         })),
       });
       for (const call of calls) messages.push(await executeCall(call));
+      if (browserAssist) {
+        // Assist requested: stop working and hand the page to the
+        // user. The caller runs the 3-minute takeover countdown;
+        // handover (or expiry) wakes a fresh turn. Say so visibly
+        // so the user knows the clock is running.
+        const ask = browserAssist.message
+          ? `需要你协助一下：${browserAssist.message}`
+          : '需要你协助一下：请点开上面的网页卡片接管浏览器操作。';
+        emitDelta(
+          `${content && !content.endsWith('\n') ? '\n\n' : ''}${ask}\n（我先停下等你，3 分钟内没接手我就自己继续。）`,
+        );
+        break;
+      }
       if (repeatStreak >= REPEAT_STOP_STREAK) {
         emitDelta(
           `${content && !content.endsWith('\n') ? '\n\n' : ''}[检测到同一工具以相同参数连续调用 ${repeatStreak} 次，疑似循环，已停止继续调用工具。]`,
@@ -960,6 +988,7 @@ export async function runAgentLoop({
     toolMs,
     toolStepDetails,
     segments,
+    ...(browserAssist ? { browserAssist } : {}),
     toolsFallback,
     mediaFallback,
   };

@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -22,9 +23,10 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Visible 内建浏览器 (2.7.17): status head (应用内浏览器 +
+ * Visible 内建浏览器 (2.7.18): status head (应用内浏览器 +
  * 已完成/加载中 · 域名， × 关闭、交还 pill top-right when the user
- * holds control, … 菜单 with 使用外部浏览器）, the shared WebView
+ * holds control, a round magnifier button that expands into the
+ * address/search box, … 菜单 with 使用外部浏览器）, the shared WebView
  * as a rounded page card, and a floating takeover bar that stays
  * hidden until the user taps/swipes the page, then auto-hides.
  * 接管 is semantic: BrowserEngine refuses agent browser_* calls
@@ -39,7 +41,11 @@ class BrowserActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var address: EditText
-    private lateinit var addressRow: LinearLayout
+    private lateinit var addressBox: LinearLayout
+    private lateinit var titles: LinearLayout
+    private lateinit var searchButton: TextView
+    private var searchExpanded = false
+    private val purpleButtonColor = Color.rgb(124, 108, 224)
     private lateinit var statusText: TextView
     private lateinit var takeoverLabel: TextView
     private lateinit var takeoverButton: TextView
@@ -106,7 +112,6 @@ class BrowserActivity : Activity() {
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
         val bg = if (dark) Color.rgb(16, 15, 22) else Color.rgb(24, 23, 32)
-        val surface = if (dark) Color.rgb(38, 36, 50) else Color.WHITE
         val secondary = Color.rgb(168, 164, 188)
         val purple = Color.rgb(124, 108, 224)
 
@@ -140,7 +145,7 @@ class BrowserActivity : Activity() {
             setOnClickListener { action() }
         }
         head.addView(headButton("×") { finish() })
-        val titles = LinearLayout(this)
+        titles = LinearLayout(this)
         titles.orientation = LinearLayout.VERTICAL
         titles.gravity = Gravity.CENTER
         titles.addView(TextView(this).apply {
@@ -188,30 +193,34 @@ class BrowserActivity : Activity() {
         )
         handoverParams.setMargins(0, 0, dp(8), 0)
         head.addView(handoverButton, handoverParams)
-        head.addView(headButton("…") { showMenu() })
-        column.addView(head)
-
-        // Address row: secondary, revealed from the … menu (or when
-        // no page is open yet), never occupying the head.
-        addressRow = LinearLayout(this)
-        addressRow.orientation = LinearLayout.HORIZONTAL
-        addressRow.gravity = Gravity.CENTER_VERTICAL
-        addressRow.setPadding(dp(12), dp(4), dp(12), dp(8))
-        addressRow.visibility = View.GONE
+        // Address/search box (2.7.18): collapsed into a round
+        // magnifier button in the head; tapping it grows the box
+        // across the head (titles hide), tapping again / 前往 /
+        // back collapses it. The head is always dark, so the field
+        // is a dark pill with white text — the old row used a dark
+        // surface in night mode with dark text, unreadable.
+        addressBox = LinearLayout(this)
+        addressBox.orientation = LinearLayout.HORIZONTAL
+        addressBox.gravity = Gravity.CENTER_VERTICAL
+        addressBox.visibility = View.GONE
+        addressBox.background = GradientDrawable().apply {
+            cornerRadius = dp(21).toFloat()
+            setColor(Color.rgb(52, 50, 66))
+        }
+        addressBox.setPadding(dp(14), 0, dp(6), 0)
         address = EditText(this).apply {
             hint = "输入网址"
             textSize = 14f
-            setTextColor(Color.rgb(45, 44, 54))
-            setHintTextColor(Color.rgb(110, 108, 128))
+            setTextColor(Color.WHITE)
+            setHintTextColor(secondary)
             maxLines = 1
+            setSingleLine(true)
+            setSelectAllOnFocus(true)
+            background = null
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(surface)
-            }
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(0, dp(9), dp(6), dp(9))
             setOnFocusChangeListener { _, hasFocus -> editing = hasFocus }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
@@ -220,19 +229,33 @@ class BrowserActivity : Activity() {
                 } else false
             }
         }
-        addressRow.addView(
+        addressBox.addView(
             address,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        addressRow.addView(TextView(this).apply {
+        addressBox.addView(TextView(this).apply {
             text = "前往"
-            textSize = 15f
+            textSize = 14f
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(168, 150, 255))
-            setPadding(dp(12), dp(8), dp(4), dp(8))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             setOnClickListener { go() }
         })
-        column.addView(addressRow)
+        val addressParams = LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+        )
+        addressParams.setMargins(0, 0, dp(8), 0)
+        head.addView(addressBox, addressParams)
+        searchButton = headButton("⌕") {
+            if (searchExpanded) collapseSearch() else expandSearch()
+        }
+        searchButton.textSize = 22f
+        val searchParams = LinearLayout.LayoutParams(dp(42), dp(42))
+        searchParams.setMargins(0, 0, dp(8), 0)
+        searchButton.layoutParams = searchParams
+        head.addView(searchButton)
+        head.addView(headButton("…") { showMenu() })
+        column.addView(head)
 
         // Page card: shared WebView, rounded, inset from the head.
         val holder = FrameLayout(this)
@@ -307,8 +330,7 @@ class BrowserActivity : Activity() {
         }
         showPushMessage(intent)
         if (BrowserEngine.currentUrl.isEmpty()) {
-            addressRow.visibility = View.VISIBLE
-            address.requestFocus()
+            expandSearch()
         } else {
             address.setText(BrowserEngine.currentUrl)
         }
@@ -353,14 +375,7 @@ class BrowserActivity : Activity() {
             params.setMargins(dp(14), dp(4), dp(14), dp(4))
             panel.addView(line, params)
         }
-        item("输入网址") {
-            addressRow.visibility =
-                if (addressRow.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            if (addressRow.visibility == View.VISIBLE) {
-                address.setText(BrowserEngine.currentUrl)
-                address.requestFocus()
-            }
-        }
+        item("输入网址") { expandSearch() }
         item("刷新") { BrowserEngine.reload() }
         item("后退") { if (!BrowserEngine.goBack()) finish() }
         item("前进") { BrowserEngine.goForward() }
@@ -397,16 +412,56 @@ class BrowserActivity : Activity() {
         }
     }
 
+    private fun expandSearch() {
+        if (searchExpanded) return
+        searchExpanded = true
+        address.setText(BrowserEngine.currentUrl)
+        titles.visibility = View.GONE
+        addressBox.visibility = View.VISIBLE
+        addressBox.alpha = 0f
+        addressBox.scaleX = 0.25f
+        addressBox.post {
+            addressBox.pivotX = addressBox.width.toFloat()
+            addressBox.animate().alpha(1f).scaleX(1f).setDuration(200).start()
+        }
+        searchButton.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(purpleButtonColor)
+        }
+        address.requestFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(address, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun collapseSearch() {
+        if (!searchExpanded) return
+        searchExpanded = false
+        editing = false
+        address.clearFocus()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(address.windowToken, 0)
+        addressBox.animate().alpha(0f).scaleX(0.25f).setDuration(160)
+            .withEndAction {
+                addressBox.visibility = View.GONE
+                titles.visibility = View.VISIBLE
+            }
+            .start()
+        searchButton.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.rgb(52, 50, 66))
+        }
+    }
+
     private fun go() {
         val raw = address.text.toString()
         if (raw.isBlank()) return
-        editing = false
-        address.clearFocus()
         if (!BrowserEngine.navigate(this, raw)) {
             Toast.makeText(
                 this, "只打开公开 http/https 网页", Toast.LENGTH_SHORT,
             ).show()
+            return
         }
+        collapseSearch()
     }
 
     override fun onResume() {
@@ -430,6 +485,10 @@ class BrowserActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (searchExpanded) {
+            collapseSearch()
+            return
+        }
         if (!BrowserEngine.goBack()) finish()
     }
 }

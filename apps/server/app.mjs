@@ -738,15 +738,21 @@ export async function createApp(options = {}) {
     }
   };
 
-  // 内建浏览器接管/交还通知 (2.7.17): the host BrowserActivity posts
-  // takeover/handover events here. Takeover tells the model the user
-  // is operating the page personally and browser tools are paused
-  // until handover; handover tells it the user finished assisting
-  // and, when no generation is live, wakes a background turn so the
-  // agent re-reads the page and continues instead of waiting for
-  // the user to type something. During a live generation both ride
-  // the append queue and land at the next model round.
+  // 内建浏览器接管/交还通知 (2.7.17, quiet in 2.7.18): the host
+  // BrowserActivity posts takeover/handover events here. They are
+  // stored as hidden user rows — model history carries them, the
+  // chat UI never renders them (user: 偷偷发给 AI，不用摆到对话里).
+  // Assist flow (browser_push assist=true): the agent stops, a
+  // 3-minute takeover countdown runs; takeover cancels it and the
+  // agent waits for handover, handover wakes it, and expiry wakes
+  // it to continue on its own instead of waiting forever.
   const browserWakeRunning = new Set();
+  const BROWSER_ASSIST_TIMEOUT_MS = (() => {
+    const value = Number(process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS);
+    return Number.isSafeInteger(value) && value > 0 ? value : 180_000;
+  })();
+  const browserAssistPending = new Map();
+  const browserUserControl = new Set();
   const resolveBrowserConversation = async (url) => {
     const active = [...activeRuns.entries()].find(([, run]) => run.accepting);
     if (active) return active[0];
@@ -826,6 +832,7 @@ export async function createApp(options = {}) {
           ...entry,
           id: stored[index]?.id,
           text: stored[index]?.text ?? entry.content,
+          ...(stored[index]?.hidden ? { hidden: true } : {}),
         }));
       };
       const drainAppend = async () => {
@@ -864,6 +871,17 @@ export async function createApp(options = {}) {
           anchorUserMessageId,
         });
         while (run.pending > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        // Takeover already happened mid-generation: the hidden note
+        // is persisted for the handover wake's history; do not run
+        // a follow-up turn just to say "waiting".
+        if (
+          reply.browserAssist &&
+          run.queue.length &&
+          run.queue.every((item) => item.browserEvent === 'takeover')
+        )
+          run.queue.splice(0);
+        if (reply.browserAssist && !run.queue.length && !controller.signal.aborted)
+          startBrowserAssist(conversationId, reply.browserAssist);
         if (!run.queue.length || controller.signal.aborted) break;
         const appends = await appendModelMessages(run.queue.splice(0));
         history = [
@@ -900,12 +918,81 @@ export async function createApp(options = {}) {
       browserWakeRunning.delete(conversationId);
     }
   };
+  const cancelBrowserAssist = (conversationId) => {
+    const pending = browserAssistPending.get(conversationId);
+    if (pending?.timer) clearTimeout(pending.timer);
+    browserAssistPending.delete(conversationId);
+  };
+  const expireBrowserAssist = async (conversationId) => {
+    const pending = browserAssistPending.get(conversationId);
+    if (!pending || pending.state !== 'waiting') return;
+    browserAssistPending.delete(conversationId);
+    const page = [pending.title, pending.url].filter(Boolean).join(' ');
+    const minutes = Math.max(1, Math.round(BROWSER_ASSIST_TIMEOUT_MS / 60_000));
+    const text =
+      `[内建浏览器] 协助倒计时结束：用户 ${minutes} 分钟内没有接手浏览器` +
+      `${page ? `（当前页面：${page}）` : ''}。不要再干等，请你自己继续完成原任务：` +
+      '先 browser_read 核对页面，能自己做的自己做；确实做不了就换一种不需要用户操作的方式，或直接说明卡在哪里。';
+    const messageId = `browser-assist-timeout-${randomUUID()}`;
+    const run = activeRuns.get(conversationId);
+    if (run?.accepting) {
+      run.pending += 1;
+      try {
+        const saved = await chatStore.appendUserMessage(
+          conversationId,
+          { id: messageId, text },
+          { append: true, hidden: true },
+        );
+        if (!saved.replayed) run.queue.push({ id: messageId, browserEvent: 'timeout' });
+      } finally {
+        run.pending -= 1;
+      }
+      return;
+    }
+    await chatStore.appendUserMessage(
+      conversationId,
+      { id: messageId, text },
+      { hidden: true },
+    );
+    void wakeBrowserHandover(conversationId, messageId);
+  };
+  // Arm the takeover countdown after an assist push stopped the
+  // agent. If the user already holds the browser (took over while
+  // the reply was still generating), there is nothing to count
+  // down: wait for handover instead.
+  const startBrowserAssist = (conversationId, info) => {
+    cancelBrowserAssist(conversationId);
+    if (browserUserControl.has(conversationId)) {
+      browserAssistPending.set(conversationId, { ...info, state: 'taken', timer: null });
+      return 'taken';
+    }
+    const timer = setTimeout(() => {
+      void expireBrowserAssist(conversationId).catch(() => {});
+    }, BROWSER_ASSIST_TIMEOUT_MS);
+    timer.unref?.();
+    browserAssistPending.set(conversationId, { ...info, state: 'waiting', timer });
+    return 'waiting';
+  };
   const browserControlEvent = async ({ event, url, title, eventId }) => {
     const conversationId = await resolveBrowserConversation(url);
     const page = [title, url].filter(Boolean).join(' ');
+    let assistNote = '';
+    if (event === 'takeover') {
+      browserUserControl.add(conversationId);
+      const pending = browserAssistPending.get(conversationId);
+      if (pending?.state === 'waiting') {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.state = 'taken';
+        pending.timer = null;
+        assistNote = '协助倒计时已取消，';
+      }
+    } else {
+      browserUserControl.delete(conversationId);
+      cancelBrowserAssist(conversationId);
+    }
     const text =
       event === 'takeover'
-        ? `[内建浏览器] 用户已接管浏览器，正在亲自操作${page ? `（当前页面：${page}）` : ''}，可能在登录或过验证码。浏览器工具已暂停，等待用户交还；不要调用 browser_* 工具，也不要催促用户。`
+        ? `[内建浏览器] 用户已接管浏览器，正在亲自操作${page ? `（当前页面：${page}）` : ''}，可能在登录或过验证码。${assistNote}浏览器工具已暂停，等待用户交还通知；不要调用 browser_* 工具，也不要催促用户。`
         : `[内建浏览器] 用户已交还浏览器，协助已完成${page ? `（当前页面：${page}）` : ''}。请先用 browser_read 核对页面当前状态，再继续原任务；不要重复要求用户操作已经完成的部分。`;
     const messageId = `browser-control-${String(eventId || randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || randomUUID()}`;
     const run = activeRuns.get(conversationId);
@@ -915,28 +1002,27 @@ export async function createApp(options = {}) {
         const saved = await chatStore.appendUserMessage(
           conversationId,
           { id: messageId, text },
-          { append: true },
+          { append: true, hidden: true },
         );
-        if (!saved.replayed) {
-          run.queue.push({ id: messageId });
-          run.sendEvent('append_received', { messageId, text });
-        }
-        return { conversationId, delivered: 'append', replayed: saved.replayed };
+        // Quiet delivery: no append_received bubble in the chat.
+        if (!saved.replayed) run.queue.push({ id: messageId, browserEvent: event });
+        return { conversationId, delivered: 'hidden-append', replayed: saved.replayed };
       } finally {
         run.pending -= 1;
       }
     }
-    const saved = await chatStore.appendUserMessage(conversationId, {
-      id: messageId,
-      text,
-    });
+    const saved = await chatStore.appendUserMessage(
+      conversationId,
+      { id: messageId, text },
+      { hidden: true },
+    );
     if (event === 'handover' && !saved.replayed) {
       // Fire and forget: the host only needs the event accepted;
       // the reply persists into the conversation when done.
       void wakeBrowserHandover(conversationId, messageId);
       return { conversationId, delivered: 'wake', replayed: false };
     }
-    return { conversationId, delivered: 'saved', replayed: saved.replayed };
+    return { conversationId, delivered: 'hidden-saved', replayed: saved.replayed };
   };
 
   // Subagents: each child gets its own conversation in the parent's
@@ -1178,6 +1264,9 @@ export async function createApp(options = {}) {
       },
     };
     activeRuns.set(conversationId, run);
+    // A fresh user turn supersedes a pending assist countdown: the
+    // user engaged in chat instead of taking over the browser.
+    cancelBrowserAssist(conversationId);
     logGeneration({ event: 'started', generationId, conversationId, model: model ?? null });
     const appendModelMessages = async (items) => {
       const { conversation } = await chatStore.getConversation(conversationId);
@@ -1193,6 +1282,7 @@ export async function createApp(options = {}) {
         id: stored[index]?.id,
         text: stored[index]?.text ?? entry.content,
         ...(stored[index]?.attachments?.length ? { attachments: stored[index].attachments } : {}),
+        ...(stored[index]?.hidden ? { hidden: true } : {}),
       }));
     };
     const drainAppend = async () => {
@@ -1240,6 +1330,12 @@ export async function createApp(options = {}) {
       // real next turn in the same stream, explicitly announced.
       for (;;) {
         while (run.pending > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        if (
+          reply.browserAssist &&
+          run.queue.length &&
+          run.queue.every((item) => item.browserEvent === 'takeover')
+        )
+          run.queue.splice(0);
         if (run.queue.length && !controller.signal.aborted) {
           const items = run.queue.splice(0);
           sendEvent('append_next_turn', {
@@ -1250,7 +1346,7 @@ export async function createApp(options = {}) {
           // the follow-up reply then renders after the user bubble.
           if (!Array.isArray(reply.segments)) reply.segments = [];
           for (const append of appends)
-            if (append.id)
+            if (append.id && !append.hidden)
               reply.segments.push({
                 type: 'append',
                 messageId: append.id,
@@ -1262,7 +1358,9 @@ export async function createApp(options = {}) {
             { role: 'assistant', content: reply.content },
             ...appends.map((append) => ({
               role: 'user',
-              content: `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
+              content: append.hidden
+                ? append.content
+                : `[用户在你生成中追加了消息，断点插入。必须在后续回复中明确回应或执行这条追加，不要当作没看到，也不要只继续原任务]\n${append.content}`,
               ...(append.images?.length ? { images: append.images } : {}),
             })),
           ];
@@ -1302,6 +1400,10 @@ export async function createApp(options = {}) {
         }
         break;
       }
+      // Assist push stopped the agent: arm the 3-minute takeover
+      // countdown now that the card reply is persisted.
+      if (reply.browserAssist && !controller.signal.aborted)
+        startBrowserAssist(conversationId, reply.browserAssist);
       run.accepting = false;
       finished = true;
       const sumUsage = (key) =>
@@ -1384,7 +1486,7 @@ export async function createApp(options = {}) {
           const appends = await appendModelMessages(items);
           if (!Array.isArray(error.segments)) error.segments = [];
           for (const append of appends)
-            if (append.id)
+            if (append.id && !append.hidden)
               error.segments.push({
                 type: 'append',
                 messageId: append.id,

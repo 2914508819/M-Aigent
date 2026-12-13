@@ -647,6 +647,27 @@ export class ChatStore {
     else this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`append:${messageId}`);
   }
 
+  // Hidden system-to-model note (2.7.18): browser takeover/handover
+  // and assist-countdown events are stored as user rows so model
+  // history carries them, but the chat UI must never render them —
+  // the user asked for these to be sent to the AI quietly, not
+  // posted into the conversation.
+  _isHidden(messageId) {
+    return Boolean(
+      this.db.prepare('SELECT value FROM chat_metadata WHERE key = ?').get(`hidden:${messageId}`),
+    );
+  }
+
+  _persistHiddenFlag(messageId, flag) {
+    if (flag)
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`hidden:${messageId}`, '1');
+    else this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`hidden:${messageId}`);
+  }
+
   _messageNote(messageId) {
     const row = this.db
       .prepare('SELECT value FROM chat_metadata WHERE key = ?')
@@ -860,6 +881,7 @@ export class ChatStore {
       const stats = entry.role === 'assistant' ? this._messageStats(entry.id) : undefined;
       const version = versionByAssistant.get(entry.id);
       const append = entry.role === 'user' ? this._isAppend(entry.id) : false;
+      const hidden = entry.role === 'user' ? this._isHidden(entry.id) : false;
       return {
         id: entry.id,
         role: entry.role,
@@ -871,6 +893,7 @@ export class ChatStore {
         ...(stats ? { stats } : {}),
         ...(version && version.versionCount > 1 ? version : {}),
         ...(append ? { append: true } : {}),
+        ...(hidden ? { hidden: true } : {}),
         status: entry.status,
         kind: entry.kind,
         createdAt: entry.created_at,
@@ -996,7 +1019,9 @@ export class ChatStore {
           `SELECT c.id AS conversation_id, c.project_id, c.title, c.updated_at,
                   m.id AS message_id, m.role, m.text, m.created_at
              FROM messages m JOIN conversations c ON c.id = m.conversation_id
-            WHERE m.kind = 'message' AND m.text LIKE ? ESCAPE '\\'${projectClause}
+            WHERE m.kind = 'message' AND m.text LIKE ? ESCAPE '\\'
+              AND NOT EXISTS (SELECT 1 FROM chat_metadata h
+                               WHERE h.key = 'hidden:' || m.id)${projectClause}
             ORDER BY m.created_at DESC, m.ordinal DESC
             LIMIT ? OFFSET ?`,
         )
@@ -1094,7 +1119,7 @@ export class ChatStore {
             'SELECT COALESCE(MAX(ordinal), -1) + 1 AS next FROM messages WHERE conversation_id = ?',
           )
           .get(conversationId).next;
-        const firstUser = !this.db
+        const firstUser = !hidden && !this.db
           .prepare("SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' LIMIT 1")
           .get(conversationId);
         this._insertMessage(
@@ -1130,7 +1155,7 @@ export class ChatStore {
     });
   }
 
-  appendUserMessage(conversationId, payload, { append = false } = {}) {
+  appendUserMessage(conversationId, payload, { append = false, hidden = false } = {}) {
     return this._serialize(async () => {
       validateChatId(conversationId, 'conversation.id');
       const input = validateUserMessageInput(payload);
@@ -1166,6 +1191,7 @@ export class ChatStore {
           timestamp,
         );
         if (append) this._persistAppendFlag(input.id, true);
+        if (hidden) this._persistHiddenFlag(input.id, true);
         const nextTitle =
           firstUser && conversation.title === DEFAULT_CONVERSATION_TITLE
             ? (
@@ -1457,6 +1483,7 @@ export class ChatStore {
     // hides the standalone bubble exactly like the source.
     for (const message of source.messages) {
       if (message.append) this._persistAppendFlag(idMap.get(message.id), true);
+      if (message.hidden) this._persistHiddenFlag(idMap.get(message.id), true);
       if (!message.segments?.some((segment) => segment.type === 'append')) continue;
       this._persistSegments(
         idMap.get(message.id),
@@ -1504,6 +1531,7 @@ export class ChatStore {
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`message_stats:${messageId}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`reply_versions:${messageId}`);
       this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`append:${messageId}`);
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`hidden:${messageId}`);
       this.db.prepare('DELETE FROM messages WHERE id = ?').run(messageId);
     }
   }

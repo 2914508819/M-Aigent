@@ -96,6 +96,8 @@ export interface ServerMessage {
   versionIndex?: number;
   versionCount?: number;
   append?: boolean;
+  /** Quiet system-to-model note: in model history, never rendered. */
+  hidden?: boolean;
   status: MessageStatus;
   kind: MessageKind;
   createdAt: string;

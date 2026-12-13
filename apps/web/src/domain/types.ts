@@ -86,6 +86,9 @@ export interface ChatMessage {
   /** Mid-generation append: standalone row hidden when the reply's
    * segments (or the live timeline) carry it as a breakpoint bubble. */
   append?: boolean;
+  /** Quiet system-to-model note (browser takeover/handover, assist
+   * countdown): carried in model history, never rendered in chat. */
+  hidden?: boolean;
   status?: 'sending' | 'completed' | 'failed';
   kind?: 'message' | 'receipt' | 'legacy';
   createdAt?: string;

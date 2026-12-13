@@ -1471,7 +1471,9 @@ export function ChatPage({
     for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
     return Math.ceil(cjk + (text.length - cjk) / 4);
   };
-  const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt');
+  const visibleMessages = conversation.messages.filter(
+    (m) => m.kind !== 'receipt' && !m.hidden,
+  );
   const turns = visibleMessages.filter((m) => m.role === 'user').length;
   // Steps = assistant messages + their tool steps (live ones included
   // until the finished reply lands in history).
@@ -1639,6 +1641,9 @@ export function ChatPage({
               </div>
             )}
             {conversation.messages.map((message, messageIndex) => {
+              // Quiet system-to-model notes (browser takeover etc.)
+              // live in history for the model only, never rendered.
+              if (message.hidden) return null;
               // Edit in flight covers in place: everything after the
               // anchor's reply is being truncated server-side, so hide
               // it now instead of leaving it under the generating row.

@@ -110,6 +110,7 @@ function validConversation(value: unknown): value is ServerConversation {
             (message.stats.cachedTokens === undefined ||
               typeof message.stats.cachedTokens === 'number'))) &&
         (message.append === undefined || typeof message.append === 'boolean') &&
+        (message.hidden === undefined || typeof message.hidden === 'boolean') &&
         (message.versionIndex === undefined || Number.isInteger(message.versionIndex)) &&
         (message.versionCount === undefined || Number.isInteger(message.versionCount)) &&
         (message.toolSteps === undefined ||

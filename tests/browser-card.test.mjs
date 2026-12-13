@@ -322,7 +322,7 @@ test('接管/交还通知 AI：接管落消息不唤醒，交还唤醒一轮继�
   });
   assert.equal(takeover.status, 202);
   const takeoverBody = await takeover.json();
-  assert.equal(takeoverBody.delivered, 'saved');
+  assert.equal(takeoverBody.delivered, 'hidden-saved');
   assert.equal(modelSeen.length, 0, '接管只通知，不唤醒生成');
   const handover = await post({
     event: 'handover',
@@ -354,8 +354,175 @@ test('接管/交还通知 AI：接管落消息不唤醒，交还唤醒一轮继�
   const texts = conversation.messages.map((message) => message.text);
   assert.ok(texts.some((text) => /用户已接管浏览器，正在亲自操作/.test(text)));
   assert.ok(texts.some((text) => /用户已交还浏览器，协助已完成/.test(text)));
+  // 2.7.18: control notes are quiet — hidden rows the UI never
+  // renders, while model history above still carried both.
+  const controlRows = conversation.messages.filter((message) =>
+    /\[内建浏览器\]/.test(message.text),
+  );
+  assert.equal(controlRows.length, 2);
+  assert.ok(controlRows.every((message) => message.hidden === true));
   assert.ok(texts.some((text) => /已核对页面，继续原任务/.test(text)));
   assert.equal(modelSeen.length, 1, '交还只唤醒一轮');
   assert.match(modelSeen[0], /用户已接管浏览器/);
   assert.match(modelSeen[0], /用户已交还浏览器，协助已完成/);
+});
+
+// 2.7.18 assist flow: browser_push assist=true stops the agent and
+// arms a takeover countdown (3 min in production; env-shortened
+// here). Expiry wakes the agent to continue on its own; takeover
+// cancels the countdown and handover wakes it instead. Control
+// notes stay hidden from the chat UI throughout.
+async function assistFixture(t, timeoutMs) {
+  const { createApp } = await import('../apps/server/app.mjs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { mkdtemp, mkdir, rm } = await import('node:fs/promises');
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-browser-assist-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const previous = {
+    embedded: process.env.MAIGENT_EMBEDDED_ANDROID,
+    timeout: process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS,
+  };
+  process.env.MAIGENT_EMBEDDED_ANDROID = '1';
+  process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS = String(timeoutMs);
+  const modelSeen = [];
+  let calls = 0;
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async (request) => {
+        calls += 1;
+        modelSeen.push(JSON.stringify(request.messages ?? request));
+        if (calls === 1)
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [
+              {
+                id: 'c-assist',
+                name: 'browser_push',
+                arguments: JSON.stringify({
+                  url: 'https://example.com/',
+                  message: '帮我过一下验证码',
+                  assist: true,
+                }),
+              },
+            ],
+          };
+        return { model: 'fake/m', content: '已继续完成原任务。' };
+      },
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    if (previous.embedded === undefined) delete process.env.MAIGENT_EMBEDDED_ANDROID;
+    else process.env.MAIGENT_EMBEDDED_ANDROID = previous.embedded;
+    if (previous.timeout === undefined) delete process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS;
+    else process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS = previous.timeout;
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+  const sendAssist = async () => {
+    const response = await fetch(
+      `${url}/api/conversations/root-first-chat/messages/stream`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ id: 'msg-assist-1', text: '帮我打开页面', permissionMode: 'full' }),
+      },
+    );
+    assert.ok([200, 201].includes(response.status), `status ${response.status}`);
+    await response.text();
+  };
+  const conversation = async () => {
+    const list = await (await fetch(`${url}/api/conversations`)).json();
+    return list.conversations.find((entry) => entry.id === 'root-first-chat');
+  };
+  const waitFor = async (check) => {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if (await check()) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  };
+  return { url, headers, modelSeen, calls: () => calls, sendAssist, conversation, waitFor };
+}
+
+test('assist 倒计时超时：AI 停下等待，超时唤醒自己继续', async (t) => {
+  const f = await assistFixture(t, 400);
+  await f.sendAssist();
+  assert.equal(f.calls(), 1, 'assist 推送后 AI 停止工作，不再跑下一轮');
+  const stopped = await f.conversation();
+  assert.ok(
+    stopped.messages.some((message) => /3 分钟内没接手我就自己继续/.test(message.text)),
+    '回复里明说倒计时',
+  );
+  assert.ok(
+    await f.waitFor(async () =>
+      (await f.conversation())?.messages.some((message) =>
+        /已继续完成原任务/.test(message.text),
+      ),
+    ),
+    '超时后唤醒一轮继续',
+  );
+  assert.equal(f.calls(), 2);
+  assert.match(f.modelSeen[1], /协助倒计时结束/);
+  const timeoutRow = (await f.conversation()).messages.find((message) =>
+    /协助倒计时结束/.test(message.text),
+  );
+  assert.equal(timeoutRow.hidden, true, '超时通知不进对话页面');
+});
+
+test('assist 接管取消倒计时，交还唤醒 AI', async (t) => {
+  const f = await assistFixture(t, 500);
+  await f.sendAssist();
+  assert.equal(f.calls(), 1);
+  const post = (body) =>
+    fetch(`${f.url}/api/browser/control-event`, {
+      method: 'POST',
+      headers: f.headers,
+      body: JSON.stringify(body),
+    });
+  const takeover = await post({
+    event: 'takeover',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    eventId: 'evt-assist-takeover',
+  });
+  assert.equal((await takeover.json()).delivered, 'hidden-saved');
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(f.calls(), 1, '接管后倒计时取消，超时不唤醒');
+  const handover = await post({
+    event: 'handover',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    eventId: 'evt-assist-handover',
+  });
+  assert.equal((await handover.json()).delivered, 'wake');
+  assert.ok(
+    await f.waitFor(async () =>
+      (await f.conversation())?.messages.some((message) =>
+        /已继续完成原任务/.test(message.text),
+      ),
+    ),
+    '交还唤醒一轮继续',
+  );
+  assert.equal(f.calls(), 2);
+  assert.match(f.modelSeen[1], /用户已接管浏览器/);
+  assert.match(f.modelSeen[1], /协助倒计时已取消/);
+  assert.match(f.modelSeen[1], /用户已交还浏览器，协助已完成/);
+  const controlRows = (await f.conversation()).messages.filter((message) =>
+    /\[内建浏览器\]/.test(message.text),
+  );
+  assert.ok(controlRows.length >= 2);
+  assert.ok(controlRows.every((message) => message.hidden === true));
 });

@@ -340,9 +340,17 @@ export function useConversations({
   const awaitingBrowserReply = state.projects.some((project) =>
     project.conversations.some((conversation) => {
       const last = conversation.messages.at(-1);
+      if (!last) return false;
+      // Handover / assist-timeout wake turns land server-side.
+      if (last.role === 'user' && last.hidden && last.text.startsWith('[内建浏览器]'))
+        return true;
+      // Assist countdown running (2.7.18): poll so the timeout
+      // wake's reply appears without a manual refresh. Bounded so
+      // a dead service does not poll forever.
       return (
-        last?.role === 'user' &&
-        last.text.startsWith('[内建浏览器] 用户已交还浏览器')
+        last.role === 'assistant' &&
+        last.text.includes('3 分钟内没接手我就自己继续') &&
+        Date.now() - Date.parse(last.createdAt ?? '') < 10 * 60_000
       );
     }),
   );

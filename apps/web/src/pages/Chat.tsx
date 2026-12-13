@@ -959,10 +959,10 @@ export function ChatPage({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [permissionMenuOpen]);
-  // Approvals raised by background subagents: the parent stream may
-  // already have ended, so poll the pending list and render labelled
-  // cards here in the main conversation. Cards already in the live
-  // stream are filtered out by approvalId.
+  // Approvals raised without a live stream (background subagents,
+  // browser-handover wake turns): poll the pending list and render
+  // the cards here. Cards already in the live stream are filtered
+  // out by approvalId at render.
   const [pendingApprovals, setPendingApprovals] = useState<PendingToolApproval[]>([]);
   useEffect(() => {
     let alive = true;
@@ -970,7 +970,9 @@ export function ChatPage({
       loadPendingApprovals()
         .then((items) => {
           if (!alive) return;
-          const next = items.filter((item) => item.subagent);
+          const next = items.filter(
+            (item) => item.subagent || item.conversationId === conversation.id,
+          );
           // Keep the same array when nothing changed: a fresh array every
           // 3s re-rendered the whole chat and remounted open previews.
           setPendingApprovals((previous) =>

@@ -1,25 +1,20 @@
 import { useEffect, useState } from 'react';
-import { Globe, ExternalLink, X } from 'lucide-react';
+import { Globe, X } from 'lucide-react';
 
-// Chat link chooser: tapping an external link or a pushed webpage
-// card asks 内建浏览器 / 外部浏览器 instead of navigating the
-// workbench WebView itself (which used to load the page over the
-// conversation and end in 对话页加载失败）. The choice goes to the
+// Chat links and pushed webpage cards open in the 内建浏览器 by
+// default (2.7.17): no 内建/外部 chooser. External browser lives in
+// the built-in browser's own top-right menu. The open goes to the
 // host through /api/browser/open; outside the Android host (desktop
-// browser) it falls back to a plain new tab.
-const EVENT = 'm-aigent:open-link';
+// browser) it falls back to a plain new tab, and a real host failure
+// surfaces as a small toast instead of silently doing nothing.
+const ERROR_EVENT = 'm-aigent:open-link-error';
 
-export function requestOpenLink(url: string) {
-  if (!/^https?:\/\//i.test(url)) return;
-  window.dispatchEvent(new window.CustomEvent(EVENT, { detail: { url } }));
-}
-
-async function openLink(url: string, mode: 'internal' | 'external'): Promise<string | null> {
+async function openInternal(url: string): Promise<string | null> {
   try {
     const response = await fetch('/api/browser/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
-      body: JSON.stringify({ url, mode }),
+      body: JSON.stringify({ url, mode: 'internal' }),
     });
     const result = await response.json().catch(() => null);
     if (response.ok && result?.ok) return null;
@@ -34,72 +29,45 @@ async function openLink(url: string, mode: 'internal' | 'external'): Promise<str
   }
 }
 
+export function requestOpenLink(url: string) {
+  if (!/^https?:\/\//i.test(url)) return;
+  void openInternal(url).then((failure) => {
+    if (!failure) return;
+    if (/未接入|HOST_PENDING|CAPABILITY/.test(failure)) {
+      // No Android host (desktop browser): a new tab is the browser
+      // there.
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    window.dispatchEvent(
+      new window.CustomEvent(ERROR_EVENT, { detail: { message: failure } }),
+    );
+  });
+}
+
+/** Toast for a failed default-internal open; renders nothing else. */
 export function LinkOpenDialog() {
-  const [url, setUrl] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
-    const onRequest = (event: Event) => {
-      const detail = (event as CustomEvent<{ url?: string }>).detail;
-      if (typeof detail?.url === 'string') {
-        setUrl(detail.url);
-        setError('');
-        setBusy(false);
-      }
+    const onError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      if (typeof detail?.message === 'string') setError(detail.message);
     };
-    window.addEventListener(EVENT, onRequest);
-    return () => window.removeEventListener(EVENT, onRequest);
+    window.addEventListener(ERROR_EVENT, onError);
+    return () => window.removeEventListener(ERROR_EVENT, onError);
   }, []);
-  if (!url) return null;
-  const choose = async (mode: 'internal' | 'external') => {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    const failure = await openLink(url, mode);
-    setBusy(false);
-    if (!failure) setUrl(null);
-    else if (mode === 'external' && /未接入|HOST_PENDING|CAPABILITY/.test(failure)) {
-      // No Android host (desktop browser): a new tab is the external
-      // browser there.
-      window.open(url, '_blank', 'noopener,noreferrer');
-      setUrl(null);
-    } else setError(failure);
-  };
+  useEffect(() => {
+    if (!error) return;
+    const timer = setTimeout(() => setError(''), 5000);
+    return () => clearTimeout(timer);
+  }, [error]);
+  if (!error) return null;
   return (
-    <div className="link-open-backdrop" role="presentation" onClick={() => !busy && setUrl(null)}>
-      <div
-        className="link-open-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="打开链接"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="link-open-head">
-          <strong>打开链接</strong>
-          <button
-            type="button"
-            className="link-open-close"
-            aria-label="取消"
-            onClick={() => !busy && setUrl(null)}
-          >
-            <X size={16} />
-          </button>
-        </div>
-        <p className="link-open-url">{url}</p>
-        {error ? (
-          <p className="link-open-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <div className="link-open-actions">
-          <button type="button" disabled={busy} onClick={() => void choose('internal')}>
-            <Globe size={16} /> 内建浏览器
-          </button>
-          <button type="button" disabled={busy} onClick={() => void choose('external')}>
-            <ExternalLink size={16} /> 外部浏览器
-          </button>
-        </div>
-      </div>
+    <div className="link-open-toast" role="alert">
+      <span>{error}</span>
+      <button type="button" aria-label="关闭提示" onClick={() => setError('')}>
+        <X size={14} />
+      </button>
     </div>
   );
 }
@@ -107,7 +75,8 @@ export function LinkOpenDialog() {
 /** Webpage card pushed into the conversation by browser_push:
  * head （浏览器 / 已完成 · 提示）, real page preview (or an honest
  * placeholder when the host could not confirm a screenshot), and a
- * full-width 打开浏览器 button. Tapping anywhere asks 内建/外部. */
+ * full-width 打开浏览器 button. Tapping anywhere opens the built-in
+ * browser directly. */
 export function WebpageCard({
   url,
   title,

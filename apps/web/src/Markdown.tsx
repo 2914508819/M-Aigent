@@ -818,7 +818,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({
         }
         if (external)
           // Never navigate the workbench WebView to an external page:
-          // ask 内建浏览器 / 外部浏览器 first.
+          // open in the 内建浏览器 by default (2.7.17).
           return (
             <a
               href={href}

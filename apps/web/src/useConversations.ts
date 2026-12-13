@@ -283,10 +283,10 @@ export function useConversations({
   );
 
   const refresh = useCallback(
-    async (workspace?: WorkspaceSnapshot) => {
+    async (workspace?: WorkspaceSnapshot, quiet = false) => {
       const snapshot = workspace ?? context.current.runtime;
       if (!snapshot) throw new Error('请先连接 Node.js 服务，再加载服务端会话。');
-      if (alive.current) setLoading(true);
+      if (alive.current && !quiet) setLoading(true);
       const snapshotStartedAt = new Date().toISOString();
       try {
         const result = await loadConversations();
@@ -303,17 +303,17 @@ export function useConversations({
         apply(records, snapshotStartedAt);
         if (alive.current) {
           setReady(true);
-          setError(initial.error);
+          if (!quiet) setError(initial.error);
         }
         return records;
       } catch (failure) {
-        if (alive.current) {
+        if (alive.current && !quiet) {
           setReady(false);
           setError((failure as Error).message);
         }
         throw failure;
       } finally {
-        if (alive.current) setLoading(false);
+        if (alive.current && !quiet) setLoading(false);
       }
     },
     [apply, initial.error],
@@ -331,6 +331,42 @@ export function useConversations({
     }
     void refresh(runtime).catch(() => {});
   }, [runtime?.rootDirectory, projectKey, refresh]);
+  // Browser takeover/handover turns happen server-side with no live
+  // stream in this client (2.7.17): quietly re-sync when the
+  // workbench comes back to the foreground (returning from the
+  // built-in browser), and keep polling while a handover message is
+  // still waiting for the woken reply. Quiet: no loading flicker,
+  // and apply() protects in-flight sends.
+  const awaitingBrowserReply = state.projects.some((project) =>
+    project.conversations.some((conversation) => {
+      const last = conversation.messages.at(-1);
+      return (
+        last?.role === 'user' &&
+        last.text.startsWith('[内建浏览器] 用户已交还浏览器')
+      );
+    }),
+  );
+  useEffect(() => {
+    if (!runtime) return;
+    const onVisible = () => {
+      if (document.visibilityState === 'visible')
+        void refresh(runtime, true).catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
+    };
+  }, [runtime, refresh]);
+  useEffect(() => {
+    if (!runtime || !awaitingBrowserReply) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible')
+        void refresh(runtime, true).catch(() => {});
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [runtime, refresh, awaitingBrowserReply]);
 
   const ensureProject = useCallback(async (projectId: string) => {
     const records = await loadConversations();

@@ -1,7 +1,7 @@
 package com.maigent.host
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Outline
@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -21,12 +22,15 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Visible 内建浏览器 (2.7.16): status head (应用内浏览器 +
- * 已完成/加载中 · 域名， × 关闭、… 菜单）, the shared WebView as a
- * rounded page card, and a floating takeover bar. 接管 is semantic,
- * not decorative: while the user holds control, BrowserEngine
- * refuses agent browser_* calls; 交还 (or closing the page) hands
- * the browser back to the agent.
+ * Visible 内建浏览器 (2.7.17): status head (应用内浏览器 +
+ * 已完成/加载中 · 域名， × 关闭、交还 pill top-right when the user
+ * holds control, … 菜单 with 使用外部浏览器）, the shared WebView
+ * as a rounded page card, and a floating takeover bar that stays
+ * hidden until the user taps/swipes the page, then auto-hides.
+ * 接管 is semantic: BrowserEngine refuses agent browser_* calls
+ * while the user holds control, and both 接管 and 交还 notify the
+ * agent through the Node service (handover wakes a turn when idle).
+ * Closing the page hands control back silently.
  */
 class BrowserActivity : Activity() {
     companion object {
@@ -39,7 +43,31 @@ class BrowserActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var takeoverLabel: TextView
     private lateinit var takeoverButton: TextView
+    private lateinit var handoverButton: TextView
+    private lateinit var bar: LinearLayout
     private var editing = false
+
+    private val hideBar = Runnable {
+        bar.animate().alpha(0f).translationY(24f).setDuration(220)
+            .withEndAction { bar.visibility = View.GONE }
+            .start()
+    }
+
+    /** Page tap/swipe reveals the takeover bar; it fades out idle. */
+    private fun showBar() {
+        handler.removeCallbacks(hideBar)
+        if (bar.visibility != View.VISIBLE) {
+            bar.visibility = View.VISIBLE
+            bar.alpha = 0f
+            bar.translationY = 24f
+            bar.animate().alpha(1f).translationY(0f).setDuration(180).start()
+        } else {
+            bar.animate().cancel()
+            bar.alpha = 1f
+            bar.translationY = 0f
+        }
+        handler.postDelayed(hideBar, 3_500)
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -61,7 +89,11 @@ class BrowserActivity : Activity() {
             val control = BrowserEngine.userControl
             takeoverLabel.text =
                 if (control) "你正在操作" else "宝宝正在使用浏览器"
-            takeoverButton.text = if (control) "交还" else "接管"
+            // 交还 lives top-right in the head (user-circled spot),
+            // always visible while in control; the bottom bar only
+            // offers 接管.
+            takeoverButton.visibility = if (control) View.GONE else View.VISIBLE
+            handoverButton.visibility = if (control) View.VISIBLE else View.GONE
             handler.postDelayed(this, 600)
         }
     }
@@ -131,6 +163,31 @@ class BrowserActivity : Activity() {
             titles,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
+        handoverButton = TextView(this).apply {
+            text = "交还"
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(21).toFloat()
+                setColor(purple)
+            }
+            setPadding(dp(18), dp(9), dp(18), dp(9))
+            visibility = View.GONE
+            setOnClickListener {
+                BrowserEngine.setUserControl(false, this@BrowserActivity)
+                handler.removeCallbacks(ticker)
+                handler.post(ticker)
+                handler.removeCallbacks(hideBar)
+                handler.post(hideBar)
+            }
+        }
+        val handoverParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        handoverParams.setMargins(0, 0, dp(8), 0)
+        head.addView(handoverButton, handoverParams)
         head.addView(headButton("…") { showMenu() })
         column.addView(head)
 
@@ -195,8 +252,9 @@ class BrowserActivity : Activity() {
         holderParams.setMargins(dp(10), dp(4), dp(10), dp(10))
         column.addView(holder, holderParams)
 
-        // Floating takeover bar.
-        val bar = LinearLayout(this)
+        // Floating takeover bar: hidden until the page is touched.
+        bar = LinearLayout(this)
+        bar.visibility = View.GONE
         bar.orientation = LinearLayout.HORIZONTAL
         bar.gravity = Gravity.CENTER_VERTICAL
         bar.background = GradientDrawable().apply {
@@ -224,9 +282,10 @@ class BrowserActivity : Activity() {
             }
             setPadding(dp(22), dp(10), dp(22), dp(10))
             setOnClickListener {
-                BrowserEngine.setUserControl(!BrowserEngine.userControl)
+                BrowserEngine.setUserControl(true, this@BrowserActivity)
                 handler.removeCallbacks(ticker)
                 handler.post(ticker)
+                showBar()
             }
         }
         bar.addView(takeoverButton)
@@ -239,7 +298,13 @@ class BrowserActivity : Activity() {
         root.addView(bar, barParams)
 
         setContentView(root)
-        BrowserEngine.attachTo(holder, this)
+        val page = BrowserEngine.attachTo(holder, this)
+        page.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                event.actionMasked == MotionEvent.ACTION_MOVE
+            ) showBar()
+            false
+        }
         showPushMessage(intent)
         if (BrowserEngine.currentUrl.isEmpty()) {
             addressRow.visibility = View.VISIBLE
@@ -250,25 +315,73 @@ class BrowserActivity : Activity() {
     }
 
     private fun showMenu() {
-        val items = arrayOf("输入网址", "刷新", "后退", "前进")
-        AlertDialog.Builder(this)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        addressRow.visibility =
-                            if (addressRow.visibility == View.VISIBLE)
-                                View.GONE else View.VISIBLE
-                        if (addressRow.visibility == View.VISIBLE) {
-                            address.setText(BrowserEngine.currentUrl)
-                            address.requestFocus()
-                        }
-                    }
-                    1 -> BrowserEngine.reload()
-                    2 -> if (!BrowserEngine.goBack()) finish()
-                    3 -> BrowserEngine.goForward()
+        // Menu styled to match the dark status head (the stock
+        // AlertDialog list clashed with it), anchored top-right
+        // under the … button.
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        val dialog = Dialog(this)
+        val panel = LinearLayout(this)
+        panel.orientation = LinearLayout.VERTICAL
+        panel.background = GradientDrawable().apply {
+            cornerRadius = dp(18).toFloat()
+            setColor(Color.rgb(44, 42, 56))
+        }
+        panel.setPadding(dp(6), dp(6), dp(6), dp(6))
+        fun item(label: String, action: () -> Unit) {
+            panel.addView(TextView(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                setPadding(dp(16), dp(13), dp(28), dp(13))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.TRANSPARENT)
                 }
+                setOnClickListener {
+                    dialog.dismiss()
+                    action()
+                }
+            })
+        }
+        fun divider() {
+            val line = View(this)
+            line.setBackgroundColor(Color.rgb(66, 63, 82))
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1),
+            )
+            params.setMargins(dp(14), dp(4), dp(14), dp(4))
+            panel.addView(line, params)
+        }
+        item("输入网址") {
+            addressRow.visibility =
+                if (addressRow.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            if (addressRow.visibility == View.VISIBLE) {
+                address.setText(BrowserEngine.currentUrl)
+                address.requestFocus()
             }
-            .show()
+        }
+        item("刷新") { BrowserEngine.reload() }
+        item("后退") { if (!BrowserEngine.goBack()) finish() }
+        item("前进") { BrowserEngine.goForward() }
+        divider()
+        item("使用外部浏览器") {
+            if (!BrowserEngine.externalCurrent(this)) {
+                Toast.makeText(
+                    this, "没有可用的外部浏览器", Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setGravity(Gravity.TOP or Gravity.END)
+            attributes = attributes.apply {
+                x = dp(10)
+                y = dp(64)
+            }
+        }
+        dialog.show()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -303,6 +416,7 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         handler.removeCallbacks(ticker)
+        handler.removeCallbacks(hideBar)
         super.onPause()
     }
 

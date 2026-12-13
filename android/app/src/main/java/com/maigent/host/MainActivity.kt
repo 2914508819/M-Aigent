@@ -1611,9 +1611,10 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             // External links must never navigate the workbench WebView
             // itself (tapping a chat link used to load the page over
-            // the conversation and end in 对话页加载失败）. The web UI
-            // intercepts chat links with its own chooser; this is the
-            // safety net for every other page: ask 内建/外部 here.
+            // the conversation and end in 对话页加载失败）. Links open
+            // the 内建浏览器 by default (2.7.17; 外部浏览器 is in its
+            // top-right menu); this is the safety net for pages the
+            // web UI does not intercept.
             override fun shouldOverrideUrlLoading(
                 view: WebView?, request: WebResourceRequest?,
             ): Boolean {
@@ -1626,25 +1627,11 @@ class MainActivity : Activity() {
                 ) return false
                 if (scheme == "http" || scheme == "https") {
                     val url = uri.toString()
-                    AlertDialog.Builder(this@MainActivity)
-                        .setTitle("打开链接")
-                        .setMessage(url)
-                        .setPositiveButton("内建浏览器") { _, _ ->
-                            if (BrowserEngine.navigate(this@MainActivity, url)) {
-                                startActivity(
-                                    Intent(this@MainActivity, BrowserActivity::class.java),
-                                )
-                            } else toast("这个链接内建浏览器打不开")
-                        }
-                        .setNeutralButton("外部浏览器") { _, _ ->
-                            try {
-                                startActivity(Intent(Intent.ACTION_VIEW, uri))
-                            } catch (_: Exception) {
-                                toast("没有可用的外部浏览器")
-                            }
-                        }
-                        .setNegativeButton("取消", null)
-                        .show()
+                    if (BrowserEngine.navigate(this@MainActivity, url)) {
+                        startActivity(
+                            Intent(this@MainActivity, BrowserActivity::class.java),
+                        )
+                    } else toast("这个链接内建浏览器打不开")
                     return true
                 }
                 // tel:/mailto: etc. go to the system; anything else

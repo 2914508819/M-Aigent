@@ -738,6 +738,207 @@ export async function createApp(options = {}) {
     }
   };
 
+  // 内建浏览器接管/交还通知 (2.7.17): the host BrowserActivity posts
+  // takeover/handover events here. Takeover tells the model the user
+  // is operating the page personally and browser tools are paused
+  // until handover; handover tells it the user finished assisting
+  // and, when no generation is live, wakes a background turn so the
+  // agent re-reads the page and continues instead of waiting for
+  // the user to type something. During a live generation both ride
+  // the append queue and land at the next model round.
+  const browserWakeRunning = new Set();
+  const resolveBrowserConversation = async (url) => {
+    const active = [...activeRuns.entries()].find(([, run]) => run.accepting);
+    if (active) return active[0];
+    const { conversations } = await chatStore.listConversations();
+    const usable = conversations
+      .filter(
+        (conversation) =>
+          !conversation.id.startsWith('scheduled-') &&
+          !conversation.id.startsWith('subagent-conv-'),
+      )
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const hasCard = (conversation, wanted) =>
+      conversation.messages.some((message) =>
+        message.segments?.some(
+          (segment) =>
+            segment.type === 'webpage' && (!wanted || segment.url === wanted),
+        ),
+      );
+    const match =
+      (url && usable.find((conversation) => hasCard(conversation, url))) ||
+      usable.find((conversation) => hasCard(conversation, null)) ||
+      usable[0];
+    if (match) return match.id;
+    await chatStore.createConversation({
+      id: ROOT_CONVERSATION_ID,
+      projectId: ROOT_PROJECT_ID,
+    });
+    return ROOT_CONVERSATION_ID;
+  };
+  const wakeBrowserHandover = async (conversationId, userMessageId) => {
+    if (typeof modelGateway.chat !== 'function' || browserWakeRunning.has(conversationId))
+      return false;
+    browserWakeRunning.add(conversationId);
+    const generationId = randomUUID();
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const run = {
+      queue: [],
+      pending: 0,
+      accepting: true,
+      // No live SSE client: approvals surface through the pending
+      // poll in the chat page, the reply persists when done.
+      sendEvent: () => {},
+      generationId,
+      startedAt: new Date(startedAt).toISOString(),
+      stop: () => {
+        if (controller.signal.aborted) return false;
+        controller.abort();
+        return true;
+      },
+    };
+    activeRuns.set(conversationId, run);
+    activeGenerations.set(generationId, {
+      id: generationId,
+      conversationId,
+      model: null,
+      startedAt: run.startedAt,
+      browserHandover: true,
+    });
+    try {
+      const { conversation } = await chatStore.getConversation(conversationId);
+      runContexts.set(conversationId, {
+        depth: 0,
+        projectId: conversation.projectId,
+        permissionMode: (await capabilities.getToolSettings()).permissionMode,
+        model: undefined,
+        unattended: false,
+      });
+      const appendModelMessages = async (items) => {
+        const { conversation: current } = await chatStore.getConversation(conversationId);
+        const wanted = new Map(items.map((item, index) => [item.id, index]));
+        const stored = current.messages
+          .filter((message) => wanted.has(message.id))
+          .sort((a, b) => wanted.get(a.id) - wanted.get(b.id));
+        const history = await modelHistory(conversationId, stored);
+        return history.map((entry, index) => ({
+          ...entry,
+          id: stored[index]?.id,
+          text: stored[index]?.text ?? entry.content,
+        }));
+      };
+      const drainAppend = async () => {
+        if (!run.queue.length) return [];
+        return appendModelMessages(run.queue.splice(0));
+      };
+      let history = await modelHistory(conversationId, conversation.messages);
+      let anchorUserMessageId = userMessageId;
+      for (;;) {
+        const reply = await runAgentLoop({
+          modelGateway,
+          capabilities,
+          approvals,
+          conversationId,
+          history: await withPersonaContext(conversationId, history),
+          // Same model the conversation last used, else service default.
+          model:
+            [...conversation.messages].reverse().find((message) => message.stats?.model)
+              ?.stats.model ?? process.env.MAIGENT_MODEL,
+          signal: controller.signal,
+          sendEvent: () => {},
+          drainAppend,
+          onDelta: () => {},
+          onReasoning: () => {},
+        });
+        await chatStore.appendAssistantMessage(conversationId, {
+          text: reply.content || '（模型没有返回文本）',
+          toolSteps: reply.toolStepDetails,
+          segments: reply.segments,
+          ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+          stats: {
+            model: reply.model ?? null,
+            durationMs: Date.now() - startedAt,
+            usage: reply.usage ?? null,
+          },
+          anchorUserMessageId,
+        });
+        while (run.pending > 0) await new Promise((resolve) => setTimeout(resolve, 10));
+        if (!run.queue.length || controller.signal.aborted) break;
+        const appends = await appendModelMessages(run.queue.splice(0));
+        history = [
+          ...history,
+          { role: 'assistant', content: reply.content },
+          ...appends.map((append) => ({ role: 'user', content: append.content })),
+        ];
+        anchorUserMessageId = appends.at(-1)?.id ?? anchorUserMessageId;
+      }
+      return true;
+    } catch (error) {
+      const partial =
+        typeof error?.partialContent === 'string' && error.partialContent.trim()
+          ? error.partialContent
+          : null;
+      await chatStore
+        .appendAssistantMessage(conversationId, {
+          text: partial
+            ? `${partial}\n\n[浏览器交还后生成中断：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
+            : `浏览器交还后生成失败（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
+          status: partial ? 'completed' : 'failed',
+          toolSteps: error?.toolStepDetails ?? [],
+          segments: error?.segments ?? [],
+          stats: { durationMs: Date.now() - startedAt },
+          anchorUserMessageId: userMessageId,
+        })
+        .catch(() => {});
+      return false;
+    } finally {
+      run.accepting = false;
+      if (activeRuns.get(conversationId) === run) activeRuns.delete(conversationId);
+      activeGenerations.delete(generationId);
+      runContexts.delete(conversationId);
+      browserWakeRunning.delete(conversationId);
+    }
+  };
+  const browserControlEvent = async ({ event, url, title, eventId }) => {
+    const conversationId = await resolveBrowserConversation(url);
+    const page = [title, url].filter(Boolean).join(' ');
+    const text =
+      event === 'takeover'
+        ? `[内建浏览器] 用户已接管浏览器，正在亲自操作${page ? `（当前页面：${page}）` : ''}，可能在登录或过验证码。浏览器工具已暂停，等待用户交还；不要调用 browser_* 工具，也不要催促用户。`
+        : `[内建浏览器] 用户已交还浏览器，协助已完成${page ? `（当前页面：${page}）` : ''}。请先用 browser_read 核对页面当前状态，再继续原任务；不要重复要求用户操作已经完成的部分。`;
+    const messageId = `browser-control-${String(eventId || randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || randomUUID()}`;
+    const run = activeRuns.get(conversationId);
+    if (run?.accepting) {
+      run.pending += 1;
+      try {
+        const saved = await chatStore.appendUserMessage(
+          conversationId,
+          { id: messageId, text },
+          { append: true },
+        );
+        if (!saved.replayed) {
+          run.queue.push({ id: messageId });
+          run.sendEvent('append_received', { messageId, text });
+        }
+        return { conversationId, delivered: 'append', replayed: saved.replayed };
+      } finally {
+        run.pending -= 1;
+      }
+    }
+    const saved = await chatStore.appendUserMessage(conversationId, {
+      id: messageId,
+      text,
+    });
+    if (event === 'handover' && !saved.replayed) {
+      // Fire and forget: the host only needs the event accepted;
+      // the reply persists into the conversation when done.
+      void wakeBrowserHandover(conversationId, messageId);
+      return { conversationId, delivered: 'wake', replayed: false };
+    }
+    return { conversationId, delivered: 'saved', replayed: saved.replayed };
+  };
+
   // Subagents: each child gets its own conversation in the parent's
   // project and its own agent loop (subagent_* tools removed, depth
   // cap 1). Approval cards are labelled and listed for the main
@@ -1622,8 +1823,8 @@ export async function createApp(options = {}) {
             sendJson(response, 200, await bridgeServiceAction(payload.action));
           }
         } else if (pathname === '/api/browser/open') {
-          // Chat link / webpage-card chooser: user picked 内建浏览器
-          // or 外部浏览器. Host validates the URL (public http/https).
+          // Chat link / webpage card: 内建浏览器 by default (2.7.17).
+          // Host validates the URL (public http/https).
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
           const payload = await readJson(request, bodyLimit);
@@ -1635,6 +1836,30 @@ export async function createApp(options = {}) {
             throw new AppError(400, 'INVALID_MODE', 'mode 仅接受 internal 或 external。');
           const envelope = await capabilities.openBrowserLink(url, payload.mode);
           sendJson(response, envelope.ok ? 200 : 502, envelope);
+        } else if (pathname === '/api/browser/control-event') {
+          // Host BrowserActivity takeover/handover: tell the agent
+          // the user is operating the page, and on handover that
+          // assistance is done (wakes a turn when idle).
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['event', 'url', 'title', 'eventId'], '浏览器接管事件请求');
+          if (!['takeover', 'handover'].includes(payload.event))
+            throw new AppError(400, 'INVALID_EVENT', 'event 仅接受 takeover 或 handover。');
+          const url =
+            typeof payload.url === 'string' && /^https?:\/\/[^\s]+$/i.test(payload.url.trim())
+              ? payload.url.trim().slice(0, 2000)
+              : '';
+          sendJson(
+            response,
+            202,
+            await browserControlEvent({
+              event: payload.event,
+              url,
+              title: typeof payload.title === 'string' ? payload.title.trim().slice(0, 300) : '',
+              eventId: typeof payload.eventId === 'string' ? payload.eventId : '',
+            }),
+          );
         } else if (pathname === '/api/tools/logs') {
           allowMethod(request, response, ['GET']);
           const limitParam = new URL(request.url, origin).searchParams.get('limit');

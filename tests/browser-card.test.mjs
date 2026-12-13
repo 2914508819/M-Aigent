@@ -276,3 +276,86 @@ test('browser_push 无 url：用宿主最近确认的页面兜底出卡', async 
   assert.equal(result.value.url, 'https://example.com/');
   assert.equal(result.value.title, 'Example Domain');
 });
+
+test('接管/交还通知 AI：接管落消息不唤醒，交还唤醒一轮继续', async (t) => {
+  const { createApp } = await import('../apps/server/app.mjs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { mkdtemp, mkdir, rm } = await import('node:fs/promises');
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-browser-control-'));
+  const rootDirectory = path.join(temporary, 'root');
+  const dataDirectory = path.join(temporary, 'data');
+  await mkdir(rootDirectory);
+  const modelSeen = [];
+  const app = await createApp({
+    rootDirectory,
+    dataDirectory,
+    staticDirectory: path.join(temporary, 'no-static'),
+    modelGateway: {
+      status: () => ({ mode: 'embedded', state: 'running', connected: true }),
+      initialize: async () => {},
+      close: async () => {},
+      chat: async (request) => {
+        modelSeen.push(JSON.stringify(request.messages ?? request));
+        return { model: 'fake/m', content: '已核对页面，继续原任务。' };
+      },
+    },
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await app.shutdown();
+    await rm(temporary, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const headers = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
+  const post = (body) =>
+    fetch(`${url}/api/browser/control-event`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+  const takeover = await post({
+    event: 'takeover',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    eventId: 'evt-takeover-1',
+  });
+  assert.equal(takeover.status, 202);
+  const takeoverBody = await takeover.json();
+  assert.equal(takeoverBody.delivered, 'saved');
+  assert.equal(modelSeen.length, 0, '接管只通知，不唤醒生成');
+  const handover = await post({
+    event: 'handover',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    eventId: 'evt-handover-1',
+  });
+  assert.equal(handover.status, 202);
+  assert.equal((await handover.json()).delivered, 'wake');
+  // Duplicate handover (same eventId) must not wake twice.
+  const duplicate = await post({
+    event: 'handover',
+    url: 'https://example.com/',
+    title: 'Example Domain',
+    eventId: 'evt-handover-1',
+  });
+  assert.equal((await duplicate.json()).replayed, true);
+  assert.equal((await post({ event: 'sideways' })).status, 400);
+  // Woken reply persists into the same conversation.
+  let conversation = null;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const list = await (await fetch(`${url}/api/conversations`)).json();
+    conversation = list.conversations.find(
+      (entry) => entry.id === takeoverBody.conversationId,
+    );
+    if (conversation?.messages.some((message) => message.role === 'assistant')) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  const texts = conversation.messages.map((message) => message.text);
+  assert.ok(texts.some((text) => /用户已接管浏览器，正在亲自操作/.test(text)));
+  assert.ok(texts.some((text) => /用户已交还浏览器，协助已完成/.test(text)));
+  assert.ok(texts.some((text) => /已核对页面，继续原任务/.test(text)));
+  assert.equal(modelSeen.length, 1, '交还只唤醒一轮');
+  assert.match(modelSeen[0], /用户已接管浏览器/);
+  assert.match(modelSeen[0], /用户已交还浏览器，协助已完成/);
+});

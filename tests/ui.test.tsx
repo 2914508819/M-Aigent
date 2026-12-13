@@ -5127,7 +5127,7 @@ test('追加断点气泡：历史 segments 内渲染，独立追加行隐藏', a
   cleanup();
 });
 
-test('网页卡片与链接弹窗：点卡片/外链选内建或外部浏览器，不导航工作台', async () => {
+test('网页卡片与外链：默认内建浏览器打开，不弹窗、不导航工作台', async () => {
   const { HistorySegments } = await import('../apps/web/src/pages/Chat');
   const { LinkOpenDialog } = await import('../apps/web/src/link-open');
   const { MarkdownMessage } = await import('../apps/web/src/Markdown');
@@ -5176,27 +5176,28 @@ test('网页卡片与链接弹窗：点卡片/外链选内建或外部浏览器�
     assert.match(preview.src, /^data:image\/jpeg;base64,aGVsbG8tdGh1bWI=$/);
     assert.ok(document.querySelector('.webpage-card-placeholder'), '无图卡片占位');
     const user = userEvent.setup();
-    // 打开浏览器 button -> chooser, internal choice to the host.
+    // 打开浏览器 button -> straight to the built-in browser, no
+    // chooser dialog (2.7.17; external lives in the browser menu).
     await user.click(
       document.querySelector('.webpage-card-open') as HTMLElement,
     );
-    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '打开链接' })));
-    await user.click(screen.getByRole('button', { name: /内建浏览器/ }));
-    await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null));
-    assert.deepEqual(calls.at(-1), {
-      url: '/api/browser/open',
-      body: { url: 'https://example.com/', mode: 'internal' },
-    });
-    // Markdown external link -> same chooser, external choice.
+    await waitFor(() =>
+      assert.deepEqual(calls.at(-1), {
+        url: '/api/browser/open',
+        body: { url: 'https://example.com/', mode: 'internal' },
+      }),
+    );
+    assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null);
+    // Markdown external link -> also default internal.
     const link = await screen.findByRole('link', { name: /示例/ });
     await user.click(link);
-    await waitFor(() => assert.ok(screen.getByRole('dialog', { name: '打开链接' })));
-    await user.click(screen.getByRole('button', { name: /外部浏览器/ }));
-    await waitFor(() => assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null));
-    assert.deepEqual(calls.at(-1), {
-      url: '/api/browser/open',
-      body: { url: 'https://example.org/page', mode: 'external' },
-    });
+    await waitFor(() =>
+      assert.deepEqual(calls.at(-1), {
+        url: '/api/browser/open',
+        body: { url: 'https://example.org/page', mode: 'internal' },
+      }),
+    );
+    assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null);
     cleanup();
   } finally {
     globalThis.fetch = originalFetch;

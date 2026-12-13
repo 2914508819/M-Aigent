@@ -59,7 +59,49 @@ object BrowserEngine {
     @Volatile var userControl: Boolean = false
         private set
 
-    fun setUserControl(on: Boolean) { userControl = on }
+    /**
+     * Flip takeover state. With a context, a real transition also
+     * notifies the Node service (POST /api/browser/control-event) so
+     * the agent is told the user is operating the page / has handed
+     * it back after assisting (2.7.17); handover wakes a turn when
+     * idle. Closing the page calls this without a context: control
+     * returns silently, no wake. Fire-and-forget on a thread: the
+     * UI must never wait on the service to flip state.
+     */
+    fun setUserControl(on: Boolean, context: Context? = null) {
+        if (userControl == on) return
+        userControl = on
+        if (context == null) return
+        val event = if (on) "takeover" else "handover"
+        val url = currentUrl
+        val title = currentTitle
+        val base = Prefs.serviceUrl(context)
+        Thread {
+            try {
+                val body = JSONObject()
+                    .put("event", event)
+                    .put("url", url)
+                    .put("title", title)
+                    .put("eventId", java.util.UUID.randomUUID().toString())
+                    .toString()
+                val conn = java.net.URL("$base/api/browser/control-event")
+                    .openConnection() as java.net.HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 3_000
+                conn.readTimeout = 3_000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json")
+                conn.setRequestProperty("X-M-Aigent", "1")
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+            } catch (_: Exception) {
+                // Service stopped/unreachable: takeover still applies
+                // locally (agent tools stay refused); the agent just
+                // does not get the message this time.
+            }
+        }.start()
+    }
     @Volatile private var pageLatch: CountDownLatch? = null
 
     const val OFFSCREEN_WIDTH = 1080
@@ -533,9 +575,10 @@ object BrowserEngine {
      * bridge — no activity is started, so the bridge reply cannot be
      * lost to a foreground switch (the old startActivity push showed
      * the page fullscreen yet reported EXECUTION_UNKNOWN). The user
-     * taps the card and chooses 内建浏览器 / 外部浏览器; the internal
-     * choice comes back here with foreground=true and only then is
-     * BrowserActivity raised over the chat.
+     * taps the card, which opens the built-in browser by default
+     * (foreground=true comes back here and only then is
+     * BrowserActivity raised over the chat); 外部浏览器 lives in
+     * that page's top-right menu.
      */
     private fun push(context: Context, args: JSONObject): JSONObject {
         val raw = args.optString("url")
@@ -587,7 +630,7 @@ object BrowserEngine {
                 .put("message", message)
             if (thumbnail != null) value.put("thumbnail", thumbnail)
             return ok(
-                "网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。",
+                "网页卡片已推送到对话，用户点卡片默认用内建浏览器打开，不要重复推送。",
                 value,
             )
         }
@@ -652,8 +695,23 @@ object BrowserEngine {
 
     fun detach() {
         val view = webView ?: return
+        view.setOnTouchListener(null)
         (view.parent as? android.view.ViewGroup)?.removeView(view)
         layoutOffscreen(view)
+    }
+
+    /** 使用外部浏览器 (browser menu): current page in system browser. */
+    fun externalCurrent(context: Context): Boolean {
+        val url = normalizeUrl(currentUrl) ?: return false
+        return try {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun navigate(context: Context, raw: String): Boolean {

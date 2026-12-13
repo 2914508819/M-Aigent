@@ -811,7 +811,7 @@ export async function runAgentLoop({
           'succeeded',
           typeof envelope?.output === 'string' && envelope.output
             ? envelope.output
-            : '网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。',
+            : '网页卡片已推送到对话，用户点卡片默认用内建浏览器打开，不要重复推送。',
           resultSummary(displayName, payload ?? value, 'succeeded'),
         );
       }

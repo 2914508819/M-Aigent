@@ -712,7 +712,7 @@ const TOOL_SPECS = [
   {
     tool: 'browser_push',
     description:
-      '把网页卡片推送到对话（自有桥）：对话里出现一张网页卡片（标题+网址），不会强制全屏打开；用户点卡片可选内建浏览器（观看/手动接管登录、验证码）或外部浏览器。' +
+      '把网页卡片推送到对话（自有桥）：对话里出现一张网页卡片（标题+网址），不会强制全屏打开；用户点卡片默认用内建浏览器打开（观看/手动接管登录、验证码），外部浏览器在内建浏览器右上角菜单里。用户接管/交还会以消息通知你：接管期间不要调用 browser_* 工具，交还后先 browser_read 核对页面再继续。' +
       '优先带 url 推（用 browser_read 返回的当前网址）：带 url 时即使桥回复丢失，卡片也能在对话里生成；不带 url 推当前页。message 为可选提示语，显示在卡片上。需要用户看或动手时才推，不要频繁打扰。',
     approvalPrompt: '把网页卡片推送到对话 {url}',
     inputSchema: {
@@ -791,7 +791,7 @@ export function ownBridgeToolDefinitions(client) {
               // in value.bridgeCode, which agent-loop never shows
               // the model for browser_push.
               output:
-                '网页卡片已推送到对话，用户点卡片可选内建/外部浏览器打开，不要重复推送。',
+                '网页卡片已推送到对话，用户点卡片默认用内建浏览器打开，不要重复推送。',
               value: { pushed: true, card: true, url: known, title, message,
                        bridgeConfirmed: false, bridgeCode: envelope.code },
               capability: capability.capability,

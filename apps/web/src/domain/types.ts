@@ -33,7 +33,7 @@ export type ReplySegment =
     }
   | {
       // Webpage card pushed by browser_push into the conversation;
-      // tapping it asks 内建浏览器 / 外部浏览器.
+      // tapping it opens the 内建浏览器 by default (2.7.17).
       type: 'webpage';
       url: string;
       title?: string;

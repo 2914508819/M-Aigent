@@ -9,12 +9,24 @@ import { Globe, X } from 'lucide-react';
 // surfaces as a small toast instead of silently doing nothing.
 const ERROR_EVENT = 'm-aigent:open-link-error';
 
-async function openInternal(url: string): Promise<string | null> {
+async function openInternal(
+  url: string,
+  keepCurrent = false,
+): Promise<string | null> {
   try {
     const response = await fetch('/api/browser/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
-      body: JSON.stringify({ url, mode: 'internal' }),
+      // keepCurrent (webpage card, 2.9.0): the card is a window
+      // into the built-in browser as it stands — bring that
+      // browser forward, do NOT navigate it back to the card's
+      // (possibly stale) url. The url rides along only as the
+      // fallback for a browser with no page yet / no host.
+      body: JSON.stringify({
+        url,
+        mode: 'internal',
+        ...(keepCurrent ? { keepCurrent: true } : {}),
+      }),
     });
     const result = await response.json().catch(() => null);
     if (response.ok && result?.ok) return null;
@@ -29,9 +41,12 @@ async function openInternal(url: string): Promise<string | null> {
   }
 }
 
-export function requestOpenLink(url: string) {
+export function requestOpenLink(
+  url: string,
+  options: { keepCurrent?: boolean } = {},
+) {
   if (!/^https?:\/\//i.test(url)) return;
-  void openInternal(url).then((failure) => {
+  void openInternal(url, options.keepCurrent === true).then((failure) => {
     if (!failure) return;
     if (/未接入|HOST_PENDING|CAPABILITY/.test(failure)) {
       // No Android host (desktop browser): a new tab is the browser
@@ -190,7 +205,7 @@ export function WebpageCard({
   } catch {
     // Keep the raw url as the host line.
   }
-  const open = () => requestOpenLink(url);
+  const open = () => requestOpenLink(url, { keepCurrent: true });
   const status = live
     ? live.userControl
       ? '你正在操作'

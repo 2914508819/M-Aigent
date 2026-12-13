@@ -627,6 +627,14 @@ object BrowserEngine {
             )
         }
         ensure(context)
+        // Webpage-card tap (2.9.0): the card is a window into this
+        // browser, not a link. keepCurrent foregrounds the page as
+        // it stands — the agent may have navigated on, or the user
+        // may have typed into it; reloading the card's stale url
+        // would throw that away ("借手机用，用完还回"). Only a
+        // browser with no page yet falls back to loading the url.
+        val keepCurrent = args.optBoolean("keepCurrent", false) &&
+            args.optBoolean("foreground", false) && currentUrl.isNotEmpty()
         // Reloading the page that is already open (often just a
         // trailing-slash difference in the url the model passes)
         // made card pushes wait on a fresh load and, with the old
@@ -635,7 +643,7 @@ object BrowserEngine {
         // reload, answer at once. New page: load in background and
         // wait only briefly for the title — the card must return
         // fast; the page keeps loading in the engine either way.
-        val reloading = url != null && !samePage(url, currentUrl)
+        val reloading = url != null && !keepCurrent && !samePage(url, currentUrl)
         if (reloading) {
             pageLatch = CountDownLatch(1)
             loadError = null
@@ -644,7 +652,8 @@ object BrowserEngine {
             if (!args.optBoolean("foreground", false)) waitPage(2_500, settleMs = 0)
         }
         val message = args.optString("message").trim().take(200)
-        val shownUrl = if (reloading) (url ?: currentUrl)
+        val shownUrl = if (keepCurrent) currentUrl
+            else if (reloading) (url ?: currentUrl)
             else currentUrl.ifEmpty { url ?: "" }
         if (!args.optBoolean("foreground", false)) {
             // Card preview (2.7.16): a downscaled real screenshot of

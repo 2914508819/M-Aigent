@@ -376,9 +376,16 @@ export async function createCapabilityService(options) {
     // foreground=true); external stays available for the browser
     // menu path. User-initiated, so no approval card; the host
     // still validates the URL.
-    async openBrowserLink(url, mode) {
+    async openBrowserLink(url, mode, keepCurrent = false) {
       if (mode === 'external') return ownBridgeClient.invoke('host.browser.external', { url });
-      return ownBridgeClient.invoke('host.browser.push', { url, foreground: true });
+      // keepCurrent: webpage-card tap (2.9.0) — foreground the
+      // browser as it stands; host must not reload the card url
+      // over whatever page the agent/user has since reached.
+      return ownBridgeClient.invoke('host.browser.push', {
+        url,
+        foreground: true,
+        ...(keepCurrent ? { keepCurrent: true } : {}),
+      });
     },
     // One live-preview frame for the webpage card window (2.7.19).
     async browserPreview() {

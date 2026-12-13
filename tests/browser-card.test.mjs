@@ -186,12 +186,30 @@ test('/api/browser/open：内建/外部选择真通桥，坏参数拒绝', async
   assert.equal(internal.status, 200);
   const external = await post({ url: 'https://example.com/', mode: 'external' });
   assert.equal(external.status, 200);
+  // Webpage-card tap (2.9.0): keepCurrent foregrounds the browser
+  // as it stands; the card url is only the no-page fallback and
+  // must reach the host flagged as such, never as a navigation.
+  const card = await post({
+    url: 'https://example.com/',
+    mode: 'internal',
+    keepCurrent: true,
+  });
+  assert.equal(card.status, 200);
   assert.deepEqual(
     invokes.map((entry) => [entry.capability, entry.arguments]),
     [
       ['host.browser.push', { url: 'https://example.com/', foreground: true }],
       ['host.browser.external', { url: 'https://example.com/' }],
+      [
+        'host.browser.push',
+        { url: 'https://example.com/', foreground: true, keepCurrent: true },
+      ],
     ],
+  );
+  assert.equal(
+    (await post({ url: 'https://example.com/', mode: 'internal', keepCurrent: 'yes' }))
+      .status,
+    400,
   );
   assert.equal((await post({ url: 'javascript:alert(1)', mode: 'internal' })).status, 400);
   assert.equal((await post({ url: 'https://example.com/', mode: 'sideways' })).status, 400);

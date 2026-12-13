@@ -5178,13 +5178,15 @@ test('网页卡片与外链：默认内建浏览器打开，不弹窗、不导�
     const user = userEvent.setup();
     // 打开浏览器 button -> straight to the built-in browser, no
     // chooser dialog (2.7.17; external lives in the browser menu).
+    // Card tap keeps the browser's current page (2.9.0): it must
+    // not navigate back to the card url.
     await user.click(
       document.querySelector('.webpage-card-open') as HTMLElement,
     );
     await waitFor(() =>
       assert.deepEqual(calls.at(-1), {
         url: '/api/browser/open',
-        body: { url: 'https://example.com/', mode: 'internal' },
+        body: { url: 'https://example.com/', mode: 'internal', keepCurrent: true },
       }),
     );
     assert.equal(screen.queryByRole('dialog', { name: '打开链接' }), null);

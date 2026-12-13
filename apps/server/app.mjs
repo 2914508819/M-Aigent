@@ -2015,13 +2015,25 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
           const payload = await readJson(request, bodyLimit);
-          fields(payload, ['url', 'mode'], '打开链接请求');
+          fields(payload, ['url', 'mode', 'keepCurrent'], '打开链接请求');
           const url = typeof payload.url === 'string' ? payload.url.trim() : '';
           if (!/^https?:\/\/[^\s]+$/i.test(url) || url.length > 2000)
             throw new AppError(400, 'INVALID_URL', '只打开公开 http/https 链接。');
           if (!['internal', 'external'].includes(payload.mode))
             throw new AppError(400, 'INVALID_MODE', 'mode 仅接受 internal 或 external。');
-          const envelope = await capabilities.openBrowserLink(url, payload.mode);
+          // Webpage card (2.9.0): keepCurrent brings the built-in
+          // browser forward as it stands instead of navigating it
+          // back to the card url; url is only the no-page fallback.
+          if (
+            payload.keepCurrent !== undefined &&
+            typeof payload.keepCurrent !== 'boolean'
+          )
+            throw new AppError(400, 'INVALID_KEEP_CURRENT', 'keepCurrent 仅接受布尔值。');
+          const envelope = await capabilities.openBrowserLink(
+            url,
+            payload.mode,
+            payload.keepCurrent === true,
+          );
           sendJson(response, envelope.ok ? 200 : 502, envelope);
         } else if (pathname === '/api/browser/preview') {
           // Live webpage-card window (2.7.19): one small frame of

@@ -5,6 +5,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.system.Os
+import android.system.OsConstants
+import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 import kotlin.system.exitProcess
@@ -27,7 +29,30 @@ class NodeService : Service() {
         // Manual stop from the home page: Node cannot be interrupted
         // in-process, so end this :node process outright. The
         // watchdog will not restart it (serviceDesired is off).
+        // Kill the Magpie child first: exitProcess alone orphans it,
+        // and the orphan (or its zombie) then pins the data
+        // directory lock for the next start (MAGPIE_DATA_BUSY).
+        killMagpieChild()
         exitProcess(0)
+    }
+
+    private fun killMagpieChild() {
+        try {
+            val lock = File(Components.dataDir(this), "magpie/.magpie-runtime.lock")
+            if (!lock.isFile) return
+            val childPid = JSONObject(lock.readText()).optInt("childPid", -1)
+            if (childPid <= 1) return
+            val cmdline = try {
+                File("/proc/$childPid/cmdline").readText()
+            } catch (_: Throwable) {
+                ""
+            }
+            // Never signal a reused pid.
+            if (!cmdline.contains("magpie") && !cmdline.contains("linker64")) return
+            Os.kill(childPid, OsConstants.SIGTERM)
+            lock.delete()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onCreate() {

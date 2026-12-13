@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { mkdir, lstat, realpath, open, unlink, readFile } from 'node:fs/promises';
+import { mkdir, lstat, realpath, open, unlink, readFile, rename } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -144,27 +144,174 @@ async function privateDirectory(directory) {
   return realpath(directory);
 }
 
-function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid < 1) return true;
+// A zombie still answers kill(pid, 0): an orphaned Magpie killed during
+// reclaim can linger as a zombie when its new parent never wait()s it
+// (Android app process), which used to read as "alive" forever and pin
+// the data directory in MAGPIE_DATA_BUSY. /proc state Z/X is dead.
+// startTicks (field 22) identifies a pid incarnation, so a reused pid
+// is never mistaken for the lock owner.
+async function processInfo(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return { alive: true, startTicks: null, cmdline: '' };
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return error?.code !== 'ESRCH';
+    if (error?.code === 'ESRCH') return { alive: false, startTicks: null, cmdline: '' };
   }
+  let startTicks = null;
+  let cmdline = '';
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(') ') + 2).split(' ');
+    if (fields[0] === 'Z' || fields[0] === 'X' || fields[0] === 'x')
+      return { alive: false, startTicks: null, cmdline: '' };
+    const ticks = Number(fields[19]);
+    if (Number.isSafeInteger(ticks) && ticks > 0) startTicks = ticks;
+  } catch {}
+  try {
+    cmdline = await readFile(`/proc/${pid}/cmdline`, 'utf8');
+  } catch {}
+  return { alive: true, startTicks, cmdline };
 }
 
-async function lockOwner(filename) {
-  const stat = await lstat(filename);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw dataBusy();
+// Same pid, different incarnation (startTicks differ) is a reused pid.
+function sameIncarnation(info, startTicks) {
+  if (!info.alive) return false;
+  if (!Number.isSafeInteger(startTicks) || info.startTicks === null) return true;
+  return info.startTicks === startTicks;
+}
+
+const SERVER_CMDLINE = /com\.maigent\.host|server\.mjs|launcher\.mjs|apps[/\\]server[/\\]/;
+
+async function readLockFile(filename) {
+  // Returns { owner } for a valid record, { corrupt: true, mtimeMs }
+  // for an unreadable/half-written file, or null when absent.
+  let stat;
+  try {
+    stat = await lstat(filename);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
+    return { corrupt: true, mtimeMs: stat.mtimeMs };
   try {
     const owner = JSON.parse(await readFile(filename, 'utf8'));
     if (!record(owner) || typeof owner.token !== 'string' || !Number.isSafeInteger(owner.pid))
-      throw dataBusy();
-    return owner;
+      return { corrupt: true, mtimeMs: stat.mtimeMs };
+    return { owner, mtimeMs: stat.mtimeMs };
   } catch {
-    throw dataBusy();
+    return { corrupt: true, mtimeMs: stat.mtimeMs };
   }
+}
+
+// A lock creator writes its owner record right after the wx create
+// (atomically, via rename), so a corrupt file is either that brief
+// window or a crash mid-write. Give a fresh file a short grace period
+// to become valid; an old corrupt file is stale and reclaimable
+// instead of pinning the directory busy forever.
+async function settledLockFile(filename) {
+  let result = await readLockFile(filename);
+  const deadline = Date.now() + 2000;
+  while (result?.corrupt && Date.now() - result.mtimeMs < 2000 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    result = await readLockFile(filename);
+  }
+  return result;
+}
+
+async function writeLockFile(filename, owner) {
+  // Temp + rename: a kill mid-write leaves the old or the new complete
+  // record, never a truncated one.
+  const temporary = `${filename}.${owner.token}.tmp`;
+  const handle = await open(temporary, 'w', 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(owner)}\n`);
+  } finally {
+    await handle.close();
+  }
+  await rename(temporary, filename);
+}
+
+// Kill an orphaned Magpie child of a dead owner. Verify identity first
+// (cmdline or startTicks) so a reused pid is never signalled; a zombie
+// child is already dead and needs nothing.
+async function reclaimOrphanChild(owner) {
+  const childPid = owner?.childPid;
+  if (!Number.isSafeInteger(childPid) || childPid < 1) return;
+  let info = await processInfo(childPid);
+  if (!info.alive) return;
+  const isMagpie =
+    /magpie|linker64/.test(info.cmdline) ||
+    (Number.isSafeInteger(owner.childStartTicks) &&
+      info.startTicks !== null &&
+      info.startTicks === owner.childStartTicks);
+  if (!isMagpie) return; // reused pid or unverifiable: never signal it
+  console.error(
+    `[magpie] 回收孤儿 Magpie 进程 pid=${childPid}（旧服务进程已退出，锁被占用）`,
+  );
+  try { process.kill(childPid, 'SIGTERM'); } catch {}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    info = await processInfo(childPid);
+    if (!info.alive) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  try { process.kill(childPid, 'SIGKILL'); } catch {}
+  const killDeadline = Date.now() + 1000;
+  while (Date.now() < killDeadline) {
+    info = await processInfo(childPid);
+    if (!info.alive) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw dataBusy();
+}
+
+// Is this lock record's owner still the live server holding the data
+// directory? Dead/zombie owner, our own pid left over from a previous
+// incarnation, a reused pid (startTicks mismatch, or a legacy record
+// whose pid now runs something that is not this server) are all stale.
+async function lockOwnerAlive(owner) {
+  if (owner.pid === process.pid) return false;
+  const info = await processInfo(owner.pid);
+  if (!info.alive) return false;
+  if (!sameIncarnation(info, owner.startTicks)) return false;
+  if (
+    !Number.isSafeInteger(owner.startTicks) &&
+    info.cmdline &&
+    !SERVER_CMDLINE.test(info.cmdline)
+  )
+    return false;
+  return true;
+}
+
+// Serialize stale-owner recovery with a reclaim gate. The gate record
+// carries its holder so a gate left behind by a killed process (or a
+// legacy empty gate) is itself reclaimable instead of busy forever.
+async function acquireReclaimGate(reclaimName) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const token = randomBytes(24).toString('hex');
+    try {
+      const handle = await open(reclaimName, 'wx', 0o600);
+      await handle.close();
+      const self = await processInfo(process.pid);
+      await writeLockFile(reclaimName, {
+        pid: process.pid,
+        token,
+        startTicks: self.startTicks,
+      }).catch(() => {});
+      return async () => {
+        const current = await readLockFile(reclaimName);
+        if (current?.owner?.token === token) await unlink(reclaimName).catch(() => {});
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+    const existing = await settledLockFile(reclaimName);
+    if (!existing) continue;
+    if (existing.owner && (await lockOwnerAlive(existing.owner))) throw dataBusy();
+    // Stale gate: dead/reused holder or old corrupt record.
+    await unlink(reclaimName).catch(() => {});
+  }
+  throw dataBusy();
 }
 
 // wx is the cross-process gate; the canonical-path set also covers multiple
@@ -174,61 +321,45 @@ async function lockDirectory(directory) {
   lockedDirectories.add(directory);
   const filename = path.join(directory, '.magpie-runtime.lock');
   const token = randomBytes(24).toString('hex');
-  let handle;
   try {
     try {
-      handle = await open(filename, 'wx', 0o600);
+      const handle = await open(filename, 'wx', 0o600);
+      await handle.close();
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      const reclaimName = `${filename}.reclaim`;
-      let reclaim;
+      const releaseGate = await acquireReclaimGate(`${filename}.reclaim`);
       try {
-        reclaim = await open(reclaimName, 'wx', 0o600);
-        const owner = await lockOwner(filename);
-        if (processAlive(owner.pid)) throw dataBusy();
-        if (owner.childPid && processAlive(owner.childPid)) {
-          // Previous server process died (Android manual restart kills
-          // the :node process) but its Magpie child survived as an
-          // orphan holding this lock forever. Reclaim: verify the pid
-          // really is a magpie/linker process before killing it, so a
-          // reused pid is never signalled.
-          let cmdline = '';
-          try {
-            cmdline = await readFile(`/proc/${owner.childPid}/cmdline`, 'utf8');
-          } catch {}
-          if (/magpie|linker64/.test(cmdline)) {
-            console.error(
-              `[magpie] 回收孤儿 Magpie 进程 pid=${owner.childPid}（旧服务进程已退出，锁被占用）`,
-            );
-            try { process.kill(owner.childPid, 'SIGTERM'); } catch {}
-            const deadline = Date.now() + 3000;
-            while (processAlive(owner.childPid) && Date.now() < deadline)
-              await new Promise((resolve) => setTimeout(resolve, 100));
-            if (processAlive(owner.childPid)) {
-              try { process.kill(owner.childPid, 'SIGKILL'); } catch {}
-            }
-          }
-          if (processAlive(owner.childPid) && /magpie|linker64/.test(cmdline))
-            throw dataBusy();
+        const existing = await settledLockFile(filename);
+        if (existing?.owner) {
+          if (await lockOwnerAlive(existing.owner)) throw dataBusy();
+          await reclaimOrphanChild(existing.owner);
+        } else if (existing?.corrupt) {
+          console.error('[magpie] 回收损坏的 Magpie 锁文件（旧进程写入中途退出）');
         }
-        await unlink(filename);
-        handle = await open(filename, 'wx', 0o600);
+        if (existing) await unlink(filename).catch(() => {});
+        const handle = await open(filename, 'wx', 0o600);
+        await handle.close();
       } catch (caught) {
-        if (caught?.code === 'EEXIST' || caught?.code === 'ENOENT') throw dataBusy();
+        if (caught?.code === 'EEXIST') throw dataBusy();
         throw caught;
       } finally {
-        if (reclaim) {
-          await reclaim.close();
-          await unlink(reclaimName).catch(() => {});
-        }
+        await releaseGate();
       }
     }
-    const owner = { pid: process.pid, token, childPid: null };
+    const self = await processInfo(process.pid);
+    const owner = {
+      pid: process.pid,
+      token,
+      startTicks: self.startTicks,
+      childPid: null,
+      childStartTicks: null,
+    };
     const update = async (childPid) => {
       owner.childPid = childPid;
-      const bytes = Buffer.from(`${JSON.stringify(owner)}\n`);
-      await handle.write(bytes, 0, bytes.length, 0);
-      await handle.truncate(bytes.length);
+      owner.childStartTicks = childPid
+        ? (await processInfo(childPid)).startTicks
+        : null;
+      await writeLockFile(filename, owner);
     };
     await update(null);
     let released = false;
@@ -238,18 +369,14 @@ async function lockDirectory(directory) {
         if (released) return;
         released = true;
         try {
-          await handle.close();
-          if ((await lockOwner(filename)).token === token) await unlink(filename);
+          const current = await readLockFile(filename);
+          if (current?.owner?.token === token) await unlink(filename);
         } finally {
           lockedDirectories.delete(directory);
         }
       },
     };
   } catch (error) {
-    if (handle) {
-      await handle.close().catch(() => {});
-      await unlink(filename).catch(() => {});
-    }
     lockedDirectories.delete(directory);
     throw error;
   }
@@ -693,6 +820,11 @@ export class EmbeddedMagpieRuntime {
           token.cancelled || this.#closed ? null : { code: safe.code, message: safe.message };
       }
       await this.#dispose(run);
+      // A busy data directory at boot is usually the previous process
+      // still shutting down (Android restart): retry with backoff
+      // instead of staying failed until someone reloads the page.
+      if (safe.code === 'MAGPIE_DATA_BUSY' && !(token.cancelled || this.#closed))
+        this.#scheduleRestart();
       throw safe;
     }
   }

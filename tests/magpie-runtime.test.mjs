@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -118,6 +119,39 @@ test('data lock prevents a second process and is released after stop', async (t)
   await runtime.stop();
   await other.start();
   await other.close();
+});
+
+test('stale data lock is reclaimed: dead owner, corrupt file, leftover reclaim gate, reused pid', async (t) => {
+  const deadPid = await new Promise((resolve) => {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    child.once('exit', () => resolve(child.pid));
+  });
+  const old = new Date(Date.now() - 60_000);
+  const cases = [
+    // Previous server died; its Magpie child is gone too.
+    async (lock) => writeFile(lock, JSON.stringify({ pid: deadPid, token: 'x', childPid: deadPid })),
+    // Killed mid-write: truncated record must not pin the directory.
+    async (lock) => {
+      await writeFile(lock, '{"pid":');
+      await utimes(lock, old, old);
+    },
+    // Killed during recovery: legacy empty reclaim gate left behind.
+    async (lock) => {
+      await writeFile(lock, JSON.stringify({ pid: deadPid, token: 'x', childPid: null }));
+      await writeFile(`${lock}.reclaim`, '');
+      await utimes(`${lock}.reclaim`, old, old);
+    },
+    // Owner pid reused (here: by this very process, not holding the lock).
+    async (lock) => writeFile(lock, JSON.stringify({ pid: process.pid, token: 'x', childPid: null })),
+  ];
+  for (const plant of cases) {
+    const { runtime, data } = await fixture(t);
+    await mkdir(data, { recursive: true });
+    await plant(path.join(data, '.magpie-runtime.lock'));
+    await runtime.start();
+    assert.equal(runtime.status().state, 'running');
+    await runtime.stop();
+  }
 });
 
 test('old process exit cannot replace a newer generation and request concurrency is bounded', async (t) => {

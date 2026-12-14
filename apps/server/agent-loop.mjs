@@ -241,6 +241,7 @@ export async function runAgentLoop({
   history,
   model,
   reasoningEffort = null,
+  fastMode = false,
   toolsEnabled,
   permissionMode,
   signal,
@@ -366,6 +367,7 @@ export async function runAgentLoop({
         channel: inferenceChannel,
         ...(model ? { model } : {}),
         ...(reasoningEffort && reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
+        ...(fastMode ? { fastMode: true } : {}),
         messages: overrideMessages ?? messages,
         ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
       };
@@ -754,7 +756,9 @@ export async function runAgentLoop({
     // calls never produced a card segment), and ok:false is a real
     // tool failure, not a success with an error buried in the text.
     const envelope =
-      value && typeof value === 'object' && typeof value.ok === 'boolean' &&
+      value &&
+      typeof value === 'object' &&
+      typeof value.ok === 'boolean' &&
       typeof value.code === 'string'
         ? value
         : null;
@@ -769,7 +773,10 @@ export async function runAgentLoop({
         toolOutputText({
           error: {
             code,
-            message: redactText(envelope.output ?? envelope.error?.message ?? '宿主执行失败。', 500),
+            message: redactText(
+              envelope.output ?? envelope.error?.message ?? '宿主执行失败。',
+              500,
+            ),
           },
           ...(envelope.hint ? { hint: redactText(envelope.hint, 500) } : {}),
         }),

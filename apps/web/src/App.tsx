@@ -1396,13 +1396,14 @@ export function App() {
                 void chats.decideApproval(activeConversation.id, approvalId, decision)
               }
               retryMessage={chats.retry}
-              regenerateMessage={(messageId, model, permissionMode, reasoningEffort) =>
+              regenerateMessage={(messageId, model, permissionMode, reasoningEffort, fastMode) =>
                 void chats.regenerate(
                   activeConversation.id,
                   messageId,
                   model,
                   permissionMode,
                   reasoningEffort,
+                  fastMode,
                 )
               }
               selectMessageVersion={(messageId, index) =>
@@ -1412,7 +1413,15 @@ export function App() {
               rollbackMessage={(messageId) =>
                 chats.rollbackMessage(activeConversation.id, messageId)
               }
-              editMessage={(messageId, text, attachments, model, permissionMode, reasoningEffort) =>
+              editMessage={(
+                messageId,
+                text,
+                attachments,
+                model,
+                permissionMode,
+                reasoningEffort,
+                fastMode,
+              ) =>
                 chats.editMessage(
                   activeConversation.id,
                   messageId,
@@ -1421,6 +1430,7 @@ export function App() {
                   model,
                   permissionMode,
                   reasoningEffort,
+                  fastMode,
                 )
               }
               onPermissionModeChange={setChatPermissionMode}

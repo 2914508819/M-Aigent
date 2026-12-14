@@ -360,9 +360,9 @@ export function useConversations({
   const isWakeNote = (message: { role: string; hidden?: boolean; text: string } | undefined) =>
     Boolean(
       message &&
-        message.role === 'user' &&
-        message.hidden &&
-        (message.text.startsWith('[内建浏览器]') || message.text.startsWith('[子代理交接]')),
+      message.role === 'user' &&
+      message.hidden &&
+      (message.text.startsWith('[内建浏览器]') || message.text.startsWith('[子代理交接]')),
     );
   const wakeConversationIds = state.projects.flatMap((project) =>
     project.conversations
@@ -537,9 +537,7 @@ export function useConversations({
         if (stopped || !status) continue;
         if (status.active && status.live) {
           wakeStreamingIds.current.add(id);
-          setWakeActive((current) =>
-            current.has(id) ? current : new Set([...current, id]),
-          );
+          setWakeActive((current) => (current.has(id) ? current : new Set([...current, id])));
           const live = status.live;
           setStreaming((current) => ({
             ...current,
@@ -566,8 +564,7 @@ export function useConversations({
       clearInterval(timer);
       // Leaving the live set means history now carries the reply
       // (or the child finished): never strand the snapshot.
-      for (const id of ids)
-        if (wakeStreamingIds.current.has(id)) clearLive(id);
+      for (const id of ids) if (wakeStreamingIds.current.has(id)) clearLive(id);
     };
   }, [runtime, refresh, liveIdsKey]);
 
@@ -1115,6 +1112,7 @@ export function useConversations({
               ...(pending.reasoningEffort !== undefined
                 ? { reasoningEffort: pending.reasoningEffort }
                 : {}),
+              ...(pending.fastMode ? { fastMode: true } : {}),
             },
             stream.handlers,
           );
@@ -1143,9 +1141,7 @@ export function useConversations({
           for (let attempt = 0; attempt < 20; attempt += 1) {
             try {
               const observed = await getConversation(pending.conversationId);
-              const userIndex = observed.messages.findIndex(
-                (message) => message.id === pending.id,
-              );
+              const userIndex = observed.messages.findIndex((message) => message.id === pending.id);
               const answered =
                 userIndex >= 0 &&
                 observed.messages
@@ -1303,6 +1299,7 @@ export function useConversations({
       model?: string,
       permissionMode?: PermissionMode,
       reasoningEffort?: ReasoningEffort,
+      fastMode?: boolean,
     ) => {
       if (project.kind !== 'project' && project.kind !== 'root') {
         context.current.notify('旧版记录只读，可在设置中迁移后继续发送。');
@@ -1325,6 +1322,7 @@ export function useConversations({
         ...(model ? { model } : {}),
         ...(permissionMode !== undefined ? { permissionMode } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(fastMode ? { fastMode: true } : {}),
         createdAt: new Date().toISOString(),
         status: 'sending',
       };
@@ -1353,6 +1351,7 @@ export function useConversations({
       model?: string,
       permissionMode?: PermissionMode,
       reasoningEffort?: ReasoningEffort,
+      fastMode?: boolean,
     ) => {
       try {
         const result = await appendDuringGeneration(conversation.id, {
@@ -1362,6 +1361,7 @@ export function useConversations({
           ...(model ? { model } : {}),
           ...(permissionMode !== undefined ? { permissionMode } : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(fastMode ? { fastMode: true } : {}),
         });
         apply([result.conversation]);
         context.current.notify(result.note ?? '已追加：模型会在下一轮看到你的纠偏。');
@@ -1409,6 +1409,7 @@ export function useConversations({
       model?: string,
       permissionMode?: PermissionMode,
       reasoningEffort?: ReasoningEffort,
+      fastMode?: boolean,
     ) => {
       const key = `regen:${messageId}`;
       if (inflight.current.has(key)) return;
@@ -1433,6 +1434,7 @@ export function useConversations({
               ...(model ? { model } : {}),
               ...(permissionMode !== undefined ? { permissionMode } : {}),
               ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+              ...(fastMode ? { fastMode: true } : {}),
             },
             stream.handlers,
           );
@@ -1546,6 +1548,7 @@ export function useConversations({
       model?: string,
       permissionMode?: PermissionMode,
       reasoningEffort?: ReasoningEffort,
+      fastMode?: boolean,
     ) => {
       const key = `edit:${messageId}`;
       if (inflight.current.has(key)) return false;
@@ -1588,6 +1591,7 @@ export function useConversations({
               ...(model ? { model } : {}),
               ...(permissionMode !== undefined ? { permissionMode } : {}),
               ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+              ...(fastMode ? { fastMode: true } : {}),
             },
             stream.handlers,
           );

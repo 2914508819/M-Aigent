@@ -1332,11 +1332,11 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   }) as HTMLTextAreaElement;
   assert.equal(textbox.disabled, false);
   const modelPicker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1，推理等级自动',
+    name: '选择模型，当前fake/fake-model-1，推理等级Auto',
     exact: true,
   });
   await user.click(modelPicker);
-  assert.ok(screen.getByRole('slider', { name: /推理等级，当前自动/ }));
+  assert.ok(screen.getByRole('slider', { name: /推理等级，当前Auto/ }));
   await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   assert.ok(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
@@ -1360,7 +1360,7 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   // Merged pill (2.9.9): model name + effort label, context ring beside.
   assert.ok(modelPicker.querySelector('.model-pill-name'));
   assert.match(modelPicker.textContent ?? '', /Fake One/);
-  assert.match(modelPicker.textContent ?? '', /自动/);
+  assert.match(modelPicker.textContent ?? '', /Auto/);
   assert.ok(screen.getByRole('button', { name: /上下文用量/ }));
   // Composer footnote is dsh-style stat pills, not the old hint text.
   assert.equal(screen.queryByText(/会话保存在服务端/), null);
@@ -3152,7 +3152,7 @@ test('损坏本地缓存恢复默认，页面不白屏', async () => {
 test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型', async () => {
   const user = await start();
   const picker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1，推理等级自动',
+    name: '选择模型，当前fake/fake-model-1，推理等级Auto',
     exact: true,
   });
   assert.ok(
@@ -3164,21 +3164,25 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
-  // Slider card: back on the slider view, drag to 极高 (stop 4),
-  // persisted and sent along.
+  // Slider card: six stops Auto/关/低/中/高/MAX; drag to MAX
+  // (stop 5), toggle lightning fast mode, both persisted and sent.
   const slider = screen.getByRole('slider', { name: /推理等级/ });
-  fireEvent.change(slider, { target: { value: '4' } });
+  assert.equal(slider.getAttribute('max'), '5');
+  fireEvent.change(slider, { target: { value: '5' } });
   assert.equal(localStorage.getItem('m-aigent.reasoning-effort'), 'max');
+  await user.click(screen.getByRole('button', { name: '快速思考', exact: true }));
+  assert.equal(localStorage.getItem('m-aigent.fast-mode'), '1');
   await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   await sendMessage(user, '你好');
   await waitFor(() => assert.equal(messagePosts.length, 1));
   assert.equal(messagePosts[0].model, 'fake/fake-model-2');
   assert.equal(messagePosts[0].reasoningEffort, 'max');
+  assert.equal(messagePosts[0].fastMode, true);
   // A fresh mount restores the persisted choice.
   cleanup();
   await start();
   await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-2，推理等级极高',
+    name: '选择模型，当前fake/fake-model-2，推理等级MAX，快速思考开',
     exact: true,
   });
 });
@@ -3186,7 +3190,7 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
 test('切模型后发送不丢会话，流式回复落库', async () => {
   const user = await start();
   const picker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1，推理等级自动',
+    name: '选择模型，当前fake/fake-model-1，推理等级Auto',
     exact: true,
   });
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第一句');
@@ -5299,9 +5303,7 @@ test('网页卡片与外链：默认内建浏览器打开，不弹窗、不导�
     // chooser dialog (2.7.17; external lives in the browser menu).
     // Card tap keeps the browser's current page (2.9.0): it must
     // not navigate back to the card url.
-    await user.click(
-      document.querySelector('.webpage-card-open') as HTMLElement,
-    );
+    await user.click(document.querySelector('.webpage-card-open') as HTMLElement);
     await waitFor(() =>
       assert.deepEqual(calls.at(-1), {
         url: '/api/browser/open',
@@ -5459,9 +5461,7 @@ test('子代理会话包裹进父会话：选择器缩进、顶栏一级/二级�
       id: 'child-a',
       role: 'assistant',
       text: '调研完了。',
-      toolSteps: [
-        { name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' },
-      ],
+      toolSteps: [{ name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' }],
       segments: [
         {
           type: 'tool',

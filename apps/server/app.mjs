@@ -365,6 +365,8 @@ export async function createApp(options = {}) {
         // with the same authorization the user gave the parent —
         // no more, no less.
         permissionMode: parentPermission,
+        reasoningEffort: parent?.reasoningEffort ?? undefined,
+        fastMode: parent?.fastMode === true,
         unattended: parent?.unattended === true,
       });
       return {
@@ -853,8 +855,7 @@ export async function createApp(options = {}) {
     const hasCard = (conversation, wanted) =>
       conversation.messages.some((message) =>
         message.segments?.some(
-          (segment) =>
-            segment.type === 'webpage' && (!wanted || segment.url === wanted),
+          (segment) => segment.type === 'webpage' && (!wanted || segment.url === wanted),
         ),
       );
     const match =
@@ -875,8 +876,7 @@ export async function createApp(options = {}) {
   // 不是夺舍主对话和用户聊天）; the main agent reads it and
   // reports in its own voice.
   const wakeConversation = async (conversationId, userMessageId, options = {}) => {
-    if (typeof modelGateway.chat !== 'function' || wakeRunning.has(conversationId))
-      return false;
+    if (typeof modelGateway.chat !== 'function' || wakeRunning.has(conversationId)) return false;
     wakeRunning.add(conversationId);
     const generationId = randomUUID();
     const controller = new AbortController();
@@ -930,6 +930,8 @@ export async function createApp(options = {}) {
             ? options.permissionMode
             : (await capabilities.getToolSettings()).permissionMode,
         model: options.model ?? undefined,
+        reasoningEffort: options.reasoningEffort ?? undefined,
+        fastMode: options.fastMode === true,
         unattended: options.unattended === true,
       });
       const appendModelMessages = async (items) => {
@@ -962,13 +964,15 @@ export async function createApp(options = {}) {
           // Same model the conversation last used, else service default.
           model:
             options.model ??
-            [...conversation.messages].reverse().find((message) => message.stats?.model)
-              ?.stats.model ??
+            [...conversation.messages].reverse().find((message) => message.stats?.model)?.stats
+              .model ??
             process.env.MAIGENT_MODEL,
           permissionMode:
             options.permissionMode && options.permissionMode in PERMISSION_RANK
               ? options.permissionMode
               : (await capabilities.getToolSettings()).permissionMode,
+          reasoningEffort: options.reasoningEffort,
+          fastMode: options.fastMode === true,
           unattended: options.unattended === true,
           signal: controller.signal,
           sendEvent: liveEvent,
@@ -1073,11 +1077,7 @@ export async function createApp(options = {}) {
       }
       return;
     }
-    await chatStore.appendUserMessage(
-      conversationId,
-      { id: messageId, text },
-      { hidden: true },
-    );
+    await chatStore.appendUserMessage(conversationId, { id: messageId, text }, { hidden: true });
     void wakeConversation(conversationId, messageId);
   };
   // Arm the takeover countdown after an assist push stopped the
@@ -1118,7 +1118,11 @@ export async function createApp(options = {}) {
       event === 'takeover'
         ? `[内建浏览器] 用户已接管浏览器，正在亲自操作${page ? `（当前页面：${page}）` : ''}，可能在登录或过验证码。${assistNote}浏览器工具已暂停，等待用户交还通知；不要调用 browser_* 工具，也不要催促用户。`
         : `[内建浏览器] 用户已交还浏览器，协助已完成${page ? `（当前页面：${page}）` : ''}。请先用 browser_read 核对页面当前状态，再继续原任务；不要重复要求用户操作已经完成的部分。`;
-    const messageId = `browser-control-${String(eventId || randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80) || randomUUID()}`;
+    const messageId = `browser-control-${
+      String(eventId || randomUUID())
+        .replace(/[^A-Za-z0-9_-]/g, '')
+        .slice(0, 80) || randomUUID()
+    }`;
     const run = activeRuns.get(conversationId);
     if (run?.accepting) {
       run.pending += 1;
@@ -1194,6 +1198,8 @@ export async function createApp(options = {}) {
         projectId: item.projectId,
         permissionMode: item.permissionMode,
         model: item.model ?? undefined,
+        reasoningEffort: item.reasoningEffort ?? undefined,
+        fastMode: item.fastMode === true,
         unattended: item.unattended,
       });
       const startedAt = Date.now();
@@ -1228,6 +1234,8 @@ export async function createApp(options = {}) {
             await modelHistory(conversationId, saved.conversation.messages),
           ),
           model: item.model ?? process.env.MAIGENT_MODEL,
+          reasoningEffort: item.reasoningEffort ?? undefined,
+          fastMode: item.fastMode === true,
           permissionMode: item.permissionMode,
           unattended: item.unattended,
           excludeTools: SUBAGENT_TOOL_NAMES,
@@ -1349,6 +1357,8 @@ export async function createApp(options = {}) {
         void wakeConversation(item.parentConversationId, messageId, {
           kind: 'subagent',
           permissionMode: item.permissionMode,
+          reasoningEffort: item.reasoningEffort ?? undefined,
+          fastMode: item.fastMode === true,
           unattended: item.unattended === true,
           model: item.model ?? undefined,
         });
@@ -1378,6 +1388,7 @@ export async function createApp(options = {}) {
     history,
     model,
     reasoningEffort,
+    fastMode,
     toolsEnabled,
     permissionMode,
     initialConversation,
@@ -1418,6 +1429,8 @@ export async function createApp(options = {}) {
           ? permissionMode
           : (await capabilities.getToolSettings()).permissionMode,
       model: model ?? undefined,
+      reasoningEffort: reasoningEffort ?? undefined,
+      fastMode: fastMode === true,
       unattended: false,
       sendEvent,
     });
@@ -1499,6 +1512,7 @@ export async function createApp(options = {}) {
           history: await withPersonaContext(conversationId, turnHistory),
           model,
           reasoningEffort,
+          fastMode: fastMode === true,
           toolsEnabled,
           permissionMode,
           signal: controller.signal,
@@ -2138,10 +2152,7 @@ export async function createApp(options = {}) {
           // Webpage card (2.9.0): keepCurrent brings the built-in
           // browser forward as it stands instead of navigating it
           // back to the card url; url is only the no-page fallback.
-          if (
-            payload.keepCurrent !== undefined &&
-            typeof payload.keepCurrent !== 'boolean'
-          )
+          if (payload.keepCurrent !== undefined && typeof payload.keepCurrent !== 'boolean')
             throw new AppError(400, 'INVALID_KEEP_CURRENT', 'keepCurrent 仅接受布尔值。');
           const envelope = await capabilities.openBrowserLink(
             url,
@@ -2447,7 +2458,15 @@ export async function createApp(options = {}) {
           const payload = await readJson(request, bodyLimit);
           fields(
             payload,
-            ['text', 'attachments', 'model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
+            [
+              'text',
+              'attachments',
+              'model',
+              'toolsEnabled',
+              'permissionMode',
+              'reasoningEffort',
+              'fastMode',
+            ],
             '编辑消息请求',
           );
           if (typeof modelGateway.chat !== 'function')
@@ -2474,6 +2493,7 @@ export async function createApp(options = {}) {
                 : process.env.MAIGENT_MODEL,
             toolsEnabled: payload.toolsEnabled,
             reasoningEffort: payload.reasoningEffort,
+            fastMode: payload.fastMode === true,
             permissionMode: payload.permissionMode,
             initialConversation: edited.conversation,
             doneExtras: () =>
@@ -2498,7 +2518,7 @@ export async function createApp(options = {}) {
           const payload = await readJson(request, bodyLimit);
           fields(
             payload,
-            ['model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
+            ['model', 'toolsEnabled', 'permissionMode', 'reasoningEffort', 'fastMode'],
             '重新生成请求',
           );
           if (
@@ -2530,6 +2550,8 @@ export async function createApp(options = {}) {
               'INVALID_REASONING_EFFORT',
               'reasoningEffort 不是有效的推理等级。',
             );
+          if (payload.fastMode !== undefined && typeof payload.fastMode !== 'boolean')
+            throw new AppError(400, 'INVALID_FAST_MODE', 'fastMode 请使用布尔值。');
           const { conversation } = await chatStore.getConversation(id);
           const assistantIndex = conversation.messages.findIndex(
             (message) => message.id === messageId,
@@ -2557,6 +2579,7 @@ export async function createApp(options = {}) {
                 : process.env.MAIGENT_MODEL,
             toolsEnabled: payload.toolsEnabled,
             reasoningEffort: payload.reasoningEffort,
+            fastMode: payload.fastMode === true,
             permissionMode: payload.permissionMode,
             initialConversation: conversation,
             persist: (reply) => chatStore.addAssistantVersion(id, messageId, reply),
@@ -2682,6 +2705,7 @@ export async function createApp(options = {}) {
                   : process.env.MAIGENT_MODEL,
               toolsEnabled: payload.toolsEnabled,
               reasoningEffort: payload.reasoningEffort,
+              fastMode: payload.fastMode === true,
               permissionMode: payload.permissionMode,
               initialConversation: saved.conversation,
               replayed: saved.replayed,
@@ -2727,6 +2751,7 @@ export async function createApp(options = {}) {
                   ...(payload.reasoningEffort && payload.reasoningEffort !== 'auto'
                     ? { reasoningEffort: payload.reasoningEffort }
                     : {}),
+                  ...(payload.fastMode === true ? { fastMode: true } : {}),
                   messages: await withPersonaContext(id, history),
                 });
                 const result = await chatStore.appendAssistantMessage(id, {

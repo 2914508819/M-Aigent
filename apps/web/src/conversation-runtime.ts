@@ -548,7 +548,12 @@ export interface StreamHandlers {
     text: string;
     attachments?: import('./domain/types').MessageAttachment[];
   }) => void;
-  onWebpageCard?: (event: { url: string; title?: string; message?: string; thumbnail?: string }) => void;
+  onWebpageCard?: (event: {
+    url: string;
+    title?: string;
+    message?: string;
+    thumbnail?: string;
+  }) => void;
   signal?: AbortSignal;
 }
 
@@ -571,7 +576,12 @@ export async function appendMessageStream(
 export async function regenerateMessageStream(
   conversationId: string,
   messageId: string,
-  input: { model?: string; permissionMode?: PermissionMode; reasoningEffort?: ReasoningEffort },
+  input: {
+    model?: string;
+    permissionMode?: PermissionMode;
+    reasoningEffort?: ReasoningEffort;
+    fastMode?: boolean;
+  },
   handlers: StreamHandlers = {},
 ) {
   return streamReply(
@@ -593,6 +603,7 @@ export async function editMessageStream(
     model?: string;
     permissionMode?: PermissionMode;
     reasoningEffort?: ReasoningEffort;
+    fastMode?: boolean;
   },
   handlers: StreamHandlers = {},
 ) {
@@ -607,13 +618,19 @@ async function streamReply(
   path: string,
   input:
     | MessageInput
-    | { model?: string; permissionMode?: PermissionMode; reasoningEffort?: ReasoningEffort }
+    | {
+        model?: string;
+        permissionMode?: PermissionMode;
+        reasoningEffort?: ReasoningEffort;
+        fastMode?: boolean;
+      }
     | {
         text: string;
         attachments: MessageInput['attachments'];
         model?: string;
         permissionMode?: PermissionMode;
         reasoningEffort?: ReasoningEffort;
+        fastMode?: boolean;
       },
   handlers: StreamHandlers = {},
 ): Promise<{
@@ -724,8 +741,7 @@ async function streamReply(
             ...(typeof parsed.message === 'string' && parsed.message
               ? { message: parsed.message }
               : {}),
-            ...(typeof parsed.thumbnail === 'string' &&
-            parsed.thumbnail.length <= 262_144
+            ...(typeof parsed.thumbnail === 'string' && parsed.thumbnail.length <= 262_144
               ? { thumbnail: parsed.thumbnail }
               : {}),
           });

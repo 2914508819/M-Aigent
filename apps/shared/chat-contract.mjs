@@ -139,7 +139,16 @@ export function validatePinInput(value) {
 export function validateUserMessageInput(value) {
   object(
     value,
-    ['id', 'text', 'attachments', 'model', 'toolsEnabled', 'permissionMode', 'reasoningEffort'],
+    [
+      'id',
+      'text',
+      'attachments',
+      'model',
+      'toolsEnabled',
+      'permissionMode',
+      'reasoningEffort',
+      'fastMode',
+    ],
     '发送消息请求',
   );
   // model selects the Magpie provider/model for this call only, and
@@ -165,6 +174,8 @@ export function validateUserMessageInput(value) {
     !['auto', 'off', 'low', 'medium', 'high', 'max'].includes(value.reasoningEffort)
   )
     fail('INVALID_REASONING_EFFORT', 'reasoningEffort 不是有效的推理等级。');
+  if (value.fastMode !== undefined && typeof value.fastMode !== 'boolean')
+    fail('INVALID_FAST_MODE', 'fastMode 请使用布尔值。');
   return messageContent(value, CHAT_LIMITS.text);
 }
 

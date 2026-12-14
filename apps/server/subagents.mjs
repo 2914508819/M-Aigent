@@ -147,7 +147,17 @@ export class SubagentManager {
     return this.#records.some((item) => item.conversationId === conversationId);
   }
 
-  async spawn({ task, label, model, parentConversationId, projectId, permissionMode, unattended }) {
+  async spawn({
+    task,
+    label,
+    model,
+    parentConversationId,
+    projectId,
+    permissionMode,
+    reasoningEffort,
+    fastMode,
+    unattended,
+  }) {
     const text = typeof task === 'string' ? task.trim() : '';
     if (!text || text.length > 4000)
       throw failure(400, 'INVALID_SUBAGENT_TASK', '子代理任务说明应为 1–4000 字的自包含说明。');
@@ -170,6 +180,9 @@ export class SubagentManager {
       conversationId: null,
       model: typeof model === 'string' && model ? model : null,
       permissionMode,
+      reasoningEffort:
+        typeof reasoningEffort === 'string' && reasoningEffort ? reasoningEffort : null,
+      fastMode: fastMode === true,
       unattended: unattended === true,
       result: null,
       error: null,

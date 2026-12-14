@@ -376,18 +376,26 @@ function upstreamError(status, parsed, key) {
 // default); off asks for no reasoning; max maps to xhigh (the top
 // effort OpenAI-style APIs accept). Chat protocol uses the flat
 // reasoning_effort field, Responses nests reasoning.effort.
-export function reasoningParams(useResponses, reasoningEffort) {
-  if (!reasoningEffort || reasoningEffort === 'auto') return {};
+// Fast mode (the Codex lightning toggle) is not a header: it is the
+// top-level request-body field service_tier="priority" on both
+// protocols, independent of the effort level.
+export function reasoningParams(useResponses, reasoningEffort, fastMode = false) {
+  const tier = fastMode ? { service_tier: 'priority' } : {};
+  if (!reasoningEffort || reasoningEffort === 'auto') return tier;
   const effort =
-    reasoningEffort === 'off'
-      ? 'none'
-      : reasoningEffort === 'max'
-        ? 'xhigh'
-        : reasoningEffort;
-  return useResponses ? { reasoning: { effort } } : { reasoning_effort: effort };
+    reasoningEffort === 'off' ? 'none' : reasoningEffort === 'max' ? 'xhigh' : reasoningEffort;
+  return useResponses ? { reasoning: { effort }, ...tier } : { reasoning_effort: effort, ...tier };
 }
 
-function directRequest(entry, modelName, messages, stream, tools = null, reasoningEffort = null) {
+function directRequest(
+  entry,
+  modelName,
+  messages,
+  stream,
+  tools = null,
+  reasoningEffort = null,
+  fastMode = false,
+) {
   const useResponses = typeof entry.responses === 'string' && entry.responses;
   const base = useResponses ? entry.responses : entry.chat;
   if (!base || !entry.key) {
@@ -410,7 +418,7 @@ function directRequest(entry, modelName, messages, stream, tools = null, reasoni
         model: modelName,
         input: responsesInput(messages),
         ...(stream ? { stream: true } : {}),
-        ...reasoningParams(true, reasoningEffort),
+        ...reasoningParams(true, reasoningEffort, fastMode),
         ...(withTools ? { tools: responsesTools(tools), tool_choice: 'auto' } : {}),
       }
     : {
@@ -418,7 +426,7 @@ function directRequest(entry, modelName, messages, stream, tools = null, reasoni
         messages: chatMessages(messages),
         stream: !!stream,
         ...(stream ? { stream_options: { include_usage: true } } : {}),
-        ...reasoningParams(false, reasoningEffort),
+        ...reasoningParams(false, reasoningEffort, fastMode),
         ...(withTools ? { tools: chatTools(tools), tool_choice: 'auto' } : {}),
       };
   return { useResponses, url, headers, payload };
@@ -490,6 +498,7 @@ export async function directChat(entry, modelName, messages, env = process.env, 
     false,
     options.tools ?? null,
     options.reasoningEffort ?? null,
+    options.fastMode === true,
   );
   let result;
   try {
@@ -525,6 +534,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
     idleTimeoutMs,
     tools = null,
     reasoningEffort = null,
+    fastMode = false,
   } = options;
   const idleMs = idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
   const { useResponses, url, headers, payload } = directRequest(
@@ -534,6 +544,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
     true,
     tools,
     reasoningEffort,
+    fastMode === true,
   );
   const controller = new AbortController();
   let idleTimer = null;

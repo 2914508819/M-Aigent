@@ -131,6 +131,8 @@ export interface UserMessageInput {
   permissionMode?: 'read-only' | 'workspace' | 'full' | 'auto-review' | 'off';
   /** Thinking level for this call; auto = upstream default. Not stored. */
   reasoningEffort?: ReasoningEffort;
+  /** Codex fast mode (lightning) for this call: service_tier=priority. Not stored. */
+  fastMode?: boolean;
 }
 export interface ImportMessageInput extends UserMessageInput {
   role: MessageRole;
@@ -166,7 +168,12 @@ export function validateRenameInput(value: unknown): { title: string };
 export function validatePinInput(value: unknown): { pinned: boolean };
 export function validateUserMessageInput(
   value: unknown,
-): Required<Omit<UserMessageInput, 'model' | 'toolsEnabled' | 'permissionMode' | 'reasoningEffort'>>;
+): Required<
+  Omit<
+    UserMessageInput,
+    'model' | 'toolsEnabled' | 'permissionMode' | 'reasoningEffort' | 'fastMode'
+  >
+>;
 export function validateImportInput(value: unknown): {
   migrationId: string;
   conversations: Array<

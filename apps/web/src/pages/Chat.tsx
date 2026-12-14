@@ -97,10 +97,13 @@ const FilePreviewCard = lazy(() =>
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 export const REASONING_EFFORT_KEY = 'm-aigent.reasoning-effort';
+export const FAST_MODE_KEY = 'm-aigent.fast-mode';
 
-// Thinking levels (参考样式 lightning): colour carries the level.
-// auto sends no parameter (upstream default); the rest map server-side
-// to reasoning_effort / reasoning.effort (max -> xhigh, off -> none).
+// Thinking levels (Codex model picker, 3.0.0): six slider stops
+// Auto / 关 / 低 / 中 / 高 / MAX. auto sends no parameter (upstream
+// default); the rest map server-side to reasoning_effort /
+// reasoning.effort (max -> xhigh, off -> none). The lightning toggle
+// is separate: Codex fast mode, sent as service_tier="priority".
 export const EFFORT_OPTIONS: Array<{
   id: ReasoningEffort;
   label: string;
@@ -108,17 +111,16 @@ export const EFFORT_OPTIONS: Array<{
   color: string;
   filled: boolean;
 }> = [
-  { id: 'auto', label: '自动', en: 'Auto', color: '#22c55e', filled: true },
-  { id: 'off', label: '关闭', en: 'Off', color: '#ef4444', filled: true },
-  { id: 'low', label: '轻度', en: 'Low', color: '#38bdf8', filled: true },
+  { id: 'auto', label: 'Auto', en: 'Auto', color: '#94a3b8', filled: true },
+  { id: 'off', label: '关', en: 'Off', color: '#ef4444', filled: true },
+  { id: 'low', label: '低', en: 'Low', color: '#38bdf8', filled: true },
   { id: 'medium', label: '中', en: 'Medium', color: '#3b82f6', filled: true },
   { id: 'high', label: '高', en: 'High', color: '#8b5cf6', filled: true },
-  { id: 'max', label: '极高', en: 'Max', color: '#d946ef', filled: true },
+  { id: 'max', label: 'MAX', en: 'MAX', color: '#a855f7', filled: true },
 ];
 
-// Slider stops (video style, 2.9.9): off -> max left to right; auto is
-// the zap toggle beside the label, moving the slider leaves auto.
-export const EFFORT_STOPS = EFFORT_OPTIONS.filter((option) => option.id !== 'auto');
+// Slider stops: all six levels left to right, Auto first (3.0.0).
+export const EFFORT_STOPS = EFFORT_OPTIONS;
 
 function messageTime(message: ChatMessage) {
   if (!message.createdAt) return '';
@@ -817,6 +819,7 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
+    fastMode?: boolean,
   ) => Promise<boolean>;
   // Mid-generation append (纠偏) while the AI is working.
   // 'ended' = generation finished first; caller sends normally.
@@ -827,6 +830,7 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
+    fastMode?: boolean,
   ) => Promise<boolean | 'ended'>;
   retryMessage: (id: string) => void;
   regenerateMessage?: (
@@ -834,6 +838,7 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
+    fastMode?: boolean,
   ) => void;
   selectMessageVersion?: (messageId: string, index: number) => void;
   // Long-press user message menu: 分支 / 编辑 / 删除（回退）.
@@ -846,6 +851,7 @@ export function ChatPage({
     model?: string,
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
+    fastMode?: boolean,
   ) => Promise<boolean>;
   // Reports the effective permission tier up so the secondary bar
   // can go silent under 完全权限 (tool name + risk only).
@@ -916,6 +922,13 @@ export function ChatPage({
   const chooseEffort = (id: ReasoningEffort) => {
     setReasoningEffort(id);
     localStorage.setItem(REASONING_EFFORT_KEY, id);
+  };
+  // Codex fast mode (lightning): independent of the effort level,
+  // persisted, sent as service_tier="priority" when on.
+  const [fastMode, setFastMode] = useState(() => localStorage.getItem(FAST_MODE_KEY) === '1');
+  const chooseFastMode = (on: boolean) => {
+    setFastMode(on);
+    localStorage.setItem(FAST_MODE_KEY, on ? '1' : '0');
   };
   // One composer popover at a time: merged model+effort card / context
   // ring. Inside the card, modelList swaps the slider for the list.
@@ -1078,9 +1091,7 @@ export function ChatPage({
           decideApproval?.(approvalId, decision),
       })),
     ...pendingApprovals
-      .filter(
-        (item) => !streaming?.approvals?.some((live) => live.approvalId === item.approvalId),
-      )
+      .filter((item) => !streaming?.approvals?.some((live) => live.approvalId === item.approvalId))
       .map((approval) => ({ approval, decide: decidePendingApproval })),
   ].filter(({ approval }) => {
     const expiresAt = Date.parse(approval.expiresAt);
@@ -1369,6 +1380,7 @@ export function ChatPage({
         selectedModel || undefined,
         permissionMode,
         reasoningEffort,
+        fastMode,
       );
     } finally {
       sendLock.current = false;
@@ -1395,6 +1407,7 @@ export function ChatPage({
           selectedModel || undefined,
           permissionMode,
           reasoningEffort,
+          fastMode,
         );
         if (ok === 'ended') {
           // Append raced the finish line: send as the next message.
@@ -1406,6 +1419,7 @@ export function ChatPage({
             selectedModel || undefined,
             permissionMode,
             reasoningEffort,
+            fastMode,
           );
           if (sent) {
             clearSentDraft(conversation.id, appendDraft);
@@ -1449,6 +1463,7 @@ export function ChatPage({
           selectedModel || undefined,
           permissionMode,
           reasoningEffort,
+          fastMode,
         );
         if (ok) {
           if (draftOwner.current === conversation.id) textarea.current?.focus();
@@ -1541,7 +1556,13 @@ export function ChatPage({
   // version of this assistant reply, switchable with <1/2>.
   function regenerate(message: ChatMessage) {
     if (sending || !writable) return;
-    regenerateMessage?.(message.id, selectedModel || undefined, permissionMode, reasoningEffort);
+    regenerateMessage?.(
+      message.id,
+      selectedModel || undefined,
+      permissionMode,
+      reasoningEffort,
+      fastMode,
+    );
   }
 
   async function addFiles(files: FileList | File[]) {
@@ -1582,9 +1603,7 @@ export function ChatPage({
     for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
     return Math.ceil(cjk + (text.length - cjk) / 4);
   };
-  const visibleMessages = conversation.messages.filter(
-    (m) => m.kind !== 'receipt' && !m.hidden,
-  );
+  const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt' && !m.hidden);
   const turns = visibleMessages.filter((m) => m.role === 'user').length;
   // Steps = assistant messages + their tool steps (live ones included
   // until the finished reply lands in history).
@@ -1626,15 +1645,11 @@ export function ChatPage({
     EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ?? EFFORT_OPTIONS[0];
   const selectedModelName =
     models?.find((model) => model.id === selectedModel)?.name || selectedModel || '未选择模型';
-  // Auto has no stop of its own: park the knob at 轻度, dimmed by the
-  // auto toggle state; dragging picks that stop and leaves auto.
-  const effortStopIndex =
-    reasoningEffort === 'auto'
-      ? 1
-      : Math.max(
-          0,
-          EFFORT_STOPS.findIndex((option) => option.id === reasoningEffort),
-        );
+  const effortStopIndex = Math.max(
+    0,
+    EFFORT_STOPS.findIndex((option) => option.id === reasoningEffort),
+  );
+  const isMaxEffort = reasoningEffort === 'max';
 
   // Streaming reply body (reasoning fold + interleaved timeline),
   // shared by the bottom streaming article for a fresh send and by
@@ -2585,21 +2600,36 @@ export function ChatPage({
                           <span className="model-card-top">
                             <button
                               type="button"
-                              className={`model-card-auto${reasoningEffort === 'auto' ? ' selected' : ''}`}
-                              aria-pressed={reasoningEffort === 'auto'}
-                              aria-label="推理等级自动"
-                              title="自动（上游默认）"
-                              onClick={() => chooseEffort('auto')}
+                              className={`model-card-fast${fastMode ? ' selected' : ''}`}
+                              aria-pressed={fastMode}
+                              aria-label="快速思考"
+                              title="快速思考（Codex Fast，service_tier=priority）"
+                              onClick={() => chooseFastMode(!fastMode)}
                             >
-                              <Zap size={15} aria-hidden="true" />
+                              <Zap
+                                size={15}
+                                aria-hidden="true"
+                                fill={fastMode ? 'currentColor' : 'none'}
+                              />
                             </button>
                             <span
-                              className="model-card-effort"
-                              style={{ color: effortOption.color }}
+                              className={`model-card-effort${isMaxEffort ? ' is-max' : ''}`}
+                              style={isMaxEffort ? undefined : { color: effortOption.color }}
                             >
                               {effortOption.label}
                             </span>
-                            <span className="model-card-top-spacer" aria-hidden="true" />
+                            <button
+                              type="button"
+                              className="model-card-reset"
+                              aria-label="重置推理等级与快速思考"
+                              title="重置（Auto，关快速思考）"
+                              onClick={() => {
+                                chooseEffort('auto');
+                                chooseFastMode(false);
+                              }}
+                            >
+                              <RotateCcw size={14} aria-hidden="true" />
+                            </button>
                           </span>
                           <button
                             type="button"
@@ -2610,7 +2640,19 @@ export function ChatPage({
                             <span>{selectedModelName}</span>
                             <ChevronRight size={14} aria-hidden="true" />
                           </button>
-                          <span className="effort-slider-wrap">
+                          <span className={`effort-slider-wrap${isMaxEffort ? ' is-max' : ''}`}>
+                            {isMaxEffort && (
+                              <span className="effort-slider-sparkles" aria-hidden="true">
+                                <i />
+                                <i />
+                                <i />
+                                <i />
+                                <i />
+                                <i />
+                                <i />
+                                <i />
+                              </span>
+                            )}
                             <span className="effort-slider-dots" aria-hidden="true">
                               {EFFORT_STOPS.map((option) => (
                                 <i key={option.id} />
@@ -2618,7 +2660,7 @@ export function ChatPage({
                             </span>
                             <input
                               type="range"
-                              className="effort-slider"
+                              className={`effort-slider${isMaxEffort ? ' is-max' : ''}`}
                               min={0}
                               max={EFFORT_STOPS.length - 1}
                               step={1}
@@ -2638,7 +2680,7 @@ export function ChatPage({
                             {EFFORT_STOPS.map((option) => (
                               <span
                                 key={option.id}
-                                className={reasoningEffort === option.id ? 'selected' : ''}
+                                className={`${reasoningEffort === option.id ? 'selected' : ''}${option.id === 'max' && isMaxEffort ? ' is-max' : ''}`}
                               >
                                 {option.label}
                               </span>
@@ -2653,15 +2695,26 @@ export function ChatPage({
                     className="composer-icon-button model-pill"
                     aria-haspopup="dialog"
                     aria-expanded={composerMenu === 'model'}
-                    aria-label={`选择模型，当前${selectedModel || '未选择'}，推理等级${effortOption.label}`}
-                    title={`模型：${selectedModel || '未选择'} · 推理等级：${effortOption.label}`}
+                    aria-label={`选择模型，当前${selectedModel || '未选择'}，推理等级${effortOption.label}${fastMode ? '，快速思考开' : ''}`}
+                    title={`模型：${selectedModel || '未选择'} · 推理等级：${effortOption.label}${fastMode ? ' · 快速思考' : ''}`}
                     onClick={() => {
                       setModelListOpen(false);
                       setComposerMenu(composerMenu === 'model' ? null : 'model');
                     }}
                   >
+                    {fastMode && (
+                      <Zap
+                        size={13}
+                        aria-hidden="true"
+                        className="model-pill-fast"
+                        fill="currentColor"
+                      />
+                    )}
                     <span className="model-pill-name">{selectedModelName}</span>
-                    <span className="model-pill-effort" style={{ color: effortOption.color }}>
+                    <span
+                      className={`model-pill-effort${isMaxEffort ? ' is-max' : ''}`}
+                      style={isMaxEffort ? undefined : { color: effortOption.color }}
+                    >
                       {effortOption.label}
                     </span>
                   </button>

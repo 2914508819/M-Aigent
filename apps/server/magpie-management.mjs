@@ -952,7 +952,7 @@ export class EmbeddedMagpieManagement {
   }
 
   #chatInput(value) {
-    inputObject(value, ['model', 'messages', 'tools', 'channel', 'reasoningEffort']);
+    inputObject(value, ['model', 'messages', 'tools', 'channel', 'reasoningEffort', 'fastMode']);
     const cleanText = (content, { allowEmpty = false } = {}) => {
       if (
         typeof content !== 'string' ||
@@ -1037,7 +1037,8 @@ export class EmbeddedMagpieManagement {
       value.reasoningEffort === undefined || value.reasoningEffort === 'auto'
         ? null
         : choice(value.reasoningEffort, ['off', 'low', 'medium', 'high', 'max']);
-    return { messages, model, tools, channel, reasoningEffort };
+    if (value.fastMode !== undefined && typeof value.fastMode !== 'boolean') throw invalidInput();
+    return { messages, model, tools, channel, reasoningEffort, fastMode: value.fastMode === true };
   }
 
   // Failure text names the inference channel actually used, so a gateway
@@ -1059,7 +1060,7 @@ export class EmbeddedMagpieManagement {
   }
 
   async chatStream(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
-    const { messages, model, tools, channel, reasoningEffort } = this.#chatInput(value);
+    const { messages, model, tools, channel, reasoningEffort, fastMode } = this.#chatInput(value);
     // Gateway channel skips direct entirely so Magpie records the
     // routing process; direct channel is direct-first as before.
     const direct = channel === 'gateway' ? null : await this.#directTarget(model);
@@ -1074,6 +1075,7 @@ export class EmbeddedMagpieManagement {
           signal,
           tools,
           reasoningEffort,
+          fastMode,
         });
       } catch (error) {
         throw this.#channelError(error, '直连');
@@ -1100,7 +1102,7 @@ export class EmbeddedMagpieManagement {
 
   async chat(value = {}, { signal } = {}) {
     if (signal?.aborted) throw stopped();
-    const { messages, tools, channel, reasoningEffort } = this.#chatInput(value);
+    const { messages, tools, channel, reasoningEffort, fastMode } = this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
     // straight to it. Only providers saved since direct config existed
@@ -1114,6 +1116,7 @@ export class EmbeddedMagpieManagement {
         reply = await directChat(direct.entry, direct.modelName, messages, process.env, {
           tools,
           reasoningEffort,
+          fastMode,
           signal,
         });
       } catch (error) {
@@ -1186,6 +1189,7 @@ export class EmbeddedMagpieManagement {
                   },
                 }
               : {}),
+            ...(fastMode ? { service_tier: 'priority' } : {}),
             ...(withTools ? { tools: responsesTools(tools), tool_choice: 'auto' } : {}),
           },
           timeoutMs: 240_000,

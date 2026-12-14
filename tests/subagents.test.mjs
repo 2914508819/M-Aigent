@@ -92,6 +92,24 @@ async function fixture(t, { gate } = {}) {
               },
             ],
           };
+        if (user.includes('[子代理交接]'))
+          return { model: 'fake/m', content: '主代理汇总：子代理已交接，结果如上。' };
+        if (user.includes('派活降档'))
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [
+              {
+                id: 'c6',
+                name: 'subagent_spawn',
+                arguments: JSON.stringify({
+                  task: '子任务审批：跑命令',
+                  label: '降档娃',
+                  permissionMode: 'read-only',
+                }),
+              },
+            ],
+          };
         if (user.includes('子任务甲')) return { model: 'fake/m', content: '甲的结果' };
         if (user.includes('追加任务')) return { model: 'fake/m', content: '追加的结果' };
         if (user.includes('子任务审批'))
@@ -154,16 +172,27 @@ test('子代理：派活异步不阻塞、独立会话、完成交接回主对�
     f.seenTools.some((names) => names.includes('subagent_spawn')),
     'main has spawn',
   );
-  // Handoff landed in the parent conversation; child conversation is separate.
+  // Handoff is a hidden note TO the main agent (2.9.6), never an
+  // assistant message impersonating it; the main agent wakes /
+  // continues and summarizes in its own voice.
   await waitFor(async () => {
     const parent = await f.getJson(`/api/conversations/${ROOT_CONVERSATION_ID}`);
-    return parent.conversation.messages.some((message) => message.text.includes('[子代理交接]'));
+    return parent.conversation.messages.some((message) =>
+      message.text.includes('主代理汇总'),
+    );
   });
   const parent = await f.getJson(`/api/conversations/${ROOT_CONVERSATION_ID}`);
+  const handoff = parent.conversation.messages.find((message) =>
+    message.text.includes('[子代理交接]'),
+  );
+  assert.ok(handoff, 'handoff note present');
+  assert.equal(handoff.role, 'user');
+  assert.equal(handoff.hidden, true);
   assert.ok(
-    parent.conversation.messages.some(
+    !parent.conversation.messages.some(
       (message) => message.role === 'assistant' && message.text.includes('[子代理交接]'),
     ),
+    'no assistant message impersonating the handoff',
   );
   const child = await f.getJson(`/api/conversations/${subagents[0].conversationId}`);
   assert.match(child.conversation.title, /子代理：甲/);
@@ -223,6 +252,19 @@ test('子代理：审批卡标注来源、pending 列表可决定', async (t) =>
   );
   const { subagents } = await f.getJson('/api/subagents');
   assert.match(subagents[0].result, /subagent-ok/);
+});
+
+test('子代理：继承主会话完全权限，派活参数降档被忽略、无需单独授权', async (t) => {
+  const f = await fixture(t);
+  await f.send('m1', '派活降档', { permissionMode: 'full' });
+  await waitFor(
+    async () => (await f.getJson('/api/subagents')).subagents[0]?.status === 'completed',
+  );
+  const { subagents } = await f.getJson('/api/subagents');
+  assert.equal(subagents[0].permissionMode, 'full');
+  assert.match(subagents[0].result, /subagent-ok/);
+  const pending = (await f.getJson('/api/tool-approvals/pending')).approvals;
+  assert.equal(pending.length, 0);
 });
 
 test('子代理管理器：并发上限、停止、失败交接', async (t) => {

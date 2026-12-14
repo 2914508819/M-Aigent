@@ -501,7 +501,7 @@ export function StatusPage({
               {subagents.length === 0 ? (
                 <p className="subtle-notice">
                   还没有子代理。在对话里让 AI 派活，它会用 subagent_spawn
-                  在后台并行干活，完成后交接回主对话。
+                  在后台并行干活，完成后交接给主代理汇总；任务流记录在这里。
                 </p>
               ) : (
                 <div className="task-list">
@@ -530,10 +530,19 @@ export function StatusPage({
                             {PERMISSION_LABEL[item.permissionMode] ?? item.permissionMode}
                           </Badge>
                         </div>
-                        <p>{item.task}</p>
+                        {/* Task flow record (2.9.6): the full task and
+                            result live here on the status page, not in
+                            the conversation output. */}
+                        <details className="subagent-record">
+                          <summary>任务说明</summary>
+                          <pre>{item.task}</pre>
+                        </details>
                         {item.error && <p>{item.error}</p>}
                         {item.result && item.status !== 'running' && (
-                          <p>{item.result.slice(0, 300)}</p>
+                          <details className="subagent-record">
+                            <summary>完整结果</summary>
+                            <pre>{item.result}</pre>
+                          </details>
                         )}
                         <div className="task-meta">
                           <span>开始 {new Date(item.startedAt).toLocaleString()}</span>

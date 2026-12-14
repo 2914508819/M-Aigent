@@ -2703,6 +2703,58 @@ test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统
   assert.equal(stats[ROOT_CONVERSATION].toolMs, 72);
 });
 
+test('完全权限：任务流不进对话，等待授权仍应用内通知弹出', async () => {
+  toolSettingsState.permissionMode = 'full';
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  scriptedStream = {
+    frames: [
+      `event: tool_call\ndata: ${JSON.stringify({ callId: 'c1', name: 'shell_exec', argumentsSummary: 'command=echo task-flow', risk: 'execute', status: 'running' })}\n\n`,
+      `event: tool_result\ndata: ${JSON.stringify({ callId: 'c1', name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' })}\n\n`,
+      `event: approval_request\ndata: ${JSON.stringify({ approvalId: 'ap-full', callId: 'c2', name: 'shell_exec', arguments: { command: 'echo ask' }, summary: 'command=echo ask', risk: 'execute', expiresAt })}\n\n`,
+    ],
+    assistantText: '后台干完了。',
+    toolSteps: [{ name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' }],
+    final: {
+      toolSteps: 1,
+      toolMs: 12,
+      toolStepDetails: [
+        { name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' },
+      ],
+      segments: [
+        {
+          type: 'tool',
+          name: 'shell_exec',
+          status: 'succeeded',
+          risk: 'execute',
+          argumentsSummary: 'command=echo task-flow',
+          durationMs: 12,
+          summary: 'exit 0',
+        },
+        { type: 'text', text: '后台干完了。' },
+      ],
+      toolsFallback: false,
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15, cachedTokens: null },
+      durationMs: 1000,
+      ttftMs: 100,
+    },
+  };
+  const user = await start();
+  await user.type(screen.getByRole('textbox', { name: '消息内容' }), '后台干活');
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  // Even under 完全权限 a waiting approval pops up in-app (never a
+  // system notification, never buried inline).
+  const card = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  assert.ok(card.closest('.approval-notifications'), '完全权限下审批也应应用内弹出');
+  // Task flow stays out of the conversation output.
+  assert.equal(screen.queryByText('command=echo task-flow', { exact: true }), null);
+  assert.equal(screen.queryByRole('button', { name: /工具调用/ }), null);
+  await user.click(within(card).getByRole('button', { name: '允许执行 shell_exec', exact: true }));
+  await act(async () => finishScriptedStream?.());
+  assert.ok(await screen.findByText('后台干完了。', { exact: false }));
+  assert.equal(screen.queryByRole('button', { name: /工具调用/ }), null);
+  assert.equal(screen.queryByText('command=echo task-flow', { exact: true }), null);
+});
+
 test('审批卡拒绝与过期、tools_fallback 小字提示、历史失败步骤红色折叠', async () => {
   const now = new Date().toISOString();
   const chat = conversationRecord(ROOT_CONVERSATION);

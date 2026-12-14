@@ -70,13 +70,16 @@ export const DEFAULT_PERSONA_CONTENT = { system: loadDefault('system'), soul: lo
 // the 2.7.0 defaults and the 2.7.1/2.7.2 detail-first defaults
 // (2.7.3 reverted to short, result-only answering; bubbles stay) and
 // the pre-2.9.5 system default (2.9.5 adds background-mode
-// delegation: foreground chat, subagents do the work).
+// delegation: foreground chat, subagents do the work) and the
+// 2.9.5 system default (2.9.6: handoffs are hidden notes the main
+// agent synthesizes; children inherit the permission tier).
 const LEGACY_DEFAULT_SHA256 = {
   system: [
     '3d669f220356351956d8b62a5bae85035b4d49353b5f01ffacc0dc6f22f614fa',
     '666154a5e559ade579fd1fadcfbae0fb15180e401744235363803ded0cbaf20c',
     '757a0653f0955f776a93b37202b39b759ffe8643d8466f512a4242f381222c02',
     'c385bcb61402ad0a85c0230d40c764c6b750d7877027c99310a0bb6482a46b38',
+    '1ccddb382df10aeaabcfdd4b07fbd20f0d341b57d71ef794a61a11ab70c2c50a',
   ],
   soul: [
     'dd6524a9140784d069653c185a974d059d2c058d6593e720cc28183a83094977',

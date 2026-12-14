@@ -6,8 +6,8 @@ import { AppError } from './errors.mjs';
 // Subagents, Muse-style: the main conversation delegates a self-contained
 // task with subagent_spawn and keeps chatting; the child runs its own
 // agent loop in its own conversation (same project, permission tier
-// capped at the parent's) and its result returns to the parent
-// conversation as a handoff message. Depth is capped at 1 — a child
+// inherited exactly from the parent) and its result returns to the
+// main agent as a hidden handoff note it synthesizes. Depth is capped at 1 — a child
 // never spawns children (the user already got clogged once by a swarm
 // against a 10-concurrency upstream), and the number of concurrently
 // running children is capped (default 3, adjustable in tool settings).

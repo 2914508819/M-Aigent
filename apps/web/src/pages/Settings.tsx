@@ -685,7 +685,7 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 <h3>子代理并发上限</h3>
                 <p>
                   主对话可派子代理在后台并行干活，完成后交接回主对话。默认同时 3
-                  个，子代理不能再派子代理（深度上限 1），授权档位不超过主对话。
+                  个，子代理不能再派子代理（深度上限 1），授权档位直接继承主对话。
                 </p>
               </div>
               <div className="ui-scale-options" role="radiogroup" aria-label="子代理并发上限">

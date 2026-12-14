@@ -646,10 +646,15 @@ export function HistorySegments({
   segments,
   conversationId,
   includeText = true,
+  hideTaskFlow = false,
 }: {
   segments: ReplySegment[];
   conversationId: string;
   includeText?: boolean;
+  // Background silent mode （完全权限， 2.9.6): the task flow does
+  // not render in the conversation at all — the secondary bar
+  // shows the tool name, the status page holds the full record.
+  hideTaskFlow?: boolean;
 }) {
   const nodes: React.ReactNode[] = [];
   let toolRun: DisplayToolStep[] = [];
@@ -660,10 +665,11 @@ export function HistorySegments({
   };
   segments.forEach((segment, index) => {
     if (segment.type === 'tool') {
-      toolRun.push(segment);
+      if (!hideTaskFlow) toolRun.push(segment);
       return;
     }
     flushTools(`tools-${index}`);
+    if (segment.type === 'approval' && hideTaskFlow) return;
     if (segment.type === 'approval')
       nodes.push(<ApprovalHistoryLine key={`approval-${index}`} segment={segment} />);
     else if (segment.type === 'webpage')
@@ -1039,13 +1045,18 @@ export function ChatPage({
   useEffect(() => {
     onPermissionModeChange?.(permissionMode);
   }, [permissionMode, onPermissionModeChange]);
-  // Non-full tiers: a waiting approval pops up like a notification
-  // over the chat (2.9.5) instead of sitting inline in the message
-  // flow where it is easy to miss while the main agent keeps
-  // chatting / a subagent works in the background. Settled approvals
-  // stay inline as the record. Under 完全权限 nothing should wait;
-  // if something does (capped subagent), it stays inline as before.
-  const approvalPopupMode = permissionMode !== 'full';
+  // A waiting approval always pops up as an in-app notification
+  // over the chat (2.9.5, all tiers since 2.9.6) instead of
+  // sitting inline in the message flow where it is easy to miss
+  // while the main agent keeps chatting / a subagent works in the
+  // background. It is NOT a system notification — the user is
+  // inside the app, so the popup is rendered here. Under 完全权限
+  // nothing should wait (children inherit the tier); if something
+  // still does, it pops up the same way instead of burying itself
+  // in the conversation. Settled approvals stay inline as record.
+  const approvalPopupMode = true;
+  // Background silent mode: task flow stays out of the chat.
+  const hideTaskFlow = permissionMode === 'full';
   const [approvalNow, setApprovalNow] = useState(() => Date.now());
   const waitingApprovals = [
     ...(streaming?.approvals ?? [])
@@ -1649,7 +1660,7 @@ export function ChatPage({
         timeline.forEach((item, index) => {
           if (item.kind === 'tool') {
             const step = streaming?.toolSteps.find((entry) => entry.callId === item.callId);
-            if (step) toolRun.push(step);
+            if (step && !hideTaskFlow) toolRun.push(step);
             return;
           }
           flushTools(`tools-${index}`);
@@ -1657,9 +1668,9 @@ export function ChatPage({
             const approval = streaming?.approvals.find(
               (entry) => entry.approvalId === item.approvalId,
             );
-            // Waiting approvals pop up as notifications (non-full
-            // tiers); only settled ones stay inline as the record.
-            if (approval && (approval.decision || !approvalPopupMode))
+            // Waiting approvals pop up as in-app notifications;
+            // only settled ones stay inline as the record.
+            if (approval && approval.decision && !hideTaskFlow)
               nodes.push(
                 <ApprovalCard
                   key={approval.approvalId}
@@ -1870,6 +1881,7 @@ export function ChatPage({
                     {message.role === 'assistant' &&
                     !receipt &&
                     !regenCover &&
+                    !hideTaskFlow &&
                     !message.segments?.length &&
                     message.toolSteps?.length ? (
                       <ToolStepsDetails steps={message.toolSteps as ToolStepSummary[]} />
@@ -1882,6 +1894,7 @@ export function ChatPage({
                         segments={message.segments}
                         conversationId={conversation.id}
                         includeText={!failedAssistant}
+                        hideTaskFlow={hideTaskFlow}
                       />
                     ) : null}
                     {/* Attachments sit above the text bubble, not dangling below it. */}

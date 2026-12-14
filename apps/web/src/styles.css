@@ -8280,7 +8280,28 @@ select {
   font-size: 11px;
 }
 
-/* Approval notifications (2.9.5): non-full tiers pop waiting
+/* Subagent task-flow record on the status page (2.9.6): full
+ * task/result expand here instead of rendering in the chat. */
+.subagent-record {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.8;
+}
+.subagent-record summary {
+  cursor: pointer;
+  color: var(--purple);
+}
+.subagent-record pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 6px 0 0;
+  font: inherit;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+/* Approval notifications (2.9.5, all tiers 2.9.6): waiting
  * approvals up like notifications over the chat, sliding down from
  * under the top bars, instead of burying them in the message flow.
  * Deciding (or expiry) removes the popup; the settled record stays

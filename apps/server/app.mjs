@@ -331,10 +331,6 @@ export async function createApp(options = {}) {
   const runContexts = new Map();
   let subagentManager = null;
   const PERMISSION_RANK = { off: 0, 'read-only': 1, 'auto-review': 2, workspace: 3, full: 4 };
-  const capPermission = (parent, requested) => {
-    if (!requested || !(requested in PERMISSION_RANK)) return parent;
-    return PERMISSION_RANK[requested] <= PERMISSION_RANK[parent] ? requested : parent;
-  };
   const subagentHandler = {
     async spawn(args, context) {
       if (!subagentManager) throw new AppError(503, 'SUBAGENT_NOT_READY', '子代理尚未就绪。');
@@ -362,14 +358,20 @@ export async function createApp(options = {}) {
         model: args.model ?? parent?.model ?? undefined,
         parentConversationId: context.conversationId,
         projectId: context.projectId,
-        permissionMode: capPermission(parentPermission, args.permissionMode),
+        // Inherit the parent conversation's tier exactly (2.9.6):
+        // a requested lower tier in the spawn arguments used to
+        // strand the child read-only / asking for approvals while
+        // the main conversation sat at 完全权限. The child works
+        // with the same authorization the user gave the parent —
+        // no more, no less.
+        permissionMode: parentPermission,
         unattended: parent?.unattended === true,
       });
       return {
         id: item.id,
         label: item.label,
         status: item.status,
-        note: '子代理已在后台运行。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。完成后结果会以交接消息回到本对话，届时再汇总汇报；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
+        note: '子代理已在后台运行。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。完成后结果以隐藏交接通知回到你这里，届时再汇总汇报，不要原样转发子代理回报；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
       };
     },
     async list() {
@@ -746,7 +748,8 @@ export async function createApp(options = {}) {
   // 3-minute takeover countdown runs; takeover cancels it and the
   // agent waits for handover, handover wakes it, and expiry wakes
   // it to continue on its own instead of waiting forever.
-  const browserWakeRunning = new Set();
+  const wakeRunning = new Set();
+  const wakeControllers = new Map();
   const BROWSER_ASSIST_TIMEOUT_MS = (() => {
     const value = Number(process.env.MAIGENT_BROWSER_ASSIST_TIMEOUT_MS);
     return Number.isSafeInteger(value) && value > 0 ? value : 180_000;
@@ -782,12 +785,19 @@ export async function createApp(options = {}) {
     });
     return ROOT_CONVERSATION_ID;
   };
-  const wakeBrowserHandover = async (conversationId, userMessageId) => {
-    if (typeof modelGateway.chat !== 'function' || browserWakeRunning.has(conversationId))
+  // Server-side wake turn: a hidden note (browser handover, assist
+  // timeout, subagent handoff) wakes the conversation's own agent
+  // for one turn. The note is delivered TO the main agent — it is
+  // never rendered as the assistant talking (2.9.6: 交接给主对话，
+  // 不是夺舍主对话和用户聊天）; the main agent reads it and
+  // reports in its own voice.
+  const wakeConversation = async (conversationId, userMessageId, options = {}) => {
+    if (typeof modelGateway.chat !== 'function' || wakeRunning.has(conversationId))
       return false;
-    browserWakeRunning.add(conversationId);
+    wakeRunning.add(conversationId);
     const generationId = randomUUID();
     const controller = new AbortController();
+    wakeControllers.set(conversationId, controller);
     const startedAt = Date.now();
     // Live snapshot of the woken turn (2.7.19): this run has no
     // SSE client, so its deltas/tool steps used to be discarded
@@ -876,6 +886,7 @@ export async function createApp(options = {}) {
       sendEvent: liveEvent,
       live,
       browserWake: true,
+      wakeKind: options.kind ?? 'browser',
       generationId,
       startedAt: new Date(startedAt).toISOString(),
       stop: () => {
@@ -890,16 +901,20 @@ export async function createApp(options = {}) {
       conversationId,
       model: null,
       startedAt: run.startedAt,
-      browserHandover: true,
+      browserHandover: (options.kind ?? 'browser') === 'browser',
+      wakeKind: options.kind ?? 'browser',
     });
     try {
       const { conversation } = await chatStore.getConversation(conversationId);
       runContexts.set(conversationId, {
         depth: 0,
         projectId: conversation.projectId,
-        permissionMode: (await capabilities.getToolSettings()).permissionMode,
-        model: undefined,
-        unattended: false,
+        permissionMode:
+          options.permissionMode && options.permissionMode in PERMISSION_RANK
+            ? options.permissionMode
+            : (await capabilities.getToolSettings()).permissionMode,
+        model: options.model ?? undefined,
+        unattended: options.unattended === true,
       });
       const appendModelMessages = async (items) => {
         const { conversation: current } = await chatStore.getConversation(conversationId);
@@ -930,8 +945,15 @@ export async function createApp(options = {}) {
           history: await withPersonaContext(conversationId, history),
           // Same model the conversation last used, else service default.
           model:
+            options.model ??
             [...conversation.messages].reverse().find((message) => message.stats?.model)
-              ?.stats.model ?? process.env.MAIGENT_MODEL,
+              ?.stats.model ??
+            process.env.MAIGENT_MODEL,
+          permissionMode:
+            options.permissionMode && options.permissionMode in PERMISSION_RANK
+              ? options.permissionMode
+              : (await capabilities.getToolSettings()).permissionMode,
+          unattended: options.unattended === true,
           signal: controller.signal,
           sendEvent: liveEvent,
           drainAppend,
@@ -985,8 +1007,8 @@ export async function createApp(options = {}) {
       await chatStore
         .appendAssistantMessage(conversationId, {
           text: partial
-            ? `${partial}\n\n[浏览器交还后生成中断：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
-            : `浏览器交还后生成失败（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
+            ? `${partial}\n\n[${options.kind === 'subagent' ? '子代理交接后汇总中断' : '浏览器交还后生成中断'}：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
+            : `${options.kind === 'subagent' ? '子代理交接后汇总失败' : '浏览器交还后生成失败'}（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
           status: partial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
           segments: error?.segments ?? [],
@@ -1000,7 +1022,8 @@ export async function createApp(options = {}) {
       if (activeRuns.get(conversationId) === run) activeRuns.delete(conversationId);
       activeGenerations.delete(generationId);
       runContexts.delete(conversationId);
-      browserWakeRunning.delete(conversationId);
+      wakeRunning.delete(conversationId);
+      wakeControllers.delete(conversationId);
     }
   };
   const cancelBrowserAssist = (conversationId) => {
@@ -1039,7 +1062,7 @@ export async function createApp(options = {}) {
       { id: messageId, text },
       { hidden: true },
     );
-    void wakeBrowserHandover(conversationId, messageId);
+    void wakeConversation(conversationId, messageId);
   };
   // Arm the takeover countdown after an assist push stopped the
   // agent. If the user already holds the browser (took over while
@@ -1104,7 +1127,7 @@ export async function createApp(options = {}) {
     if (event === 'handover' && !saved.replayed) {
       // Fire and forget: the host only needs the event accepted;
       // the reply persists into the conversation when done.
-      void wakeBrowserHandover(conversationId, messageId);
+      void wakeConversation(conversationId, messageId);
       return { conversationId, delivered: 'wake', replayed: false };
     }
     return { conversationId, delivered: 'hidden-saved', replayed: saved.replayed };
@@ -1114,8 +1137,11 @@ export async function createApp(options = {}) {
   // project and its own agent loop (subagent_* tools removed, depth
   // cap 1). Approval cards are labelled and listed for the main
   // conversation; unattended parents (scheduled tasks) pass
-  // unattended down so approval-needing tools auto-deny. The result
-  // returns to the parent conversation as a handoff message.
+  // unattended down so approval-needing tools auto-deny. The child
+  // inherits the parent conversation's permission tier exactly.
+  // The result returns to the main agent as a hidden handoff note
+  // (queued mid-generation, or waking it when idle) — never as an
+  // assistant message in the chat.
   const runSubagent = async (item, { signal, messages }) => {
     if (typeof modelGateway.chat !== 'function')
       throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型，子代理无法运行。');
@@ -1225,6 +1251,14 @@ export async function createApp(options = {}) {
     getLimit: async () => (await capabilities.getToolSettings()).subagentLimit,
     onError: options.onError ?? console.error,
     onHandoff: async (item) => {
+      // Handoff goes TO the main agent as a hidden note (2.9.6),
+      // never persisted as an assistant message impersonating it
+      // in the chat （夺舍）, and the child's raw task flow/result
+      // never renders in the conversation — the full record lives
+      // on the status page / in the child's own conversation.
+      // Main agent generating: queue as a hidden append it reads
+      // next round. Idle: wake it for one turn to synthesize and
+      // report in its own voice, at the tier the child inherited.
       const seconds =
         item.durationMs != null ? `，耗时 ${Math.round(item.durationMs / 1000)} 秒` : '';
       const head =
@@ -1233,11 +1267,40 @@ export async function createApp(options = {}) {
           : item.status === 'stopped'
             ? `[子代理交接]「${item.label}」已被停止${seconds}。`
             : `[子代理交接]「${item.label}」运行失败${seconds}：${item.error ?? '未知错误'}`;
-      const body = item.result ? `\n\n${item.result.slice(0, 8000)}` : '';
-      await chatStore.appendAssistantMessage(item.parentConversationId, {
-        text: `${head}${body}`,
-        note: '子代理交接',
-      });
+      const body = item.result ? `\n\n子代理回报：\n${item.result.slice(0, 8000)}` : '';
+      const text =
+        `${head}${body}\n\n` +
+        '这是后台子代理交回给你的结果，不是用户消息，也不要原样转发或复述子代理的任务流。' +
+        '请你作为主代理向用户汇总：先给结果，做完了什么、没验证什么、需要用户决定什么；' +
+        '失败/被停止就如实说，并决定是重新派活还是自己补完。完整记录在状态页，用户想看会去那里。';
+      const messageId = `subagent-handoff-${item.id}-${item.runs ?? 1}`;
+      const run = activeRuns.get(item.parentConversationId);
+      if (run?.accepting) {
+        run.pending += 1;
+        try {
+          const saved = await chatStore.appendUserMessage(
+            item.parentConversationId,
+            { id: messageId, text },
+            { append: true, hidden: true },
+          );
+          if (!saved.replayed) run.queue.push({ id: messageId, subagentHandoff: item.id });
+        } finally {
+          run.pending -= 1;
+        }
+        return;
+      }
+      const saved = await chatStore.appendUserMessage(
+        item.parentConversationId,
+        { id: messageId, text },
+        { hidden: true },
+      );
+      if (!saved.replayed)
+        void wakeConversation(item.parentConversationId, messageId, {
+          kind: 'subagent',
+          permissionMode: item.permissionMode,
+          unattended: item.unattended === true,
+          model: item.model ?? undefined,
+        });
     },
   });
   await subagentManager.initialize();
@@ -2474,7 +2537,7 @@ export async function createApp(options = {}) {
             // timeout) has no SSE client: serve its live snapshot
             // so the chat renders progress while it works.
             ...(run?.browserWake
-              ? { browserWake: true, live: run.live ?? null }
+              ? { browserWake: true, wakeKind: run.wakeKind ?? 'browser', live: run.live ?? null }
               : {}),
           });
         } else if (/^\/api\/conversations\/[^/]+\/generation\/stop$/.test(pathname)) {
@@ -2734,6 +2797,15 @@ export async function createApp(options = {}) {
       // Stop the scheduler (aborting unattended runs) before stores close.
       await scheduler?.close().catch(() => {});
       await subagentManager?.closeAll().catch(() => {});
+      // Wake turns (browser handover / subagent handoff summary)
+      // write to the chat store; abort and drain them before the
+      // store closes under them. A handoff landing during closeAll
+      // can start one last wake, hence the loop.
+      const wakeDeadline = Date.now() + 5000;
+      while (wakeRunning.size && Date.now() < wakeDeadline) {
+        for (const controller of wakeControllers.values()) controller.abort();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       const results = await Promise.allSettled([
         Promise.resolve().then(() => capabilities.close()),
         closeGateway(),

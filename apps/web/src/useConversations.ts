@@ -343,23 +343,25 @@ export function useConversations({
   // built-in browser), and keep polling while a handover message is
   // still waiting for the woken reply. Quiet: no loading flicker,
   // and apply() protects in-flight sends.
+  const isWakeNote = (message: { role: string; hidden?: boolean; text: string } | undefined) =>
+    Boolean(
+      message &&
+        message.role === 'user' &&
+        message.hidden &&
+        (message.text.startsWith('[内建浏览器]') || message.text.startsWith('[子代理交接]')),
+    );
   const wakeConversationIds = state.projects.flatMap((project) =>
     project.conversations
-      .filter((conversation) => {
-        const last = conversation.messages.at(-1);
-        return Boolean(
-          last && last.role === 'user' && last.hidden && last.text.startsWith('[内建浏览器]'),
-        );
-      })
+      .filter((conversation) => isWakeNote(conversation.messages.at(-1)))
       .map((conversation) => conversation.id),
   );
   const awaitingBrowserReply = state.projects.some((project) =>
     project.conversations.some((conversation) => {
       const last = conversation.messages.at(-1);
       if (!last) return false;
-      // Handover / assist-timeout wake turns land server-side.
-      if (last.role === 'user' && last.hidden && last.text.startsWith('[内建浏览器]'))
-        return true;
+      // Handover / assist-timeout / subagent-handoff wake turns
+      // land server-side.
+      if (isWakeNote(last)) return true;
       // Assist countdown running (2.7.18): poll so the timeout
       // wake's reply appears without a manual refresh. Bounded so
       // a dead service does not poll forever.
@@ -381,6 +383,41 @@ export function useConversations({
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
+    };
+  }, [runtime, refresh]);
+  const subagentFinishedSignature = useRef<string | null>(null);
+  useEffect(() => {
+    if (!runtime) return;
+    let alive = true;
+    const poll = () =>
+      fetch('/api/subagents', { cache: 'no-store' })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => {
+          if (!alive || !data || !Array.isArray(data.subagents)) return;
+          const signature = data.subagents
+            .filter((item: { status: string }) => item.status !== 'running')
+            .map((item: { id: string; status: string }) => `${item.id}:${item.status}`)
+            .join('|');
+          if (subagentFinishedSignature.current === null) {
+            subagentFinishedSignature.current = signature;
+            return;
+          }
+          if (signature !== subagentFinishedSignature.current) {
+            subagentFinishedSignature.current = signature;
+            // A child finished: its hidden handoff (and the main
+            // agent's wake summary) land server-side; pull them in
+            // without a manual refresh.
+            void refresh(runtime, true).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    void poll();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void poll();
+    }, 3000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
     };
   }, [runtime, refresh]);
   useEffect(() => {

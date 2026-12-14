@@ -1214,7 +1214,20 @@ class MainActivity : Activity() {
                 card.addView(dev, buttonParams(8))
             }
         }
+        var reviveKicked = false
         fun refresh() {
+            // Root granted but accessibility dead: revive in the
+            // background once per card, then repaint (2.9.7). The
+            // repaint must not kick another revive in a loop.
+            if (!reviveKicked && !HostAccessibilityService.connected &&
+                Privilege.rootGranted(this)
+            ) {
+                reviveKicked = true
+                io.execute {
+                    Privilege.reviveAccessibility(this, waitMs = 3_000)
+                    runOnUiThread { refreshPermissionStates() }
+                }
+            }
             val tier = Privilege.currentTier(this)
             tierText.text = "当前档位：${tier.title}" +
                 if (tier == Privilege.Tier.NONE) "（先开无障碍，host.ui.* 才能用）" else ""

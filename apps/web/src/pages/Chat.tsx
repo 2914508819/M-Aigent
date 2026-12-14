@@ -767,6 +767,7 @@ export function StreamingText({ text, conversationId }: { text: string; conversa
 export function ChatPage({
   project,
   conversation,
+  subagentView = false,
   searchFocus,
   notify,
   hints,
@@ -792,6 +793,9 @@ export function ChatPage({
 }: {
   project: Project;
   conversation: Conversation;
+  // Viewing a subagent's own （二级） conversation: its workflow
+  // (tool steps) shows even under 完全权限 silent mode (2.9.7).
+  subagentView?: boolean;
   searchFocus?: { conversationId: string; messageId: string; nonce: number } | null;
   notify: (text: string) => void;
   hints: boolean;
@@ -1055,8 +1059,10 @@ export function ChatPage({
   // still does, it pops up the same way instead of burying itself
   // in the conversation. Settled approvals stay inline as record.
   const approvalPopupMode = true;
-  // Background silent mode: task flow stays out of the chat.
-  const hideTaskFlow = permissionMode === 'full';
+  // Background silent mode: task flow stays out of the main chat.
+  // Inside a subagent's own conversation the workflow IS the
+  // content, so it always shows there (2.9.7).
+  const hideTaskFlow = permissionMode === 'full' && !subagentView;
   const [approvalNow, setApprovalNow] = useState(() => Date.now());
   const waitingApprovals = [
     ...(streaming?.approvals ?? [])

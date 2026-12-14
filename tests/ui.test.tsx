@@ -5398,3 +5398,90 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), null);
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-b')), '乙的草稿');
 });
+
+test('子代理会话包裹进父会话：选择器缩进、顶栏一级/二级、点击返回、工作流可见（2.9.7）', async () => {
+  toolSettingsState.permissionMode = 'full';
+  const now = new Date().toISOString();
+  const parent = conversationRecord(ROOT_CONVERSATION, ROOT_PROJECT, '一级会话甲');
+  serverConversations.set(ROOT_CONVERSATION, parent);
+  const child = conversationRecord('subagent-conv-9', ROOT_PROJECT, '子代理：调研娃');
+  child.messages = [
+    {
+      id: 'child-u',
+      role: 'user',
+      text: '调研某件事',
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'child-a',
+      role: 'assistant',
+      text: '调研完了。',
+      toolSteps: [
+        { name: 'shell_exec', status: 'succeeded', durationMs: 12, summary: 'exit 0' },
+      ],
+      segments: [
+        {
+          type: 'tool',
+          name: 'shell_exec',
+          status: 'succeeded',
+          risk: 'execute',
+          argumentsSummary: 'command=echo child-flow',
+          durationMs: 12,
+          summary: 'exit 0',
+        },
+        { type: 'text', text: '调研完了。' },
+      ],
+      status: 'completed',
+      kind: 'message',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+  serverConversations.set(child.id, child);
+  subagentsState = [
+    {
+      id: 'subagent-9',
+      label: '调研娃',
+      task: '调研某件事',
+      status: 'completed',
+      parentConversationId: ROOT_CONVERSATION,
+      projectId: ROOT_PROJECT,
+      conversationId: child.id,
+      model: 'fake/fake-model-1',
+      permissionMode: 'full',
+      result: '调研完了。',
+      error: null,
+      startedAt: now,
+      endedAt: now,
+      durationMs: 1000,
+    },
+  ];
+  const user = await start();
+  const topbar = document.querySelector('.chat-topbar')!;
+  await user.click(
+    within(topbar as HTMLElement).getByRole('button', { name: '选择项目会话', exact: true }),
+  );
+  const picker = await screen.findByRole('dialog', { name: '选择项目会话' });
+  const childButton = within(picker).getByRole('button', { name: /子代理 · 调研娃/ });
+  assert.ok(childButton.classList.contains('subagent-child'), '子会话应缩进包裹在父会话下');
+  const pickerButtons = [...picker.querySelectorAll('.picker-conversation')];
+  const parentIndex = pickerButtons.findIndex((el) =>
+    (el.textContent ?? '').includes('一级会话甲'),
+  );
+  assert.ok(parentIndex >= 0 && parentIndex < pickerButtons.indexOf(childButton));
+  await user.click(childButton);
+  // Topbar: 一级名 / 二级名， clicking returns to the parent.
+  const back = await screen.findByRole('button', { name: '返回一级会话', exact: true });
+  assert.match(back.textContent ?? '', /一级会话甲/);
+  assert.match(back.textContent ?? '', /子代理 · 调研娃/);
+  // Workflow shows inside the child even under 完全权限.
+  assert.ok(await screen.findByRole('button', { name: '工具调用 1 步', exact: true }));
+  await user.click(back);
+  assert.ok(
+    await screen.findByRole('button', { name: '选择项目会话', exact: true }),
+    '点击顶栏应返回一级会话',
+  );
+});

@@ -140,6 +140,13 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun health(): JSONObject {
+        // Root revive (2.9.7): ui.* tools are only declared while
+        // accessibility is connected, so a dead service would hide
+        // them from the model entirely. With root granted, kick a
+        // throttled revive here; the next health poll declares
+        // them once connected.
+        if (!HostAccessibilityService.connected)
+            Privilege.reviveAccessibilityAsync(context)
         val a11y = HostAccessibilityService.connected
         // ui.* only count as available while accessibility is connected;
         // until then they are pending authorization, not declared.
@@ -233,10 +240,15 @@ class BridgeServer(private val context: Context) {
 
     /** host.ui.* via the accessibility service; honest pending state. */
     private fun ui(capability: String, args: JSONObject): JSONObject {
+        // Needed right now and root is granted: revive and wait for
+        // the bind instead of failing the call (2.9.7).
+        if (HostAccessibilityService.instance == null)
+            Privilege.reviveAccessibility(context, waitMs = 4_000)
         val service = HostAccessibilityService.instance ?: return fail(
             "AUTHORIZATION_PENDING",
-            "能力 $capability 需要无障碍授权，当前未开启或未连接；不要重试，" +
-                "先请用户在宿主 App「能力」页权限阶梯里开启无障碍。",
+            "能力 $capability 需要无障碍授权，当前未开启或未连接" +
+                (if (Privilege.rootGranted(context)) "（已尝试 Root 拉活仍未连接）" else "") +
+                "；不要重试，先请用户在宿主 App「能力」页权限阶梯里开启无障碍。",
         )
         return when (capability) {
             "host.ui.dump" -> {

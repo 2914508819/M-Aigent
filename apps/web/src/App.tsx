@@ -282,6 +282,17 @@ export function App() {
     (conversation) => conversation.id === state.activeConversationId,
   )!;
   const pageLabel = navigation.find((item) => item.id === page)!.label;
+  // Active conversation is a subagent child (二级会话）: topbar
+  // shows 一级名 / 二级名 and clicking returns to the parent;
+  // its workflow stays visible even under 完全权限 (2.9.7).
+  const activeSubagentLink = chats.subagentLinks.find(
+    (link) => link.conversationId === activeConversation.id,
+  );
+  const parentConversation = activeSubagentLink
+    ? activeProject.conversations.find(
+        (conversation) => conversation.id === activeSubagentLink.parentConversationId,
+      )
+    : undefined;
   // Live AI activity for the chat secondary bar, from real stream
   // state of the active conversation (approvals / tool steps /
   // reasoning / text), plus how long this turn has been running.
@@ -458,9 +469,14 @@ export function App() {
     selectProject(project, result.conversationId);
   }
   function selectProject(project: Project, conversationId?: string) {
+    // Default landing is a 一级会话， never a subagent child (2.9.7).
+    const isChild = (id: string) => subagentByConversation.has(id);
     const id =
       conversationId ??
-      project.conversations.find((chat) => chat.id === project.lastConversationId)?.id ??
+      project.conversations.find(
+        (chat) => chat.id === project.lastConversationId && !isChild(chat.id),
+      )?.id ??
+      project.conversations.find((chat) => !isChild(chat.id))?.id ??
       project.conversations[0]?.id ??
       state.activeConversationId;
     setExpandedProjects((current) => new Set(current).add(project.id));
@@ -644,6 +660,36 @@ export function App() {
         (b.createdAt ?? '').localeCompare(a.createdAt ?? ''),
     );
   }
+  // Subagent child conversations wrap into their parent (2.9.7):
+  // listed indented under the 一级会话 in sidebar + picker, never
+  // as siblings. A child whose parent is gone (deleted) falls
+  // back to top level so it stays reachable.
+  const subagentByConversation = new Map(
+    chats.subagentLinks.map((link) => [link.conversationId, link]),
+  );
+  function nestedConversations(project: Project) {
+    const sorted = sortConversations(project);
+    const ids = new Set(sorted.map((conversation) => conversation.id));
+    const children = new Map<string, Conversation[]>();
+    const roots: Conversation[] = [];
+    for (const conversation of sorted) {
+      const link = subagentByConversation.get(conversation.id);
+      if (link && ids.has(link.parentConversationId)) {
+        const list = children.get(link.parentConversationId) ?? [];
+        list.push(conversation);
+        children.set(link.parentConversationId, list);
+      } else roots.push(conversation);
+    }
+    return roots.flatMap((conversation) => [
+      { conversation, link: undefined as (typeof chats.subagentLinks)[number] | undefined },
+      ...(children.get(conversation.id) ?? []).map((child) => ({
+        conversation: child,
+        link: subagentByConversation.get(child.id),
+      })),
+    ]);
+  }
+  const childDisplayTitle = (conversation: Conversation) =>
+    conversation.title.replace(/^子代理：/, '');
   function pinProject(project: Project) {
     void runMenuAction(async () => {
       const pinned = !project.pinned;
@@ -1127,9 +1173,9 @@ export function App() {
                   </div>
                   {expanded && (
                     <div className="conversation-list" aria-label={`「${project.name}」的会话`}>
-                      {sortConversations(project).map((conversation) => (
+                      {nestedConversations(project).map(({ conversation, link }) => (
                         <div
-                          className={`conversation-row ${
+                          className={`conversation-row ${link ? 'subagent-child' : ''} ${
                             activeProject.id === project.id &&
                             activeConversation.id === conversation.id
                               ? 'selected'
@@ -1148,7 +1194,11 @@ export function App() {
                             }
                             onClick={() => selectProject(project, conversation.id)}
                           >
-                            <span>{conversation.title}</span>
+                            <span>
+                              {link
+                                ? `子代理 · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
+                                : conversation.title}
+                            </span>
                             {conversation.pinned && <Pin size={10} aria-label="已置顶" />}
                           </button>
                           <ItemMenu
@@ -1188,22 +1238,40 @@ export function App() {
                   className="mobile-menu"
                   onClick={() => setSidebarOpen(true)}
                 />
-                <button
-                  type="button"
-                  className="chat-topbar-picker"
-                  aria-label="选择项目会话"
-                  aria-haspopup="dialog"
-                  onClick={() => {
-                    setPickerExpanded(new Set([activeProject.id]));
-                    setPickerOpen(true);
-                  }}
-                >
-                  <span className="chat-topbar-folder" aria-hidden="true">
-                    <Folder size={17} className={`folder-${activeProject.color}`} />
-                  </span>
-                  <span className="chat-topbar-project">{activeProject.name}</span>
-                  <span className="chat-topbar-conversation">{activeConversation.title}</span>
-                </button>
+                {activeSubagentLink && parentConversation ? (
+                  <button
+                    type="button"
+                    className="chat-topbar-picker"
+                    aria-label="返回一级会话"
+                    onClick={() => selectProject(activeProject, parentConversation.id)}
+                  >
+                    <span className="chat-topbar-folder" aria-hidden="true">
+                      <Folder size={17} className={`folder-${activeProject.color}`} />
+                    </span>
+                    <span className="chat-topbar-project">{parentConversation.title}</span>
+                    <span className="chat-topbar-conversation">
+                      / 子代理 · {childDisplayTitle(activeConversation)}
+                      {activeSubagentLink.status === 'running' ? '（运行中）' : ''}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="chat-topbar-picker"
+                    aria-label="选择项目会话"
+                    aria-haspopup="dialog"
+                    onClick={() => {
+                      setPickerExpanded(new Set([activeProject.id]));
+                      setPickerOpen(true);
+                    }}
+                  >
+                    <span className="chat-topbar-folder" aria-hidden="true">
+                      <Folder size={17} className={`folder-${activeProject.color}`} />
+                    </span>
+                    <span className="chat-topbar-project">{activeProject.name}</span>
+                    <span className="chat-topbar-conversation">{activeConversation.title}</span>
+                  </button>
+                )}
               </div>
               <div className="topbar-right">
                 <IconButton
@@ -1311,6 +1379,7 @@ export function App() {
             <ChatPage
               project={activeProject}
               conversation={activeConversation}
+              subagentView={Boolean(activeSubagentLink)}
               searchFocus={searchFocus}
               notify={setToast}
               hints={state.settings.hints}
@@ -1482,7 +1551,7 @@ export function App() {
                   </div>
                   {expanded && (
                     <div className="picker-conversations">
-                      {sortConversations(project).map((conversation) => {
+                      {nestedConversations(project).map(({ conversation, link }) => {
                         const selected =
                           activeProject.id === project.id &&
                           activeConversation.id === conversation.id;
@@ -1490,14 +1559,18 @@ export function App() {
                           <button
                             type="button"
                             key={conversation.id}
-                            className={`picker-conversation ${selected ? 'selected' : ''}`}
+                            className={`picker-conversation ${link ? 'subagent-child' : ''} ${selected ? 'selected' : ''}`}
                             aria-current={selected ? 'true' : undefined}
                             onClick={() => {
                               selectProject(project, conversation.id);
                               setPickerOpen(false);
                             }}
                           >
-                            <span>{conversation.title}</span>
+                            <span>
+                              {link
+                                ? `子代理 · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
+                                : conversation.title}
+                            </span>
                             {conversation.pinned && <Pin size={10} aria-label="已置顶" />}
                             {selected && <Check size={14} aria-label="当前会话" />}
                           </button>

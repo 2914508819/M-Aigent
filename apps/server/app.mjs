@@ -585,6 +585,87 @@ export async function createApp(options = {}) {
   // arrive after its final drain auto-run as a follow-up turn in the
   // same stream, so an append is never lost or duplicated.
   const activeRuns = new Map();
+  // Live snapshot for a server-side run with no SSE client (wake
+  // turn, subagent child): deltas/tool steps/approvals accumulate
+  // here and the generation endpoint serves them, so opening that
+  // conversation shows the workflow as it happens instead of
+  // nothing until the finished reply lands (2.9.7: 子代理干活要
+  // 显示工作流）.
+  const createLiveSnapshot = () => {
+    const live = { text: '', reasoning: '', toolSteps: [], approvals: [], timeline: [] };
+    const text = (chunk) => {
+      live.text += chunk;
+      const last = live.timeline.at(-1);
+      if (last?.kind === 'text') last.text += chunk;
+      else live.timeline.push({ kind: 'text', text: chunk });
+    };
+    const event = (name, data) => {
+      if (name === 'tool_call') {
+        const exists = live.toolSteps.some((step) => step.callId === data.callId);
+        if (exists) {
+          for (const step of live.toolSteps)
+            if (step.callId === data.callId) step.status = data.status;
+        } else {
+          live.toolSteps.push({
+            callId: data.callId,
+            name: data.name,
+            argumentsSummary: data.argumentsSummary ?? '',
+            risk: data.risk ?? 'write',
+            status: data.status,
+          });
+          live.timeline.push({ kind: 'tool', callId: data.callId });
+        }
+      } else if (name === 'tool_result') {
+        const step = live.toolSteps.find((entry) => entry.callId === data.callId);
+        if (step) {
+          step.status = data.status;
+          step.durationMs = data.durationMs;
+          step.summary = data.summary;
+        } else {
+          live.toolSteps.push({
+            callId: data.callId,
+            name: data.name,
+            argumentsSummary: '',
+            risk: 'write',
+            status: data.status,
+            durationMs: data.durationMs,
+            summary: data.summary,
+          });
+          live.timeline.push({ kind: 'tool', callId: data.callId });
+        }
+      } else if (name === 'approval_request') {
+        if (!live.approvals.some((item) => item.approvalId === data.approvalId)) {
+          live.approvals.push({ ...data });
+          live.timeline.push({ kind: 'approval', approvalId: data.approvalId });
+        }
+      } else if (name === 'webpage_card') {
+        live.timeline.push({
+          kind: 'webpage',
+          url: data.url,
+          ...(data.title ? { title: data.title } : {}),
+          ...(data.message ? { message: data.message } : {}),
+          ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
+        });
+      } else if (name === 'tools_fallback') {
+        live.text = '';
+        live.timeline = live.timeline.filter((item) => item.kind !== 'text');
+        live.timeline.push({
+          kind: 'note',
+          text: data?.reason || '该模型不支持工具，已回退纯聊天',
+        });
+        live.toolsFallback = data?.reason || '该模型不支持工具，已回退纯聊天';
+      }
+    };
+    const reset = () => {
+      live.text = '';
+      live.reasoning = '';
+      live.toolSteps = [];
+      live.approvals = [];
+      live.timeline = [];
+      delete live.toolsFallback;
+    };
+    return { live, text, event, reset };
+  };
   // Generation lifecycle log (ids + reason only, never content or
   // credentials): why a run ended must be answerable after the fact
   // instead of a bare 已停止生成. Ring of the last 100 events, also
@@ -624,6 +705,10 @@ export async function createApp(options = {}) {
       scheduledTask: task.name,
     });
     const startedAt = Date.now();
+    // No activeRuns entry here: scheduled runs have no live append
+    // queue and must not be mistaken for an interactive run (browser
+    // event routing, append endpoint) — progress is on the status
+    // page via activeGenerations.
     runContexts.set(conversationId, {
       depth: 0,
       projectId: task.projectId,
@@ -682,8 +767,6 @@ export async function createApp(options = {}) {
       error.conversationId = conversationId;
       throw error;
     } finally {
-      // No activeRuns entry here: scheduled runs have no live append
-      // queue (that `run` object belongs to the chat handler below).
       activeGenerations.delete(generationId);
       runContexts.delete(conversationId);
     }
@@ -805,78 +888,11 @@ export async function createApp(options = {}) {
     // （交还后 AI 干活没输出，干完才显示）. The run now records a
     // snapshot the generation endpoint serves; the chat page polls
     // it and renders the same streaming bubble as a normal send.
-    const live = { text: '', reasoning: '', toolSteps: [], approvals: [], timeline: [] };
-    const liveText = (text) => {
-      live.text += text;
-      const last = live.timeline.at(-1);
-      if (last?.kind === 'text') last.text += text;
-      else live.timeline.push({ kind: 'text', text });
-    };
-    const liveEvent = (event, data) => {
-      if (event === 'tool_call') {
-        const exists = live.toolSteps.some((step) => step.callId === data.callId);
-        if (exists) {
-          for (const step of live.toolSteps)
-            if (step.callId === data.callId) step.status = data.status;
-        } else {
-          live.toolSteps.push({
-            callId: data.callId,
-            name: data.name,
-            argumentsSummary: data.argumentsSummary ?? '',
-            risk: data.risk ?? 'write',
-            status: data.status,
-          });
-          live.timeline.push({ kind: 'tool', callId: data.callId });
-        }
-      } else if (event === 'tool_result') {
-        const step = live.toolSteps.find((entry) => entry.callId === data.callId);
-        if (step) {
-          step.status = data.status;
-          step.durationMs = data.durationMs;
-          step.summary = data.summary;
-        } else {
-          live.toolSteps.push({
-            callId: data.callId,
-            name: data.name,
-            argumentsSummary: '',
-            risk: 'write',
-            status: data.status,
-            durationMs: data.durationMs,
-            summary: data.summary,
-          });
-          live.timeline.push({ kind: 'tool', callId: data.callId });
-        }
-      } else if (event === 'approval_request') {
-        if (!live.approvals.some((item) => item.approvalId === data.approvalId)) {
-          live.approvals.push({ ...data });
-          live.timeline.push({ kind: 'approval', approvalId: data.approvalId });
-        }
-      } else if (event === 'webpage_card') {
-        live.timeline.push({
-          kind: 'webpage',
-          url: data.url,
-          ...(data.title ? { title: data.title } : {}),
-          ...(data.message ? { message: data.message } : {}),
-          ...(data.thumbnail ? { thumbnail: data.thumbnail } : {}),
-        });
-      } else if (event === 'tools_fallback') {
-        live.text = '';
-        live.timeline = live.timeline.filter((item) => item.kind !== 'text');
-        live.timeline.push({
-          kind: 'note',
-          text: data?.reason || '该模型不支持工具，已回退纯聊天',
-        });
-        live.toolsFallback = data?.reason || '该模型不支持工具，已回退纯聊天';
-      }
-    };
-    const resetLive = () => {
-      live.text = '';
-      live.reasoning = '';
-      live.toolSteps = [];
-      live.approvals = [];
-      live.timeline = [];
-      delete live.toolsFallback;
-    };
+    const snapshot = createLiveSnapshot();
+    const { live } = snapshot;
+    const liveText = snapshot.text;
+    const liveEvent = snapshot.event;
+    const resetLive = snapshot.reset;
     const run = {
       queue: [],
       pending: 0,
@@ -1181,6 +1197,26 @@ export async function createApp(options = {}) {
         unattended: item.unattended,
       });
       const startedAt = Date.now();
+      // Live workflow snapshot (2.9.7): opening the child's
+      // conversation while it works shows tool steps / text as
+      // they happen, via the generation endpoint — same mechanism
+      // as the wake turn. accepting stays false: appends and
+      // browser-event routing must not mistake the child for an
+      // interactive run; liveActive only marks "generation live".
+      const snapshot = createLiveSnapshot();
+      const liveRun = {
+        queue: [],
+        pending: 0,
+        accepting: false,
+        liveActive: true,
+        subagent: true,
+        live: snapshot.live,
+        generationId,
+        startedAt: new Date(startedAt).toISOString(),
+        sendEvent: snapshot.event,
+        stop: () => subagentManager?.close(item.id) ?? false,
+      };
+      activeRuns.set(conversationId, liveRun);
       try {
         const reply = await runAgentLoop({
           modelGateway,
@@ -1198,13 +1234,16 @@ export async function createApp(options = {}) {
           approvalLabel: item.label,
           signal,
           sendEvent: (event, data) => {
+            snapshot.event(event, data);
             // Surface approval cards in the parent stream when it is
             // still live; otherwise the pending-approvals poll in the
             // main conversation picks them up, labelled.
             if (event === 'approval_request') parentStream?.(event, data);
           },
-          onDelta: () => {},
-          onReasoning: () => {},
+          onDelta: snapshot.text,
+          onReasoning: (text) => {
+            snapshot.live.reasoning += text;
+          },
         });
         lastContent = reply.content || '（子代理没有返回文本）';
         await chatStore.appendAssistantMessage(conversationId, {
@@ -1219,6 +1258,8 @@ export async function createApp(options = {}) {
           },
           anchorUserMessageId: userMessageId,
         });
+        // Persisted: history renders it now, clear the live copy.
+        snapshot.reset();
       } catch (error) {
         const partial =
           typeof error?.partialContent === 'string' && error.partialContent.trim()
@@ -1236,9 +1277,11 @@ export async function createApp(options = {}) {
             anchorUserMessageId: userMessageId,
           })
           .catch(() => {});
+        snapshot.reset();
         error.conversationId = conversationId;
         throw error;
       } finally {
+        if (activeRuns.get(conversationId) === liveRun) activeRuns.delete(conversationId);
         activeGenerations.delete(generationId);
         runContexts.delete(conversationId);
       }
@@ -2529,16 +2572,19 @@ export async function createApp(options = {}) {
           const id = pathname.split('/')[3];
           const run = activeRuns.get(id);
           sendJson(response, 200, {
-            active: Boolean(run?.accepting),
+            active: Boolean(run?.accepting || run?.liveActive),
             generationId: run?.generationId ?? null,
             startedAt: run?.startedAt ?? null,
             queuedAppends: run?.queue.length ?? 0,
-            // Server-side wake turn (browser handover / assist
-            // timeout) has no SSE client: serve its live snapshot
-            // so the chat renders progress while it works.
+            // Server-side run with no SSE client (wake turn, or a
+            // subagent child working in its own conversation):
+            // serve its live snapshot so the chat renders the
+            // workflow while it works (2.9.7).
             ...(run?.browserWake
               ? { browserWake: true, wakeKind: run.wakeKind ?? 'browser', live: run.live ?? null }
-              : {}),
+              : run?.subagent
+                ? { subagent: true, live: run.live ?? null }
+                : {}),
           });
         } else if (/^\/api\/conversations\/[^/]+\/generation\/stop$/.test(pathname)) {
           // The ONLY client-driven cancellation: user pressed 暂停.

@@ -96,7 +96,9 @@ test('BUG-1 回归：只读子代理 file_list 落项目目录，不落宿主根
   const send = await fetch(`${f.url}/api/conversations/parent-conv-1/messages/stream`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ id: 'm-parent-1', text: '派只读', permissionMode: 'full' }),
+    // Child inherits the parent tier exactly (2.9.6): a read-only
+    // child needs a read-only parent; spawn args cannot downgrade.
+    body: JSON.stringify({ id: 'm-parent-1', text: '派只读', permissionMode: 'read-only' }),
   });
   assert.equal(send.status, 201);
   await send.text();

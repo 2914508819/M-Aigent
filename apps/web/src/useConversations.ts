@@ -109,6 +109,19 @@ const appendTimelineText = (
   return [...timeline, { kind: 'text', text }];
 };
 
+/** Parent/child link for a subagent conversation (2.9.7): child
+ * conversations wrap into their parent in the picker/sidebar, the
+ * topbar shows 一级/二级， and a running child's workflow streams
+ * into its own conversation. Source: /api/subagents records. */
+export interface SubagentLink {
+  id: string;
+  label: string;
+  status: string;
+  parentConversationId: string;
+  conversationId: string;
+  projectId: string;
+}
+
 export const OUTBOX_KEY = 'm-aigent.message-outbox.v1';
 
 // Per-conversation session/usage totals for the dsh-style stat pills.
@@ -213,6 +226,7 @@ export function useConversations({
   // status bar, composer and pause button, like a local send.
   const [wakeActive, setWakeActive] = useState<ReadonlySet<string>>(new Set());
   const wakeStreamingIds = useRef(new Set<string>());
+  const [subagentLinks, setSubagentLinks] = useState<SubagentLink[]>([]);
   // Per-conversation usage totals (upstream usage when reported), kept
   // locally for the composer stats line.
   const [usageStats, setUsageStats] = useState<Record<string, UsageStats>>(() => {
@@ -375,25 +389,67 @@ export function useConversations({
   useEffect(() => {
     if (!runtime) return;
     const onVisible = () => {
-      if (document.visibilityState === 'visible')
-        void refresh(runtime, true).catch(() => {});
+      // No visibilityState check: WebView may report hidden while
+      // visible; a refresh on return-to-foreground is always safe.
+      void refresh(runtime, true).catch(() => {});
     };
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
+    window.addEventListener('pageshow', onVisible);
     return () => {
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
+      window.removeEventListener('pageshow', onVisible);
     };
   }, [runtime, refresh]);
   const subagentFinishedSignature = useRef<string | null>(null);
   useEffect(() => {
     if (!runtime) return;
     let alive = true;
+    const timers: ReturnType<typeof setTimeout>[] = [];
     const poll = () =>
       fetch('/api/subagents', { cache: 'no-store' })
         .then((response) => (response.ok ? response.json() : null))
         .then((data) => {
           if (!alive || !data || !Array.isArray(data.subagents)) return;
+          // Parent/child links for picker wrapping + breadcrumb.
+          const links: SubagentLink[] = data.subagents
+            .filter(
+              (item: { conversationId?: unknown; parentConversationId?: unknown }) =>
+                typeof item.conversationId === 'string' &&
+                item.conversationId &&
+                typeof item.parentConversationId === 'string' &&
+                item.parentConversationId,
+            )
+            .map(
+              (item: {
+                id: string;
+                label: string;
+                status: string;
+                parentConversationId: string;
+                conversationId: string;
+                projectId: string;
+              }) => ({
+                id: item.id,
+                label: item.label,
+                status: item.status,
+                parentConversationId: item.parentConversationId,
+                conversationId: item.conversationId,
+                projectId: item.projectId,
+              }),
+            );
+          setSubagentLinks((previous) =>
+            previous.length === links.length &&
+            previous.every(
+              (item, index) =>
+                item.id === links[index].id &&
+                item.status === links[index].status &&
+                item.conversationId === links[index].conversationId &&
+                item.parentConversationId === links[index].parentConversationId,
+            )
+              ? previous
+              : links,
+          );
           const signature = data.subagents
             .filter((item: { status: string }) => item.status !== 'running')
             .map((item: { id: string; status: string }) => `${item.id}:${item.status}`)
@@ -404,98 +460,116 @@ export function useConversations({
           }
           if (signature !== subagentFinishedSignature.current) {
             subagentFinishedSignature.current = signature;
-            // A child finished: its hidden handoff (and the main
-            // agent's wake summary) land server-side; pull them in
-            // without a manual refresh.
+            // A child finished: its hidden handoff note is appended
+            // server-side AFTER the record flips to completed, and
+            // the wake summary lands later still. One immediate
+            // refresh can fetch the conversation before the note
+            // exists — then nothing ever re-syncs and the reply
+            // only appears after killing/re-entering the app
+            // (2.9.7 stuck-display bug). Refresh now and again on
+            // a short ladder so the note (and a fast summary) are
+            // pulled in; the wake poll below covers the rest.
             void refresh(runtime, true).catch(() => {});
+            for (const delay of [1500, 4000])
+              timers.push(
+                setTimeout(() => {
+                  if (alive) void refresh(runtime, true).catch(() => {});
+                }, delay),
+              );
           }
         })
         .catch(() => {});
     void poll();
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void poll();
-    }, 3000);
+    // No visibilityState gate: in the Android WebView it can report
+    // hidden while the user is looking at the chat, which froze
+    // these polls until the app was backgrounded/re-entered.
+    // Background timers are throttled by the browser anyway.
+    const timer = setInterval(() => void poll(), 3000);
     return () => {
       alive = false;
       clearInterval(timer);
+      timers.forEach(clearTimeout);
     };
   }, [runtime, refresh]);
   useEffect(() => {
     if (!runtime || !awaitingBrowserReply) return;
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible')
-        void refresh(runtime, true).catch(() => {});
+      void refresh(runtime, true).catch(() => {});
     }, 3000);
     return () => clearInterval(timer);
   }, [runtime, refresh, awaitingBrowserReply]);
-  // Live output for the wake turn (2.7.19): it runs server-side
-  // with no SSE stream here, so poll its snapshot from the
-  // generation endpoint and render the normal streaming bubble
+  // Live output for server-side runs with no SSE stream here
+  // (2.7.19 wake turn; 2.9.7 running subagent child): poll the
+  // generation snapshot and render the normal streaming bubble
   // (tool steps + text as they happen) instead of showing nothing
   // until the finished reply lands. On settle, refresh history
-  // and drop the snapshot so the reply is not shown twice.
-  const wakeIdsKey = wakeConversationIds.join('|');
+  // and drop the snapshot so the reply is not shown twice — and
+  // drop it even when this effect is being torn down because the
+  // refreshed history already contains the reply (that teardown
+  // used to strand a permanent 正在思考 bubble over the answer).
+  const runningChildIds = subagentLinks
+    .filter((link) => link.status === 'running')
+    .map((link) => link.conversationId);
+  const liveIdsKey = [...new Set([...wakeConversationIds, ...runningChildIds])].join('|');
   useEffect(() => {
-    if (!runtime || !wakeIdsKey) return;
+    if (!runtime || !liveIdsKey) return;
     let stopped = false;
-    const ids = wakeIdsKey.split('|');
+    const ids = liveIdsKey.split('|');
+    const clearLive = (id: string) => {
+      wakeStreamingIds.current.delete(id);
+      setWakeActive((current) => {
+        if (!current.has(id)) return current;
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+      setStreaming((current) => {
+        if (!current[id]) return current;
+        const next = { ...current };
+        delete next[id];
+        return next;
+      });
+    };
     const poll = async () => {
       for (const id of ids) {
         if (stopped) return;
         const status = await generationStatus(id).catch(() => null);
         if (stopped || !status) continue;
-        if (status.active) {
-          const alreadyStreaming = wakeStreamingIds.current.has(id);
+        if (status.active && status.live) {
           wakeStreamingIds.current.add(id);
           setWakeActive((current) =>
             current.has(id) ? current : new Set([...current, id]),
           );
-          if (status.live) {
-            const live = status.live;
-            setStreaming((current) => ({
-              ...current,
-              [id]: {
-                text: live.text ?? '',
-                reasoning: live.reasoning ?? '',
-                toolSteps: live.toolSteps ?? [],
-                approvals: live.approvals ?? [],
-                timeline: live.timeline ?? [],
-                ...(live.toolsFallback ? { toolsFallback: live.toolsFallback } : {}),
-              },
-            }));
-          } else if (!alreadyStreaming) {
-            setStreaming((current) =>
-              current[id] ? current : { ...current, [id]: emptyStreaming() },
-            );
-          }
-        } else if (wakeStreamingIds.current.has(id)) {
+          const live = status.live;
+          setStreaming((current) => ({
+            ...current,
+            [id]: {
+              text: live.text ?? '',
+              reasoning: live.reasoning ?? '',
+              toolSteps: live.toolSteps ?? [],
+              approvals: live.approvals ?? [],
+              timeline: live.timeline ?? [],
+              ...(live.toolsFallback ? { toolsFallback: live.toolsFallback } : {}),
+            },
+          }));
+        } else if (!status.active && wakeStreamingIds.current.has(id)) {
           wakeStreamingIds.current.delete(id);
-          setWakeActive((current) => {
-            if (!current.has(id)) return current;
-            const next = new Set(current);
-            next.delete(id);
-            return next;
-          });
           await refresh(runtime, true).catch(() => {});
-          if (!stopped)
-            setStreaming((current) => {
-              if (!current[id]) return current;
-              const next = { ...current };
-              delete next[id];
-              return next;
-            });
+          clearLive(id);
         }
       }
     };
     void poll();
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void poll();
-    }, 1000);
+    const timer = setInterval(() => void poll(), 1000);
     return () => {
       stopped = true;
       clearInterval(timer);
+      // Leaving the live set means history now carries the reply
+      // (or the child finished): never strand the snapshot.
+      for (const id of ids)
+        if (wakeStreamingIds.current.has(id)) clearLive(id);
     };
-  }, [runtime, refresh, wakeIdsKey]);
+  }, [runtime, refresh, liveIdsKey]);
 
   const ensureProject = useCallback(async (projectId: string) => {
     const records = await loadConversations();
@@ -1643,6 +1717,7 @@ export function useConversations({
     editMessage,
     streaming,
     wakeActive,
+    subagentLinks,
     usageStats,
     stopStreaming,
     decideApproval,

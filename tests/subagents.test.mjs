@@ -53,6 +53,18 @@ async function fixture(t, { gate } = {}) {
               },
             ],
           };
+        if (user.includes('派活慢'))
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [
+              {
+                id: 'c7',
+                name: 'subagent_spawn',
+                arguments: JSON.stringify({ task: '慢任务', label: '慢娃' }),
+              },
+            ],
+          };
         if (user.includes('定时派活'))
           return {
             model: 'fake/m',
@@ -353,4 +365,31 @@ test('子代理：定时任务无人值守派活，子代理审批自动拒绝�
   assert.match(subagents[0].result, /自动拒绝|无人值守/);
   const pending = (await f.getJson('/api/tool-approvals/pending')).approvals;
   assert.equal(pending.length, 0);
+});
+
+test('子代理：运行中子会话 generation 接口带 live 工作流快照（2.9.7）', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const f = await fixture(t, { gate });
+  await f.send('m1', '派活慢');
+  await waitFor(async () => {
+    const { subagents } = await f.getJson('/api/subagents');
+    return subagents[0]?.status === 'running' && subagents[0]?.conversationId;
+  });
+  const { subagents } = await f.getJson('/api/subagents');
+  assert.equal(subagents[0].parentConversationId, ROOT_CONVERSATION_ID);
+  const live = await f.getJson(
+    `/api/conversations/${subagents[0].conversationId}/generation`,
+  );
+  assert.equal(live.active, true);
+  assert.equal(live.subagent, true);
+  assert.ok(live.live && Array.isArray(live.live.toolSteps));
+  release();
+  await waitFor(
+    async () => (await f.getJson('/api/subagents')).subagents[0]?.status === 'completed',
+  );
+  const settled = await f.getJson(
+    `/api/conversations/${subagents[0].conversationId}/generation`,
+  );
+  assert.equal(settled.active, false);
 });

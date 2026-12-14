@@ -46,10 +46,11 @@ import {
   type ServerProject,
   type WorkspaceSnapshot,
 } from './runtime';
-import type { Conversation, Page, Project, StatusTab } from './domain/types';
+import type { Conversation, Page, PermissionMode, Project, StatusTab } from './domain/types';
 import { ChatPage } from './pages/Chat';
 import { LinkOpenDialog } from './link-open';
 import { deriveAiStatus } from './ai-status';
+import { SubagentMonitor } from './subagent-monitor';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
 import { RoutingPage } from './pages/Routing';
@@ -295,25 +296,17 @@ export function App() {
     chats.regenerating.has(activeConversation.id) ||
     // Browser handover wake turn running server-side (2.7.19).
     chats.wakeActive.has(activeConversation.id);
-  const aiStatus = deriveAiStatus(chatSending, chats.streaming[activeConversation.id]);
-  const [aiStatusSince, setAiStatusSince] = useState<{ id: string; at: number } | null>(null);
-  const [aiStatusNow, setAiStatusNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!chatSending) {
-      setAiStatusSince(null);
-      return;
-    }
-    setAiStatusSince((since) =>
-      since?.id === activeConversation.id ? since : { id: activeConversation.id, at: Date.now() },
-    );
-    setAiStatusNow(Date.now());
-    const timer = window.setInterval(() => setAiStatusNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [chatSending, activeConversation.id]);
-  const aiStatusElapsed =
-    chatSending && aiStatusSince?.id === activeConversation.id
-      ? Math.max(0, Math.floor((aiStatusNow - aiStatusSince.at) / 1000))
-      : null;
+  // Permission tier of the active conversation, reported up by the
+  // chat page: under 完全权限 the subbar goes silent (tool name +
+  // risk only) and work runs in the background via subagents. No
+  // turn timer any more (2.9.5) — the right end of the bar is the
+  // subagent monitor ring.
+  const [chatPermissionMode, setChatPermissionMode] = useState<PermissionMode | null>(null);
+  const aiStatus = deriveAiStatus(
+    chatSending,
+    chats.streaming[activeConversation.id],
+    chatPermissionMode,
+  );
   const rootDirectory =
     runtime?.rootDirectory ??
     state.projects.find((project) => project.id === ROOT_PROJECT_ID)!.directory;
@@ -1234,9 +1227,12 @@ export function App() {
               </div>
             </header>
             {/* Secondary chat bar: ONLY what the AI is doing right now
-                (thinking / asking permission / writing a file / running
-                a tool / replying / idle) with concrete detail and turn
-                elapsed time. No message count, no branch button. */}
+                (thinking / asking permission / tool call / replying /
+                idle). Tool calls read 工具：中文名 [风险]; under
+                完全权限 that is all (background silent mode). The
+                right end is the subagent monitor ring — spinning
+                while a subagent works, plain ring when none, click
+                for the subagent conversation items. No timer. */}
             <div
               className="chat-subbar"
               aria-label="AI 当前状态"
@@ -1253,11 +1249,18 @@ export function App() {
                   {aiStatus.detail}
                 </span>
               )}
-              {aiStatusElapsed != null && (
-                <span className="chat-subbar-elapsed">
-                  {Math.floor(aiStatusElapsed / 60)}:{String(aiStatusElapsed % 60).padStart(2, '0')}
-                </span>
-              )}
+              <SubagentMonitor
+                onOpenConversation={(projectId, conversationId) => {
+                  void chats.refresh().then(() => {
+                    update((current) => ({
+                      ...current,
+                      activeProjectId: projectId,
+                      activeConversationId: conversationId,
+                    }));
+                    navigate('chat');
+                  });
+                }}
+              />
             </div>
           </>
         )}
@@ -1351,6 +1354,7 @@ export function App() {
                   reasoningEffort,
                 )
               }
+              onPermissionModeChange={setChatPermissionMode}
               openMigration={() => navigate('settings')}
               openStatus={() => {
                 setStatusTab('devices');

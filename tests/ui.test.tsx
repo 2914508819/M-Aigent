@@ -513,6 +513,11 @@ globalThis.fetch = async (input, options) => {
   if (path.startsWith('/api/tools/logs') && method === 'GET')
     return json({ logs: structuredClone(toolLogsState) });
   if (path === '/api/tool-approvals/pending' && method === 'GET') return json({ approvals: [] });
+  if (path === '/api/subagents' && method === 'GET')
+    return json({
+      subagents: structuredClone(subagentsState),
+      runningCount: subagentsState.filter((entry) => entry.status === 'running').length,
+    });
   const subagentClosePath = path.match(/^\/api\/subagents\/([^/]+)\/close$/);
   if (subagentClosePath && method === 'POST') {
     const item = subagentsState.find((entry) => entry.id === subagentClosePath[1]);
@@ -1519,6 +1524,17 @@ test('顶栏只在对话页：二级栏在对话页，非对话页无顶栏', as
     within(subbar as HTMLElement).queryByRole('button', { name: '分支当前会话', exact: true }),
     null,
   );
+  // Right end of the bar: subagent monitor ring (no timer). Idle =
+  // plain ring; clicking opens the subagent conversation items.
+  const monitor = within(subbar as HTMLElement).getByRole('button', {
+    name: /子代理监视器/,
+  });
+  assert.ok(monitor.querySelector('.subagent-monitor-ring:not(.spinning)'));
+  await user.click(monitor);
+  const monitorDialog = await screen.findByRole('dialog', { name: '子代理对话' });
+  assert.match(monitorDialog.textContent ?? '', /还没有子代理/);
+  await user.click(monitor);
+  assert.equal(screen.queryByRole('dialog', { name: '子代理对话' }), null);
   assert.equal(document.querySelectorAll('header.topbar').length, 1);
   // Other pages open with their own toolbar/sections: no shared
   // topbar and no secondary bar.
@@ -2642,6 +2658,8 @@ test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   // Live steps area + approval card with countdown.
   const card = await screen.findByRole('alertdialog', { name: '工具审批 file_write' });
+  // Non-full tier: the waiting approval pops up like a notification.
+  assert.ok(card.closest('.approval-notifications'), '审批应以通知形式弹出');
   assert.match(card.textContent ?? '', /path=out\.txt/);
   assert.match(card.textContent ?? '', /秒后自动拒绝/);
   assert.ok(screen.getByText('path=README.md', { exact: true }));
@@ -2652,23 +2670,25 @@ test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统
   await waitFor(() =>
     assert.deepEqual(approvalPosts, [{ approvalId: 'ap-1', decision: 'approve' }]),
   );
-  // Settled card collapses to one line: tool name + green 已允许 badge,
-  // arguments hidden until expanded.
-  const approveBadge = await within(card).findByText('已允许', { exact: true });
+  // Settled: popup closes, inline record collapses to one line:
+  // tool name + green 已允许 badge, arguments hidden until expanded.
+  const settledCard = await screen.findByRole('group', { name: '工具审批 file_write' });
+  assert.equal(settledCard.closest('.approval-notifications'), null);
+  const approveBadge = await within(settledCard).findByText('已允许', { exact: true });
   assert.match(approveBadge.className, /badge-green/);
-  assert.equal(within(card).queryByLabelText('工具参数'), null);
-  assert.equal(within(card).queryByText('已允许，正在执行…', { exact: true }), null);
-  const expandApprove = within(card).getByRole('button', {
+  assert.equal(within(settledCard).queryByLabelText('工具参数'), null);
+  assert.equal(within(settledCard).queryByText('已允许，正在执行…', { exact: true }), null);
+  const expandApprove = within(settledCard).getByRole('button', {
     name: '展开权限申请 file_write',
     exact: true,
   });
   assert.equal(expandApprove.getAttribute('aria-expanded'), 'false');
   await user.click(expandApprove);
   assert.equal(expandApprove.getAttribute('aria-expanded'), 'true');
-  assert.ok(within(card).getByLabelText('工具参数'));
-  assert.ok(within(card).getByText('已允许，正在执行…', { exact: true }));
+  assert.ok(within(settledCard).getByLabelText('工具参数'));
+  assert.ok(within(settledCard).getByText('已允许，正在执行…', { exact: true }));
   // Repeat clicks are impossible once settled.
-  assert.equal(within(card).queryByRole('button', { name: /允许执行/ }), null);
+  assert.equal(within(settledCard).queryByRole('button', { name: /允许执行/ }), null);
   await act(async () => finishScriptedStream?.());
   assert.ok(await screen.findByText('已写好文件。', { exact: false }));
   // History steps fold, stats count assistant + tool steps, tool time saved.
@@ -2725,25 +2745,29 @@ test('审批卡拒绝与过期、tools_fallback 小字提示、历史失败步�
   await user.click(historyToggle);
   const deniedRow = document.querySelector('.tool-step-denied');
   assert.ok(deniedRow);
-  assert.match(deniedRow.textContent ?? '', /shell_exec/);
+  assert.match(deniedRow.textContent ?? '', /执行命令/);
   assert.match(deniedRow.textContent ?? '', /已拒绝/);
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '跑个命令');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   assert.ok(await screen.findByText(/已回退为纯聊天回复/));
   const card = await screen.findByRole('alertdialog', { name: '工具审批 shell_exec' });
+  assert.ok(card.closest('.approval-notifications'), '审批应以通知形式弹出');
   assert.match(card.textContent ?? '', /命令不是沙箱/);
   await user.click(within(card).getByRole('button', { name: '拒绝执行 shell_exec', exact: true }));
   await waitFor(() => assert.deepEqual(approvalPosts, [{ approvalId: 'ap-9', decision: 'deny' }]));
-  // Denied card collapses with a red 拒绝 badge replacing the risk badge.
-  const denyBadge = await within(card).findByText('拒绝', { exact: true });
+  // Denied: popup closes, inline record collapses with a red 拒绝
+  // badge replacing the risk badge.
+  const settledCard = await screen.findByRole('group', { name: '工具审批 shell_exec' });
+  assert.equal(settledCard.closest('.approval-notifications'), null);
+  const denyBadge = await within(settledCard).findByText('拒绝', { exact: true });
   assert.match(denyBadge.className, /badge-red/);
-  assert.equal(within(card).queryByText('执行', { exact: true }), null);
-  assert.equal(within(card).queryByLabelText('工具参数'), null);
+  assert.equal(within(settledCard).queryByText('执行', { exact: true }), null);
+  assert.equal(within(settledCard).queryByLabelText('工具参数'), null);
   await user.click(
-    within(card).getByRole('button', { name: '展开权限申请 shell_exec', exact: true }),
+    within(settledCard).getByRole('button', { name: '展开权限申请 shell_exec', exact: true }),
   );
-  assert.ok(within(card).getByLabelText('工具参数'));
-  assert.ok(within(card).getByText('已拒绝，未执行。', { exact: true }));
+  assert.ok(within(settledCard).getByLabelText('工具参数'));
+  assert.ok(within(settledCard).getByText('已拒绝，未执行。', { exact: true }));
   await act(async () => finishScriptedStream?.());
   assert.ok(await screen.findByText('好的，纯聊天回答。', { exact: false }));
 });
@@ -2800,7 +2824,7 @@ test('回车行为：触屏自动回车只换行，发送靠按钮', async () =>
   await waitFor(() => assert.equal(messagePosts.length, 1));
 });
 
-test('流式顺序：权限申请与文本交错渲染，不叠在一起', async () => {
+test('流式顺序：等待审批通知弹出，历史权限申请与文本交错渲染', async () => {
   const expiresAt = new Date(Date.now() + 120_000).toISOString();
   const frame = (event: string, data: any) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   scriptedStream = {
@@ -2885,17 +2909,20 @@ test('流式顺序：权限申请与文本交错渲染，不叠在一起', async
   const secondText = screen.getByText('第二段话。', { exact: true });
   const before = (a: Element, b: Element) =>
     !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
-  assert.ok(before(firstText, card1), 'text1 before approval1');
-  assert.ok(before(card1, secondText), 'approval1 before text2');
-  assert.ok(before(secondText, card2), 'text2 before approval2');
+  // Waiting approvals pop up as notifications over the chat (non-full
+  // tier), stacked in request order; the text flow stays in order.
+  assert.ok(card1.closest('.approval-notifications'), '审批1 应以通知形式弹出');
+  assert.ok(card2.closest('.approval-notifications'), '审批2 应以通知形式弹出');
+  assert.ok(before(card1, card2), 'approval popups stack in order');
+  assert.ok(before(firstText, secondText), 'text flow stays in order');
   await act(async () => finishScriptedStream?.());
   // History keeps the same interleaved order and does not duplicate text.
   const thirdText = await screen.findByText('第三段话。', { exact: false });
   const historyApprovals = document.querySelectorAll('.approval-history');
   assert.equal(historyApprovals.length, 2);
-  assert.match(historyApprovals[0].textContent ?? '', /权限申请 file_write/);
+  assert.match(historyApprovals[0].textContent ?? '', /权限申请 写入文件/);
   assert.match(historyApprovals[0].textContent ?? '', /已允许/);
-  assert.match(historyApprovals[1].textContent ?? '', /权限申请 shell_exec/);
+  assert.match(historyApprovals[1].textContent ?? '', /权限申请 执行命令/);
   assert.match(historyApprovals[1].textContent ?? '', /已允许/);
   assert.ok(historyApprovals[0].querySelector('.badge-green'));
   // History approval line expands to the request summary.

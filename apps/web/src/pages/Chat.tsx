@@ -779,6 +779,7 @@ export function ChatPage({
   branchMessage,
   rollbackMessage,
   editMessage,
+  onPermissionModeChange,
   openMigration,
   openStatus,
   enterBehavior = 'auto',
@@ -833,6 +834,9 @@ export function ChatPage({
     permissionMode?: PermissionMode,
     reasoningEffort?: ReasoningEffort,
   ) => Promise<boolean>;
+  // Reports the effective permission tier up so the secondary bar
+  // can go silent under 完全权限 (tool name + risk only).
+  onPermissionModeChange?: (mode: PermissionMode) => void;
   openMigration: () => void;
   openStatus: () => void;
   enterBehavior?: EnterBehavior;
@@ -1032,6 +1036,40 @@ export function ChatPage({
     void decideToolApproval(approvalId, decision).catch(() => {});
   };
   const permissionMode = permissionChoice ?? permissionDefault ?? 'auto-review';
+  useEffect(() => {
+    onPermissionModeChange?.(permissionMode);
+  }, [permissionMode, onPermissionModeChange]);
+  // Non-full tiers: a waiting approval pops up like a notification
+  // over the chat (2.9.5) instead of sitting inline in the message
+  // flow where it is easy to miss while the main agent keeps
+  // chatting / a subagent works in the background. Settled approvals
+  // stay inline as the record. Under 完全权限 nothing should wait;
+  // if something does (capped subagent), it stays inline as before.
+  const approvalPopupMode = permissionMode !== 'full';
+  const [approvalNow, setApprovalNow] = useState(() => Date.now());
+  const waitingApprovals = [
+    ...(streaming?.approvals ?? [])
+      .filter((approval) => !approval.decision)
+      .map((approval) => ({
+        approval,
+        decide: (approvalId: string, decision: 'approve' | 'deny') =>
+          decideApproval?.(approvalId, decision),
+      })),
+    ...pendingApprovals
+      .filter(
+        (item) => !streaming?.approvals?.some((live) => live.approvalId === item.approvalId),
+      )
+      .map((approval) => ({ approval, decide: decidePendingApproval })),
+  ].filter(({ approval }) => {
+    const expiresAt = Date.parse(approval.expiresAt);
+    // Keep an expired popup briefly so the timeout is seen, then drop.
+    return Number.isNaN(expiresAt) || expiresAt > approvalNow - 5000;
+  });
+  useEffect(() => {
+    if (!waitingApprovals.length) return;
+    const timer = setInterval(() => setApprovalNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [waitingApprovals.length]);
   const choosePermission = (mode: PermissionMode) => {
     setPermissionChoice(mode);
     setPermissionDefault(mode);
@@ -1619,7 +1657,9 @@ export function ChatPage({
             const approval = streaming?.approvals.find(
               (entry) => entry.approvalId === item.approvalId,
             );
-            if (approval)
+            // Waiting approvals pop up as notifications (non-full
+            // tiers); only settled ones stay inline as the record.
+            if (approval && (approval.decision || !approvalPopupMode))
               nodes.push(
                 <ApprovalCard
                   key={approval.approvalId}
@@ -1670,6 +1710,13 @@ export function ChatPage({
 
   return (
     <div className="chat-layout">
+      {approvalPopupMode && waitingApprovals.length > 0 && (
+        <div className="approval-notifications" aria-label="权限申请通知">
+          {waitingApprovals.map(({ approval, decide }) => (
+            <ApprovalCard key={approval.approvalId} approval={approval} onDecide={decide} />
+          ))}
+        </div>
+      )}
       <section className="conversation-panel" aria-label="项目对话" ref={panelRef}>
         <div className="conversation-body has-messages" ref={scrollBody} onScroll={onScrollBody}>
           <div className="messages" aria-live="polite">
@@ -2099,18 +2146,19 @@ export function ChatPage({
                 </div>
               </article>
             )}
-            {pendingApprovals
-              .filter(
-                (item) =>
-                  !streaming?.approvals?.some((live) => live.approvalId === item.approvalId),
-              )
-              .map((item) => (
-                <ApprovalCard
-                  key={item.approvalId}
-                  approval={item}
-                  onDecide={decidePendingApproval}
-                />
-              ))}
+            {!approvalPopupMode &&
+              pendingApprovals
+                .filter(
+                  (item) =>
+                    !streaming?.approvals?.some((live) => live.approvalId === item.approvalId),
+                )
+                .map((item) => (
+                  <ApprovalCard
+                    key={item.approvalId}
+                    approval={item}
+                    onDecide={decidePendingApproval}
+                  />
+                ))}
             <div ref={messageEnd} />
             {/* Real end spacer inside the scroll content: padding on a
                 stretched flex child is eaten by the overflow, an actual

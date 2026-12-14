@@ -8155,3 +8155,168 @@ select {
   color: var(--muted);
   cursor: pointer;
 }
+
+/* Subagent monitor (2.9.5): ring at the right end of the secondary
+ * bar, replacing the turn timer. Plain ring when no subagent runs,
+ * spinning loading ring while one works; click opens the subagent
+ * conversation items under the bar. */
+.subagent-monitor {
+  position: relative;
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+}
+.subagent-monitor-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 4px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.subagent-monitor-button:hover {
+  background: var(--soft);
+}
+.subagent-monitor-ring,
+.subagent-monitor-item-ring {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--line);
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.subagent-monitor-ring.spinning,
+.subagent-monitor-item-ring.spinning {
+  border-color: var(--purple-soft);
+  border-top-color: var(--purple);
+  animation: subagent-monitor-spin 0.9s linear infinite;
+}
+@keyframes subagent-monitor-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.subagent-monitor-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--purple-text);
+  font-weight: 600;
+}
+.subagent-monitor-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(420px, 70vh);
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 0.22);
+  color: var(--text);
+  font-size: 12px;
+}
+.subagent-monitor-title {
+  padding: 4px 8px 8px;
+  font-weight: 600;
+  color: var(--text);
+}
+.subagent-monitor-empty {
+  padding: 4px 8px 8px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.subagent-monitor-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.subagent-monitor-item:hover:not(:disabled) {
+  background: var(--soft);
+}
+.subagent-monitor-item:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+.subagent-monitor-item-ring.status-completed {
+  border-color: var(--green);
+}
+.subagent-monitor-item-ring.status-failed,
+.subagent-monitor-item-ring.status-interrupted {
+  border-color: var(--amber);
+}
+.subagent-monitor-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.subagent-monitor-item-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.subagent-monitor-item-meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* Approval notifications (2.9.5): non-full tiers pop waiting
+ * approvals up like notifications over the chat, sliding down from
+ * under the top bars, instead of burying them in the message flow.
+ * Deciding (or expiry) removes the popup; the settled record stays
+ * inline in the conversation. */
+.approval-notifications {
+  position: fixed;
+  top: calc(env(safe-area-inset-top) + 84px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(480px, calc(100vw - 24px));
+  max-height: calc(100dvh - 120px);
+  overflow-y: auto;
+  pointer-events: none;
+}
+.approval-notifications .approval-card {
+  margin: 0;
+  max-width: none;
+  background: var(--surface);
+  border: 1px solid var(--amber);
+  border-left: 3px solid var(--amber);
+  border-radius: 16px;
+  box-shadow: 0 16px 44px rgb(0 0 0 / 0.28);
+  pointer-events: auto;
+  animation: approval-notification-in 0.28s ease-out;
+}
+@keyframes approval-notification-in {
+  from {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

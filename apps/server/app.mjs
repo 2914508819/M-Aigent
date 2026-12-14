@@ -369,7 +369,7 @@ export async function createApp(options = {}) {
         id: item.id,
         label: item.label,
         status: item.status,
-        note: '子代理已在后台运行，主对话可继续。完成后结果会以交接消息回到本对话；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
+        note: '子代理已在后台运行。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。完成后结果会以交接消息回到本对话，届时再汇总汇报；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
       };
     },
     async list() {

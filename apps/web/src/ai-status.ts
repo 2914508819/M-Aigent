@@ -2,18 +2,24 @@
 // stream state (pending approvals, running tool steps, reasoning/text
 // deltas, outbox), never invented. Priority: waiting on the user
 // (approval) > a tool actually running > thinking / replying > idle.
-// The bar shows ONLY this status (0.2.6.9): label + concrete detail
-// (Chinese tool name + English ID, argument summary, step position).
+// Tool calls surface in this bar (2.9.5, background mode): the detail
+// reads 工具：<中文名> [只读/写入/执行], and under 完全权限 that is
+// ALL it shows — no arguments, no step counts, no English ID, no
+// timer on the right (the subagent monitor ring lives there now).
+// Between tool rounds the most recent tool stays in the detail, so
+// 正在思考 · 工具：网页脚本 [写入] names the last call while the
+// model thinks about its result.
 import type { StreamingState } from './useConversations';
+import type { PermissionMode } from './domain/types';
 import { toolDisplayName } from './tool-names.ts';
 
 export type AiStatusKind = 'idle' | 'thinking' | 'replying' | 'approval' | 'tool';
 
 export interface AiStatus {
   kind: AiStatusKind;
-  /** Short verb phrase, e.g. 思考问题 / 申请权限 / 编写文件. */
+  /** Short verb phrase, e.g. 正在思考 / 申请权限 / 编写文件. */
   label: string;
-  /** Concrete detail: 中文工具名（英文ID）· 参数 · 第 x/y 步. */
+  /** Concrete detail: 工具：中文名 [风险] · 参数 · 第 x/y 步. */
   detail?: string;
 }
 
@@ -64,6 +70,12 @@ const TOOL_VERBS: Record<string, string> = {
   host_location: '读位置',
 };
 
+const RISK_LABEL: Record<string, string> = {
+  read: '只读',
+  write: '写入',
+  execute: '执行',
+};
+
 function toolVerb(name: string): string {
   if (TOOL_VERBS[name]) return TOOL_VERBS[name];
   if (name.startsWith('host.ui.')) return '操作手机界面';
@@ -72,10 +84,10 @@ function toolVerb(name: string): string {
   return '执行工具';
 }
 
-/** 中文名（英文ID）when they differ, else just the name. */
-function toolLabel(name: string): string {
-  const display = toolDisplayName(name);
-  return display === name ? name : `${display}（${name}）`;
+/** 工具：中文名 [风险] — the one-line tool call shown in the bar. */
+function toolCall(name: string, risk?: string): string {
+  const riskLabel = risk ? RISK_LABEL[risk] : undefined;
+  return `工具：${toolDisplayName(name)}${riskLabel ? ` [${riskLabel}]` : ''}`;
 }
 
 function joinDetail(parts: Array<string | undefined | false>): string | undefined {
@@ -83,7 +95,13 @@ function joinDetail(parts: Array<string | undefined | false>): string | undefine
   return kept.length ? kept.join(' · ') : undefined;
 }
 
-export function deriveAiStatus(sending: boolean, streaming: StreamingState | undefined): AiStatus {
+export function deriveAiStatus(
+  sending: boolean,
+  streaming: StreamingState | undefined,
+  permissionMode?: PermissionMode | null,
+): AiStatus {
+  // 完全权限 = background silent mode: tool name + risk only.
+  const silent = permissionMode === 'full';
   const steps = streaming?.toolSteps ?? [];
   const settled = steps.filter((step) =>
     ['succeeded', 'failed', 'denied', 'timeout'].includes(step.status),
@@ -98,60 +116,74 @@ export function deriveAiStatus(sending: boolean, streaming: StreamingState | und
     return {
       kind: 'approval',
       label: '申请权限',
-      detail: joinDetail([
-        pending.subagent ? `子代理「${pending.subagent}」` : undefined,
-        toolLabel(pending.name),
-        pending.approvalPrompt || pending.summary || undefined,
-        stepPosition(pending.callId),
-      ]),
+      detail: silent
+        ? toolCall(pending.name, pending.risk)
+        : joinDetail([
+            pending.subagent ? `子代理「${pending.subagent}」` : undefined,
+            toolCall(pending.name, pending.risk),
+            pending.approvalPrompt || pending.summary || undefined,
+            stepPosition(pending.callId),
+          ]),
     };
   const awaiting = steps.find((step) => step.status === 'awaiting_approval');
   if (awaiting)
     return {
       kind: 'approval',
       label: '申请权限',
-      detail: joinDetail([
-        toolLabel(awaiting.name),
-        awaiting.argumentsSummary || undefined,
-        stepPosition(awaiting.callId),
-      ]),
+      detail: silent
+        ? toolCall(awaiting.name, awaiting.risk)
+        : joinDetail([
+            toolCall(awaiting.name, awaiting.risk),
+            awaiting.argumentsSummary || undefined,
+            stepPosition(awaiting.callId),
+          ]),
     };
   const running = [...steps].reverse().find((step) => step.status === 'running');
   if (running)
     return {
       kind: 'tool',
-      label: toolVerb(running.name),
-      detail: joinDetail([
-        toolLabel(running.name),
-        running.argumentsSummary || undefined,
-        stepPosition(running.callId),
-        settled > 0 ? `已完成 ${settled} 步` : undefined,
-      ]),
+      label: silent ? '正在思考' : toolVerb(running.name),
+      detail: silent
+        ? toolCall(running.name, running.risk)
+        : joinDetail([
+            toolCall(running.name, running.risk),
+            running.argumentsSummary || undefined,
+            stepPosition(running.callId),
+            settled > 0 ? `已完成 ${settled} 步` : undefined,
+          ]),
     };
   if (!sending) return { kind: 'idle', label: '空闲' };
-  // Text already flowing and it is the latest timeline item: replying.
-  // Reasoning deltas (or nothing yet, or between tool rounds): thinking.
+  // Most recent tool call stays named while the model thinks between
+  // rounds (or starts replying), instead of step-count bookkeeping.
+  const lastStep = steps[steps.length - 1];
+  const lastTool = lastStep ? toolCall(lastStep.name, lastStep.risk) : undefined;
   const timeline = streaming?.timeline ?? [];
   const last = timeline[timeline.length - 1];
   if (streaming?.text && last?.kind === 'text')
     return {
       kind: 'replying',
       label: '正在回复',
-      detail: joinDetail([
-        `已输出 ${streaming.text.length} 字`,
-        steps.length ? `工具 ${settled}/${steps.length} 步` : undefined,
-      ]),
+      detail: silent
+        ? lastTool
+        : joinDetail([
+            lastTool,
+            `已输出 ${streaming.text.length} 字`,
+            steps.length ? `工具 ${settled}/${steps.length} 步` : undefined,
+          ]),
     };
   return {
     kind: 'thinking',
-    label: '思考问题',
-    detail: joinDetail([
-      steps.length
-        ? `工具 ${settled}/${steps.length} 步，等待下一轮`
-        : streaming?.reasoning
-          ? '推理中'
-          : '等待模型响应',
-      streaming?.reasoning ? `推理 ${streaming.reasoning.length} 字` : undefined,
-    ]),
+    label: silent ? '正在思考' : '思考问题',
+    detail: silent
+      ? lastTool
+      : joinDetail([
+          lastTool,
+          steps.length
+            ? `工具 ${settled}/${steps.length} 步，等待下一轮`
+            : streaming?.reasoning
+              ? '推理中'
+              : '等待模型响应',
+          streaming?.reasoning ? `推理 ${streaming.reasoning.length} 字` : undefined,
+        ]),
   };
 }

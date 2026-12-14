@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createApp } from '../apps/server/app.mjs';
 import { SubagentManager } from '../apps/server/subagents.mjs';
 import { ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../apps/shared/chat-contract.mjs';
@@ -177,6 +177,11 @@ test('子代理：派活异步不阻塞、独立会话、完成交接回主对�
   assert.notEqual(subagents[0].conversationId, ROOT_CONVERSATION_ID);
   assert.match(subagents[0].result, /甲的结果/);
   assert.ok(subagents[0].durationMs >= 0);
+  // lastActivityAt (2.9.8): present, never before the start, and the
+  // end-of-run persist stamps it at the finish time.
+  assert.ok(subagents[0].lastActivityAt, 'lastActivityAt present after completion');
+  assert.ok(Date.parse(subagents[0].lastActivityAt) >= Date.parse(subagents[0].startedAt));
+  assert.equal(subagents[0].lastActivityAt, subagents[0].endedAt);
   // Child tool table must not contain subagent tools (depth cap 1).
   const childTools = f.seenTools.find((names) => names.length && !names.includes('subagent_spawn'));
   assert.ok(childTools, 'child run seen');
@@ -378,6 +383,8 @@ test('子代理：运行中子会话 generation 接口带 live 工作流快照�
   });
   const { subagents } = await f.getJson('/api/subagents');
   assert.equal(subagents[0].parentConversationId, ROOT_CONVERSATION_ID);
+  assert.ok(subagents[0].lastActivityAt, 'running child carries lastActivityAt');
+  assert.ok(Date.parse(subagents[0].lastActivityAt) >= Date.parse(subagents[0].startedAt));
   const live = await f.getJson(
     `/api/conversations/${subagents[0].conversationId}/generation`,
   );
@@ -392,4 +399,80 @@ test('子代理：运行中子会话 generation 接口带 live 工作流快照�
     `/api/conversations/${subagents[0].conversationId}/generation`,
   );
   assert.equal(settled.active, false);
+});
+
+test('子代理管理器：lastActivityAt 随 spawn/活动回调/追加/结束更新，旧记录兜底（2.9.8）', async (t) => {
+  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-subactivity-'));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  // A record written before 2.9.8 has no lastActivityAt; list/get
+  // must fall back to endedAt so the status page can show activity.
+  const oldStarted = '2026-12-01T00:00:00.000Z';
+  const oldEnded = '2026-12-01T00:02:00.000Z';
+  await writeFile(
+    path.join(temporary, 'subagents.json'),
+    JSON.stringify({
+      subagents: [
+        {
+          id: 'subagent-old',
+          label: '旧娃',
+          task: '旧任务',
+          status: 'completed',
+          parentConversationId: 'p',
+          projectId: ROOT_PROJECT_ID,
+          conversationId: 'child-old',
+          model: null,
+          permissionMode: 'workspace',
+          result: '旧结果',
+          error: null,
+          startedAt: oldStarted,
+          endedAt: oldEnded,
+          runs: 1,
+        },
+      ],
+    }),
+  );
+  const handoffs = [];
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let activity = null;
+  const manager = new SubagentManager({
+    dataDirectory: temporary,
+    getLimit: async () => 3,
+    onHandoff: async (item) => handoffs.push(item),
+    onError: () => {},
+    runner: async (item, { onActivity }) => {
+      activity = onActivity;
+      await gate;
+      return { content: 'done', conversationId: 'child-1' };
+    },
+  });
+  await manager.initialize();
+  assert.equal(manager.get('subagent-old').lastActivityAt, oldEnded);
+  const spawned = await manager.spawn({
+    task: '活动任务',
+    parentConversationId: 'p',
+    projectId: ROOT_PROJECT_ID,
+    permissionMode: 'workspace',
+  });
+  assert.ok(spawned.lastActivityAt, 'spawn stamps lastActivityAt');
+  assert.ok(Date.parse(spawned.lastActivityAt) >= Date.parse(spawned.startedAt));
+  await waitFor(() => activity !== null);
+  const beforeActivity = manager.get(spawned.id).lastActivityAt;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  activity();
+  const afterActivity = manager.get(spawned.id).lastActivityAt;
+  assert.ok(Date.parse(afterActivity) > Date.parse(beforeActivity), 'onActivity advances it');
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const queued = await manager.send(spawned.id, '追加一句');
+  assert.equal(queued.queued, true);
+  assert.ok(
+    Date.parse(queued.lastActivityAt) > Date.parse(afterActivity),
+    'queued send refreshes it',
+  );
+  release();
+  await waitFor(() => handoffs.at(-1)?.status === 'completed');
+  const finished = manager.get(spawned.id);
+  assert.equal(finished.lastActivityAt, finished.endedAt);
+  assert.ok(Date.parse(finished.lastActivityAt) >= Date.parse(finished.startedAt));
+  await manager.closeAll();
 });

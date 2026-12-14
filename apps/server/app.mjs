@@ -1158,7 +1158,7 @@ export async function createApp(options = {}) {
   // The result returns to the main agent as a hidden handoff note
   // (queued mid-generation, or waking it when idle) — never as an
   // assistant message in the chat.
-  const runSubagent = async (item, { signal, messages }) => {
+  const runSubagent = async (item, { signal, messages, onActivity }) => {
     if (typeof modelGateway.chat !== 'function')
       throw new AppError(409, 'MODEL_NOT_CONFIGURED', '尚未配置可用模型，子代理无法运行。');
     let conversationId = item.conversationId;
@@ -1233,15 +1233,23 @@ export async function createApp(options = {}) {
           excludeTools: SUBAGENT_TOOL_NAMES,
           approvalLabel: item.label,
           signal,
+          // Any event / text / reasoning is activity (2.9.8): the
+          // status page shows 上次活动 and flags 安静中 after 2 min
+          // without it. Memory-only refresh, persisted at run end.
           sendEvent: (event, data) => {
+            onActivity?.();
             snapshot.event(event, data);
             // Surface approval cards in the parent stream when it is
             // still live; otherwise the pending-approvals poll in the
             // main conversation picks them up, labelled.
             if (event === 'approval_request') parentStream?.(event, data);
           },
-          onDelta: snapshot.text,
+          onDelta: (text) => {
+            onActivity?.();
+            snapshot.text(text);
+          },
           onReasoning: (text) => {
+            onActivity?.();
             snapshot.live.reasoning += text;
           },
         });

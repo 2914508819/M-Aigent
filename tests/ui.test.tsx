@@ -2317,6 +2317,7 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
 });
 
 test('状态页四页签真实数据：任务日志、授权档位、设备本机与自有桥', async () => {
+  const subagentNow = Date.now();
   subagentsState = [
     {
       id: 'subagent-1',
@@ -2330,9 +2331,29 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
       permissionMode: 'workspace',
       result: null,
       error: null,
-      startedAt: new Date().toISOString(),
+      // Started 5 minutes ago, last activity 3 minutes ago: the card
+      // shows 已运行/上次活动 and the 安静中 badge (2.9.8), not failure.
+      startedAt: new Date(subagentNow - 5 * 60_000).toISOString(),
       endedAt: null,
-      durationMs: 5000,
+      lastActivityAt: new Date(subagentNow - 3 * 60_000).toISOString(),
+      durationMs: 5 * 60_000,
+    },
+    {
+      id: 'subagent-2',
+      label: '收尾娃',
+      task: '已经干完的活',
+      status: 'completed',
+      parentConversationId: 'root-first-chat',
+      projectId: 'root-workspace',
+      conversationId: null,
+      model: 'fake/fake-model-1',
+      permissionMode: 'workspace',
+      result: '干完了',
+      error: null,
+      startedAt: new Date(subagentNow - 10 * 60_000).toISOString(),
+      endedAt: new Date(subagentNow - 8 * 60_000).toISOString(),
+      lastActivityAt: new Date(subagentNow - 8 * 60_000).toISOString(),
+      durationMs: 125_000,
     },
   ];
   const user = await start();
@@ -2343,8 +2364,20 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
   );
   assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
   assert.ok(screen.getByRole('heading', { name: '调研娃', exact: true }));
-  assert.match(document.body.textContent ?? '', /子代理（并发上限 3，深度上限 1）/);
+  // Subagent scheduling (2.9.8): running count/limit in the title,
+  // 运行中/已结束 groups, elapsed + last activity, 安静中 badge,
+  // formatted duration on the finished card, main-conversation entry.
+  assert.match(document.body.textContent ?? '', /子代理（运行中 1\/3，深度上限 1）/);
+  assert.ok(screen.getByRole('heading', { name: '运行中（1）', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '已结束（1）', exact: true }));
+  assert.match(document.body.textContent ?? '', /已运行 5:0\d/);
+  assert.match(document.body.textContent ?? '', /上次活动 3 分钟前/);
+  assert.ok(screen.getByText('安静中', { exact: true }));
+  assert.match(document.body.textContent ?? '', /结束 /);
+  assert.match(document.body.textContent ?? '', /耗时 2:05/);
+  assert.doesNotMatch(document.body.textContent ?? '', /subagent_spawn/);
   assert.ok(screen.getByRole('button', { name: /查看子会话/ }));
+  assert.equal(screen.getAllByRole('button', { name: /查看主会话/ }).length, 2);
   await user.click(screen.getByRole('button', { name: /停止/ }));
   assert.ok(await screen.findByText('已停止', { exact: true }));
   assert.match(document.body.textContent ?? '', /调度器运行中/);

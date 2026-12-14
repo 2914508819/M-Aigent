@@ -58,11 +58,15 @@ export class SubagentManager {
   #initialized = false;
 
   /**
-   * runner(record, { signal, messages }) runs one turn of the child
-   * (messages = task first, then follow-ups from subagent_send) and
-   * resolves { content, conversationId }. onHandoff(record) is called
-   * once per finished run so the app can inject the result into the
-   * parent conversation.
+   * runner(record, { signal, messages, onActivity }) runs one turn of
+   * the child (messages = task first, then follow-ups from
+   * subagent_send) and resolves { content, conversationId }.
+   * onActivity() refreshes lastActivityAt in memory only (the runner
+   * calls it from its event/text/reasoning callbacks, far too often
+   * to persist each time; the value lands on disk with the existing
+   * end-of-run persist). onHandoff(record) is called once per
+   * finished run so the app can inject the result into the parent
+   * conversation.
    */
   constructor({ dataDirectory, runner, getLimit, onHandoff, onError = console.error }) {
     this.#directory = dataDirectory;
@@ -87,6 +91,7 @@ export class SubagentManager {
       if (item.status === 'running') {
         item.status = 'interrupted';
         item.endedAt = item.endedAt ?? new Date().toISOString();
+        item.lastActivityAt = item.lastActivityAt ?? item.endedAt;
         item.error = '服务重启，子代理运行被中断，未自动续跑。';
         changed = true;
       }
@@ -110,9 +115,18 @@ export class SubagentManager {
     const ended = item.endedAt ? Date.parse(item.endedAt) : Date.now();
     return {
       ...item,
+      // Records written before 2.9.8 have no lastActivityAt; fall back
+      // to the end (finished) or start (still running) so the status
+      // page can always show an activity time.
+      lastActivityAt: item.lastActivityAt ?? item.endedAt ?? item.startedAt ?? null,
       durationMs:
         Number.isFinite(started) && Number.isFinite(ended) ? Math.max(0, ended - started) : null,
     };
+  }
+
+  /** Refresh lastActivityAt in memory; persisted at end of run. */
+  #touch(item) {
+    item.lastActivityAt = new Date().toISOString();
   }
 
   list() {
@@ -161,6 +175,7 @@ export class SubagentManager {
       error: null,
       startedAt: now,
       endedAt: null,
+      lastActivityAt: now,
       runs: 0,
     };
     this.#records.push(item);
@@ -179,6 +194,7 @@ export class SubagentManager {
     const live = this.#live.get(id);
     if (live) {
       live.inbox.push(text);
+      this.#touch(item);
       return { ...this.#public(item), queued: true };
     }
     const limit = await this.#getLimit();
@@ -193,6 +209,7 @@ export class SubagentManager {
     item.endedAt = null;
     item.error = null;
     item.startedAt = new Date().toISOString();
+    item.lastActivityAt = item.startedAt;
     await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
     this.#start(item, [text]);
     return { ...this.#public(item), queued: false };
@@ -215,10 +232,13 @@ export class SubagentManager {
       try {
         for (;;) {
           item.runs += 1;
+          this.#touch(item);
           const outcome = await this.#runner(item, {
             signal: controller.signal,
             messages: pending,
+            onActivity: () => this.#touch(item),
           });
+          this.#touch(item);
           if (outcome?.conversationId) item.conversationId = outcome.conversationId;
           item.result = clip(outcome?.content ?? '', 20000) || null;
           if (controller.signal.aborted) throw stopped();
@@ -245,6 +265,7 @@ export class SubagentManager {
         if (error?.conversationId) item.conversationId = error.conversationId;
       } finally {
         item.endedAt = new Date().toISOString();
+        item.lastActivityAt = item.endedAt;
         this.#live.delete(item.id);
         await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
         // Handoff back to the parent conversation (completed, failed or

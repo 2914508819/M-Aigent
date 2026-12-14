@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **2.9.7**（三段式，单一来源 `package.json`；
+当前版本 **2.9.8**（三段式，单一来源 `package.json`；
 旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
 见 [LICENSE](LICENSE)。
 

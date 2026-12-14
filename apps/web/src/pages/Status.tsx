@@ -101,6 +101,9 @@ interface SubagentRecord {
   error: string | null;
   startedAt: string;
   endedAt: string | null;
+  // Absent on records written before 2.9.8; fall back to endedAt /
+  // startedAt when showing 上次活动.
+  lastActivityAt?: string | null;
   durationMs: number | null;
 }
 interface StatusData {
@@ -172,6 +175,28 @@ function formatUptime(seconds: number) {
   if (seconds < 60) return `${seconds} 秒`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
   return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分钟`;
+}
+
+// Subagent scheduling (2.9.8): elapsed as 分:秒 (时:分:秒 past an
+// hour), last activity as x 秒/分钟前. A running child with no
+// activity for over 2 minutes is 安静中 — possibly waiting on a slow
+// model or tool, not declared failed.
+const SUBAGENT_QUIET_MS = 2 * 60_000;
+function formatDurationMs(ms: number | null | undefined) {
+  if (ms == null || !Number.isFinite(ms)) return null;
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const seconds = String(totalSeconds % 60).padStart(2, '0');
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const hours = Math.floor(totalSeconds / 3600);
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${seconds}`
+    : `${minutes}:${seconds}`;
+}
+function formatAgo(fromMs: number, nowMs: number) {
+  const seconds = Math.max(0, Math.floor((nowMs - fromMs) / 1000));
+  if (seconds < 60) return `${seconds} 秒前`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+  return `${Math.floor(seconds / 3600)} 小时前`;
 }
 
 const RUN_STATUS_LABEL: Record<string, string> = {
@@ -358,6 +383,18 @@ export function StatusPage({
   const scheduledTasks = data?.tasks.scheduled ?? [];
   const subagents = data?.tasks.subagents ?? [];
   const scheduledRuns = data?.tasks.scheduledRuns ?? [];
+  const runningSubagents = subagents.filter((item) => item.status === 'running');
+  const finishedSubagents = subagents.filter((item) => item.status !== 'running');
+  // Tick once a second while a child runs so 已运行 / 上次活动 /
+  // 安静中 stay live between the 10-second status polls.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasRunningSubagent = runningSubagents.length > 0;
+  useEffect(() => {
+    if (tab !== 'tasks' || !hasRunningSubagent) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [tab, hasRunningSubagent]);
 
   function openTaskForm(task?: ScheduledTask) {
     setTaskForm(
@@ -437,6 +474,121 @@ export function StatusPage({
     if (ok) setTaskForm(null);
   }
 
+  function renderSubagentCard(item: SubagentRecord) {
+    const running = item.status === 'running';
+    const startedMs = Date.parse(item.startedAt);
+    const endedMs = item.endedAt ? Date.parse(item.endedAt) : Number.NaN;
+    const elapsedMs = running
+      ? Number.isFinite(startedMs)
+        ? Math.max(0, nowMs - startedMs)
+        : item.durationMs
+      : (item.durationMs ??
+        (Number.isFinite(startedMs) && Number.isFinite(endedMs) ? endedMs - startedMs : null));
+    const lastActivityMs = Date.parse(item.lastActivityAt ?? item.endedAt ?? item.startedAt ?? '');
+    const quiet =
+      running && Number.isFinite(lastActivityMs) && nowMs - lastActivityMs >= SUBAGENT_QUIET_MS;
+    const duration = formatDurationMs(elapsedMs);
+    return (
+      <article className="task-card" key={item.id}>
+        <span className="task-symbol purple">
+          <Activity size={21} />
+        </span>
+        <div className="task-content">
+          <div className="task-title">
+            <h3>{item.label}</h3>
+            <Badge
+              tone={
+                item.status === 'running'
+                  ? 'purple'
+                  : item.status === 'completed'
+                    ? 'green'
+                    : item.status === 'failed'
+                      ? 'red'
+                      : 'gray'
+              }
+            >
+              {SUBAGENT_STATUS_LABEL[item.status] ?? item.status}
+            </Badge>
+            {quiet && <Badge tone="gray">安静中</Badge>}
+            <Badge>{PERMISSION_LABEL[item.permissionMode] ?? item.permissionMode}</Badge>
+          </div>
+          {/* Task flow record (2.9.6): the full task and result live
+              here on the status page, not in the conversation. */}
+          <details className="subagent-record">
+            <summary>任务说明</summary>
+            <pre>{item.task}</pre>
+          </details>
+          {item.error && <p>{item.error}</p>}
+          {item.result && item.status !== 'running' && (
+            <details className="subagent-record">
+              <summary>完整结果</summary>
+              <pre>{item.result}</pre>
+            </details>
+          )}
+          <div className="task-meta">
+            <span>开始 {new Date(item.startedAt).toLocaleString()}</span>
+            {running ? (
+              <>
+                {duration && <span>已运行 {duration}</span>}
+                {Number.isFinite(lastActivityMs) && (
+                  <span>上次活动 {formatAgo(lastActivityMs, nowMs)}</span>
+                )}
+              </>
+            ) : (
+              <>
+                {item.endedAt && <span>结束 {new Date(item.endedAt).toLocaleString()}</span>}
+                {duration && <span>耗时 {duration}</span>}
+              </>
+            )}
+            {item.model && <span>{item.model}</span>}
+          </div>
+          <div className="scheduled-actions">
+            {item.conversationId && onOpenConversation && (
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={() =>
+                  onOpenConversation(item.projectId || projectId, item.conversationId!)
+                }
+              >
+                查看子会话
+              </button>
+            )}
+            {item.parentConversationId && onOpenConversation && (
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={() =>
+                  onOpenConversation(item.projectId || projectId, item.parentConversationId)
+                }
+              >
+                查看主会话
+              </button>
+            )}
+            {item.status === 'running' && (
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                disabled={taskBusy}
+                onClick={() =>
+                  void taskRequest(
+                    `/api/subagents/${item.id}/close`,
+                    'POST',
+                    {},
+                    `子代理「${item.label}」正在停止。`,
+                  )
+                }
+              >
+                <Pause size={14} />
+                停止
+              </button>
+            )}
+          </div>
+        </div>
+      </article>
+    );
+  }
+
   const tabs = [
     { id: 'tasks' as const, label: '任务', icon: ListTodo, count: data?.tasks.active.length },
     { id: 'permissions' as const, label: '授权', icon: KeyRound },
@@ -496,96 +648,31 @@ export function StatusPage({
               </div>
 
               <h3 className="status-section-title">
-                子代理（并发上限 {data.tasks.subagentLimit ?? 3}，深度上限 1）
+                子代理（运行中 {runningSubagents.length}/{data.tasks.subagentLimit ?? 3}
+                ，深度上限 1）
               </h3>
               {subagents.length === 0 ? (
                 <p className="subtle-notice">
-                  还没有子代理。在对话里让 AI 派活，它会用 subagent_spawn
-                  在后台并行干活，完成后交接给主代理汇总；任务流记录在这里。
+                  还没有子代理。在对话里让 AI 派活，它会启动子代理在后台并行干活，
+                  完成后交接给主代理汇总；任务流记录在这里。
                 </p>
               ) : (
-                <div className="task-list">
-                  {subagents.slice(0, 20).map((item) => (
-                    <article className="task-card" key={item.id}>
-                      <span className="task-symbol purple">
-                        <Activity size={21} />
-                      </span>
-                      <div className="task-content">
-                        <div className="task-title">
-                          <h3>{item.label}</h3>
-                          <Badge
-                            tone={
-                              item.status === 'running'
-                                ? 'purple'
-                                : item.status === 'completed'
-                                  ? 'green'
-                                  : item.status === 'failed'
-                                    ? 'red'
-                                    : 'gray'
-                            }
-                          >
-                            {SUBAGENT_STATUS_LABEL[item.status] ?? item.status}
-                          </Badge>
-                          <Badge>
-                            {PERMISSION_LABEL[item.permissionMode] ?? item.permissionMode}
-                          </Badge>
-                        </div>
-                        {/* Task flow record (2.9.6): the full task and
-                            result live here on the status page, not in
-                            the conversation output. */}
-                        <details className="subagent-record">
-                          <summary>任务说明</summary>
-                          <pre>{item.task}</pre>
-                        </details>
-                        {item.error && <p>{item.error}</p>}
-                        {item.result && item.status !== 'running' && (
-                          <details className="subagent-record">
-                            <summary>完整结果</summary>
-                            <pre>{item.result}</pre>
-                          </details>
-                        )}
-                        <div className="task-meta">
-                          <span>开始 {new Date(item.startedAt).toLocaleString()}</span>
-                          {item.durationMs != null && (
-                            <span>耗时 {Math.round(item.durationMs / 1000)} 秒</span>
-                          )}
-                          {item.model && <span>{item.model}</span>}
-                        </div>
-                        <div className="scheduled-actions">
-                          {item.conversationId && onOpenConversation && (
-                            <button
-                              type="button"
-                              className="button button-secondary button-small"
-                              onClick={() =>
-                                onOpenConversation(item.projectId, item.conversationId!)
-                              }
-                            >
-                              查看子会话
-                            </button>
-                          )}
-                          {item.status === 'running' && (
-                            <button
-                              type="button"
-                              className="button button-secondary button-small"
-                              disabled={taskBusy}
-                              onClick={() =>
-                                void taskRequest(
-                                  `/api/subagents/${item.id}/close`,
-                                  'POST',
-                                  {},
-                                  `子代理「${item.label}」正在停止。`,
-                                )
-                              }
-                            >
-                              <Pause size={14} />
-                              停止
-                            </button>
-                          )}
-                        </div>
+                <>
+                  {runningSubagents.length > 0 && (
+                    <>
+                      <h4 className="status-section-title">运行中（{runningSubagents.length}）</h4>
+                      <div className="task-list">{runningSubagents.map(renderSubagentCard)}</div>
+                    </>
+                  )}
+                  {finishedSubagents.length > 0 && (
+                    <>
+                      <h4 className="status-section-title">已结束（{finishedSubagents.length}）</h4>
+                      <div className="task-list">
+                        {finishedSubagents.slice(0, 20).map(renderSubagentCard)}
                       </div>
-                    </article>
-                  ))}
-                </div>
+                    </>
+                  )}
+                </>
               )}
 
               <div className="list-toolbar">

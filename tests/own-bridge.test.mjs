@@ -233,6 +233,7 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
     browser_click: ['host.browser.click', 'write', true],
     browser_type: ['host.browser.type', 'write', true],
     browser_screenshot: ['host.browser.screenshot', 'read', false],
+    browser_eval: ['host.browser.eval', 'write', true],
     browser_push: ['host.browser.push', 'write', true],
   };
   for (const [name, [capability, risk, approval]] of Object.entries(browserExpect)) {
@@ -258,6 +259,11 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   assert.equal(browserPush.inputSchema.required, undefined);
   assert.ok(browserPush.inputSchema.properties.url);
   assert.ok(browserPush.inputSchema.properties.message);
+  // browser_eval (2.9.4): expression required, approval-gated
+  // because page-context JS is not a read sandbox.
+  const browserEval = definitions.find((entry) => entry.name === 'browser_eval');
+  assert.deepEqual(browserEval.inputSchema.required, ['expression']);
+  assert.match(browserEval.description, /不是只读沙箱/);
 });
 
 test('内嵌 Android：桥默认已配置，browser_* 工具可下发', async () => {
@@ -313,7 +319,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '2.9.2');
+  assert.equal(status.device.version, '2.9.4');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

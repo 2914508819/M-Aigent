@@ -1350,7 +1350,7 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
     exact: true,
   });
   assert.equal(pickerButton.querySelectorAll('svg').length, 1);
-  // Model picker is the database+gear icon button (DSHA-style), with
+  // Model picker is the database+gear icon button (参考样式), with
   // the lightning effort button and context ring beside it.
   assert.ok(modelPicker.querySelector('.model-db-icon'));
   assert.ok(screen.getByRole('button', { name: /推理等级，当前默认 Auto/ }));
@@ -5204,4 +5204,118 @@ test('网页卡片与外链：默认内建浏览器打开，不弹窗、不导�
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、发送后清除、失败保留', async () => {
+  const { ChatPage } = await import('../apps/web/src/pages/Chat');
+  const { composerDraftKey, loadComposerDraft, saveComposerDraft } =
+    await import('../apps/web/src/composer-draft');
+  // Helper level: uncreated conversation gets its own slot, empty
+  // text leaves no key, and a throwing storage never propagates.
+  saveComposerDraft(null, '未建对话的草稿');
+  assert.equal(loadComposerDraft(null), '未建对话的草稿');
+  assert.equal(loadComposerDraft('some-conversation'), '');
+  saveComposerDraft(null, '');
+  assert.equal(localStorage.getItem(composerDraftKey(null)), null);
+  const realStorage = globalThis.localStorage;
+  (globalThis as any).localStorage = {
+    getItem() {
+      throw new Error('denied');
+    },
+    setItem() {
+      throw new Error('quota');
+    },
+    removeItem() {
+      throw new Error('denied');
+    },
+  };
+  try {
+    assert.equal(loadComposerDraft('x'), '');
+    saveComposerDraft('x', '写不进去也不崩');
+    saveComposerDraft('x', '');
+  } finally {
+    (globalThis as any).localStorage = realStorage;
+  }
+
+  const conversationA: any = {
+    id: 'draft-conv-a',
+    title: '对话甲',
+    storage: 'server',
+    messages: [],
+  };
+  const conversationB: any = {
+    id: 'draft-conv-b',
+    title: '对话乙',
+    storage: 'server',
+    messages: [],
+  };
+  const project: any = {
+    id: ROOT_PROJECT,
+    name: '默认对话',
+    directory: '/root',
+    kind: 'root',
+    color: 'purple',
+    favorite: false,
+    conversations: [conversationA, conversationB],
+  };
+  let sendResult = true;
+  const sent: string[] = [];
+  const base = {
+    project,
+    notify: () => {},
+    hints: true,
+    connected: true,
+    chatReady: true,
+    sending: false,
+    stopStreaming: () => {},
+    sendMessage: async (_project: any, _conversation: any, text: string) => {
+      sent.push(text);
+      return sendResult;
+    },
+    retryMessage: () => {},
+    openMigration: () => {},
+    openStatus: () => {},
+  };
+  const user = userEvent.setup({ document: dom.window.document });
+  let view: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(<ChatPage {...base} conversation={conversationA} />);
+  });
+  const textbox = () => screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  await user.type(textbox(), '甲的草稿');
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的草稿');
+  // Switch to B: empty, its own draft; A untouched.
+  await act(async () => {
+    view!.rerender(<ChatPage {...base} conversation={conversationB} />);
+  });
+  assert.equal(textbox().value, '');
+  await user.type(textbox(), '乙的草稿');
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-b')), '乙的草稿');
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的草稿');
+  // Back to A: restored. Clearing the box removes the key.
+  await act(async () => {
+    view!.rerender(<ChatPage {...base} conversation={conversationA} />);
+  });
+  assert.equal(textbox().value, '甲的草稿');
+  await user.clear(textbox());
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), null);
+  await user.type(textbox(), '甲的新草稿');
+  // Leave the page entirely and come back (fresh mount): restored.
+  cleanup();
+  await act(async () => {
+    view = render(<ChatPage {...base} conversation={conversationA} />);
+  });
+  assert.equal(textbox().value, '甲的新草稿');
+  // Failed send keeps the draft; successful send clears it (and only
+  // this conversation's).
+  sendResult = false;
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.deepEqual(sent, ['甲的新草稿']));
+  assert.equal(textbox().value, '甲的新草稿');
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的新草稿');
+  sendResult = true;
+  await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
+  await waitFor(() => assert.equal(textbox().value, ''));
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), null);
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-b')), '乙的草稿');
 });

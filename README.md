@@ -7,7 +7,7 @@ Node.js / TypeScript 后端 + React 前端，内嵌
 主体可驻留手机侧（Android APK 内嵌 Node 拉起服务），也可跑在
 桌面 / 服务器上，浏览器访问。
 
-当前版本 **2.9.2**（三段式，单一来源 `package.json`；
+当前版本 **2.9.4**（三段式，单一来源 `package.json`；
 旧四段式 0.2.7.0 起去掉前置 0 改三段）。许可证 Apache-2.0，
 见 [LICENSE](LICENSE)。
 
@@ -101,7 +101,7 @@ Android 宿主（android/，Kotlin，APK 约 1.3MB）
 | 记忆 | `memory_read` `memory_search` `memory_append` `memory_write` |
 | 子代理 | `subagent_spawn` `subagent_list` `subagent_send` `subagent_close` |
 | 自有桥（手机宿主） | `host_device` `host_apps` `host_launch` `host_notify` `host_clipboard_read/write` `host_ui_dump` `host_screenshot` `host_click` `host_swipe` `host_type` `host_key`（`host_ask` / `host_location` 待接入） |
-| 内建浏览器（手机宿主） | `browser_open` `browser_read` `browser_click` `browser_type` `browser_screenshot` `browser_push` |
+| 内建浏览器（手机宿主） | `browser_open` `browser_read` `browser_click` `browser_type` `browser_screenshot` `browser_eval` `browser_push` |
 | 扩展 | 官方 SDK MCP 客户端、Skill 加载 |
 
 计算工具说明：`http_*` 等价 curl（拒绝本机/内网地址防 SSRF）；
@@ -215,7 +215,7 @@ npm start
 大改 +0.1，推送前先叠版本号（旧四段式 0.2.7.0 起改为
 2.7.0，历史记录里的旧版本号不回改）。单一来源 `package.json`
 的 `version`，关于页、健康检查、APK 版本跟随；Android
-`versionCode` = major×100 + minor×10 + patch（2.9.2 → 292）。
+`versionCode` = major×100 + minor×10 + patch（2.9.4 → 294）。
 运行组件（Node/Magpie）版本独立，不随应用版本走。
 git 安装在设置页一键更新；APK 端点拉取构建。
 内嵌 Magpie 升级：更新 `scripts/magpie-source-lock.json` 后

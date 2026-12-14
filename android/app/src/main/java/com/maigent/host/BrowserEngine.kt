@@ -292,6 +292,7 @@ object BrowserEngine {
                     "host.browser.read" -> read(context, args)
                     "host.browser.click" -> click(context, args)
                     "host.browser.type" -> type(context, args)
+                    "host.browser.eval" -> evalExpression(context, args)
                     "host.browser.screenshot" -> screenshot(context)
                     "host.browser.push" -> push(context, args)
                     "host.browser.external" -> external(context, args)
@@ -373,7 +374,20 @@ object BrowserEngine {
         fun elapsed() = System.currentTimeMillis() - start
         fun started() = navSeq != beforeSeq || currentUrl != beforeUrl
         while (!started()) {
-            if (elapsed() >= graceMs) return false
+            if (elapsed() >= graceMs) {
+                // navigated=false while loading=true read as three
+                // conflicting signals (2.9.4): the page was usually
+                // still loading from BEFORE the action. Wait that
+                // load out (bounded) and re-check, so a false
+                // return normally pairs with loading=false; if it
+                // is still loading at the bound the caller words
+                // it as 未检测到跳转、页面仍在加载.
+                while (!started() && loading && elapsed() < totalMs) {
+                    Thread.sleep(100)
+                }
+                if (!started()) return false
+                break
+            }
             Thread.sleep(100)
         }
         while (elapsed() < totalMs) {
@@ -559,6 +573,9 @@ object BrowserEngine {
                         "先 browser_read 核对，不要重复点击"
                 navigated ->
                     "$clicked，已跳转到《$currentTitle》（$currentUrl）"
+                loading ->
+                    "$clicked，未检测到跳转，页面仍在加载（$currentUrl），" +
+                        "先 browser_read 核对，不要重复点击"
                 else ->
                     "$clicked，未发生导航，当前页面 $currentUrl"
             },
@@ -627,6 +644,9 @@ object BrowserEngine {
                         "先 browser_read 核对，不要重复提交"
                 submit && navigated ->
                     "已输入文本并提交，已跳转到《$currentTitle》（$currentUrl）"
+                submit && loading ->
+                    "已输入文本并提交，未检测到跳转，页面仍在加载（$currentUrl），" +
+                        "先 browser_read 核对，不要重复提交"
                 submit ->
                     "已输入文本并提交，但未发生导航，当前页面 $currentUrl" +
                         "（可能需要再点提交按钮，或用 browser_open 直接打开目标网址）"
@@ -636,6 +656,71 @@ object BrowserEngine {
                 .put("loading", loading).put("navigated", navigated)
                 .put("submitted", submit && parsed.optBoolean("submitted")),
         )
+    }
+
+    /**
+     * browser_eval (2.9.4): run a JS expression in the current page
+     * and return its JSON value. Promise results are awaited via a
+     * page-side slot polled for up to 10s. This runs in page
+     * context — it can mutate the page and fire requests, so the
+     * tool is approval-gated write risk, not a read sandbox.
+     * Output is truncated so a huge DOM dump cannot flood context.
+     */
+    private fun evalExpression(context: Context, args: JSONObject): JSONObject {
+        requirePage()?.let { return it }
+        val expression = args.optString("expression")
+        if (expression.isBlank())
+            return fail("INVALID_ARGUMENT", "browser_eval 需要 expression。")
+        if (expression.length > 8_000)
+            return fail("INVALID_ARGUMENT", "browser_eval expression 最长 8000 字。")
+        val script = """
+            (function () {
+              window.__maigentEval = { done: false };
+              try {
+                var r = (${expression});
+                Promise.resolve(r).then(function (v) {
+                  var s;
+                  try { s = JSON.stringify(v === undefined ? null : v); }
+                  catch (e) { s = JSON.stringify(String(v)); }
+                  window.__maigentEval = { done: true, value: s };
+                }).catch(function (e) {
+                  window.__maigentEval = { done: true,
+                    error: String((e && e.message) || e) };
+                });
+              } catch (e) {
+                window.__maigentEval = { done: true,
+                  error: String((e && e.message) || e) };
+              }
+              return 'started';
+            })()
+        """.trimIndent()
+        eval(context, script) ?: return fail(
+            "EVAL_FAILED", "脚本执行失败（页面可能已变化，先 browser_read 重新观察）。")
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            val raw = eval(
+                context,
+                "JSON.stringify(window.__maigentEval || null)",
+                timeoutMs = 3_000,
+            ) as? String
+            val slot = try { JSONObject(raw ?: "{}") } catch (_: Exception) { JSONObject() }
+            if (slot.optBoolean("done")) {
+                val error = slot.optString("error")
+                if (error.isNotEmpty())
+                    return fail("EVAL_FAILED", "脚本报错：$error")
+                var value = slot.optString("value", "null")
+                val truncated = value.length > 20_000
+                if (truncated) value = value.substring(0, 20_000)
+                return ok(
+                    "脚本结果：$value" + if (truncated) "（已截断）" else "",
+                    JSONObject().put("url", currentUrl).put("title", currentTitle)
+                        .put("loading", loading).put("result", value)
+                        .put("truncated", truncated),
+                )
+            }
+            Thread.sleep(200)
+        }
+        return fail("EVAL_TIMEOUT", "脚本 10 秒内没有返回结果（Promise 未完成或页面卡住）。")
     }
 
     /**

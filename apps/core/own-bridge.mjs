@@ -202,6 +202,14 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 30_000,
   },
   {
+    capability: 'host.browser.eval',
+    tool: 'browser_eval',
+    risk: 'write',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 20_000,
+  },
+  {
     capability: 'host.browser.push',
     tool: 'browser_push',
     risk: 'write',
@@ -721,6 +729,20 @@ const TOOL_SPECS = [
     description:
       '截内建浏览器当前页（自有桥，value.image 为 JPEG base64），看版式/验证码/图片内容时用。',
     inputSchema: noArgs,
+  },
+  {
+    tool: 'browser_eval',
+    description:
+      '在内建浏览器当前页执行一段 JS 表达式并返回 JSON 结果（自有桥）：查 location.href、表单结构、元素坐标/属性等 browser_read 看不到的细节时用，' +
+      '例如 expression="location.href" 或 "[...document.forms].map(f=>({action:f.action,method:f.method}))"，支持返回 Promise（最长等 10 秒），结果截断 20000 字。' +
+      '脚本在页面上下文里跑、能改页面也能发请求，不是只读沙箱，所以要审批；只写排查/读取用途的表达式，不要用它绕过 browser_click/browser_type 的导航校验。',
+    approvalPrompt: '在内建浏览器当前页执行 JS',
+    inputSchema: {
+      type: 'object',
+      properties: { expression: str(8000) },
+      required: ['expression'],
+      additionalProperties: false,
+    },
   },
   {
     tool: 'browser_push',

@@ -88,6 +88,7 @@ import {
   stripMessageBreaks,
 } from '../message-bubbles';
 import { toolDisplayName } from '../tool-names';
+import { loadComposerDraft, saveComposerDraft } from '../composer-draft';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
@@ -98,7 +99,7 @@ const FilePreviewCard = lazy(() =>
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 export const REASONING_EFFORT_KEY = 'm-aigent.reasoning-effort';
 
-// Thinking levels (DSHA-style lightning): colour carries the level.
+// Thinking levels (参考样式 lightning): colour carries the level.
 // auto sends no parameter (upstream default); the rest map server-side
 // to reasoning_effort / reasoning.effort (max -> xhigh, off -> none).
 export const EFFORT_OPTIONS: Array<{
@@ -836,7 +837,43 @@ export function ChatPage({
   openStatus: () => void;
   enterBehavior?: EnterBehavior;
 }) {
-  const [draft, setDraft] = useState('');
+  // Draft text persists per conversation (localStorage): switching
+  // conversations/pages or reloading restores each conversation's own
+  // unfinished text. Writes happen synchronously in setDraft, keyed by
+  // the conversation the visible draft belongs to (draftOwner), never
+  // in an effect — an effect would briefly see the previous
+  // conversation's text under the new conversation's id and cross-save
+  // it. Clearing stays at the existing call sites, so a draft is only
+  // dropped once the server has the message (send/append), and a
+  // failed send/edit keeps or restores it exactly as before.
+  const [draft, setDraftState] = useState(() => loadComposerDraft(conversation.id));
+  const draftOwner = useRef(conversation.id);
+  const draftRef = useRef(draft);
+  const setDraft = (text: string) => {
+    draftRef.current = text;
+    setDraftState(text);
+    saveComposerDraft(draftOwner.current, text);
+  };
+  // Async send/append/edit completions land after the user may have
+  // switched conversations or typed something new. Only the exact
+  // text that was sent is cleared, and only from its own
+  // conversation; newer typing (here or stored) is never wiped.
+  const clearSentDraft = (conversationId: string, sentText: string) => {
+    if (draftOwner.current === conversationId) {
+      if (draftRef.current === sentText) setDraft('');
+    } else if (loadComposerDraft(conversationId) === sentText) {
+      saveComposerDraft(conversationId, '');
+    }
+  };
+  // Failed edit-send puts the edited text back, unless the user has
+  // already started a different draft in the meantime.
+  const restoreDraft = (conversationId: string, text: string) => {
+    if (draftOwner.current === conversationId) {
+      if (!draftRef.current) setDraft(text);
+    } else if (!loadComposerDraft(conversationId)) {
+      saveComposerDraft(conversationId, text);
+    }
+  };
   const [appendedNotes, setAppendedNotes] = useState<string[]>([]);
   useEffect(() => {
     if (!sending) setAppendedNotes([]);
@@ -1181,7 +1218,11 @@ export function ChatPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    setDraft('');
+    // Conversation switch: show that conversation's own saved draft
+    // (the previous one is already persisted under its own key).
+    draftOwner.current = conversation.id;
+    draftRef.current = loadComposerDraft(conversation.id);
+    setDraftState(draftRef.current);
     setAttachments([]);
     setOpenStat(null);
     pinnedToBottom.current = true;
@@ -1283,6 +1324,7 @@ export function ChatPage({
     if (sending && appendMessage && !editingMessageId) {
       if (sendLock.current || !writable || (!draft.trim() && attachments.length === 0)) return;
       sendLock.current = true;
+      const appendDraft = draft;
       const appendText = draft.trim();
       const appendFiles = attachments;
       try {
@@ -1306,15 +1348,19 @@ export function ChatPage({
             reasoningEffort,
           );
           if (sent) {
-            setDraft('');
+            clearSentDraft(conversation.id, appendDraft);
+            if (draftOwner.current === conversation.id) {
+              setAttachments([]);
+              textarea.current?.focus();
+            }
+          }
+        } else if (ok) {
+          clearSentDraft(conversation.id, appendDraft);
+          if (draftOwner.current === conversation.id) {
+            setAppendedNotes((notes) => [...notes, appendText || '附件']);
             setAttachments([]);
             textarea.current?.focus();
           }
-        } else if (ok) {
-          setAppendedNotes((notes) => [...notes, appendText || '附件']);
-          setDraft('');
-          setAttachments([]);
-          textarea.current?.focus();
         }
       } finally {
         sendLock.current = false;
@@ -1345,26 +1391,31 @@ export function ChatPage({
           reasoningEffort,
         );
         if (ok) {
-          textarea.current?.focus();
+          if (draftOwner.current === conversation.id) textarea.current?.focus();
         } else {
-          setEditingMessageId(editingId);
-          setDraft(editingDraft);
-          setAttachments(editingFiles);
+          restoreDraft(conversation.id, editingDraft);
+          if (draftOwner.current === conversation.id) {
+            setEditingMessageId(editingId);
+            setAttachments(editingFiles);
+          }
         }
       } finally {
         sendLock.current = false;
       }
       return;
     }
+    const sentDraft = draft;
     if (
       await deliver(
         draft,
         attachments.map((item) => item.ref),
       )
     ) {
-      setDraft('');
-      setAttachments([]);
-      textarea.current?.focus();
+      clearSentDraft(conversation.id, sentDraft);
+      if (draftOwner.current === conversation.id) {
+        setAttachments([]);
+        textarea.current?.focus();
+      }
     }
   }
   const messageMenuEnabled = (message: ChatMessage) =>

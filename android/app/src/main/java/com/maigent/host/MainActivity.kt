@@ -771,10 +771,16 @@ class MainActivity : Activity() {
                     else -> "获取中…"
                 },
             )
-            if (pulled != null &&
-                compareVersions(Components.APP_VERSION, pulled) != 0
-            ) {
-                append("\nAPK版本：${Components.APP_VERSION}（源码待拉取更新）")
+            if (pulled != null) {
+                // Direction matters (2.9.4): APK newer than source
+                // means pull source; APK older means the APK itself
+                // is stale — saying 源码待拉取 then was backwards.
+                val apkVsSource = compareVersions(Components.APP_VERSION, pulled)
+                if (apkVsSource > 0) {
+                    append("\nAPK版本：${Components.APP_VERSION}（源码待拉取更新）")
+                } else if (apkVsSource < 0) {
+                    append("\nAPK版本：${Components.APP_VERSION}（较源码旧，建议覆盖安装新版 APK）")
+                }
             }
         }
         pullButton.isEnabled = !pulling && !downloading && !busy
@@ -1498,6 +1504,22 @@ class MainActivity : Activity() {
             permCard, "应用详情", "系统应用信息与全部权限",
             granted = { true },
             actionLabel = "打开",
+            action = {
+                openSettings(Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ))
+            },
+        )
+        permissionRow(
+            permCard, "应用列表",
+            "列出/启动本机应用（host.app.list）所需的包可见性权限，安装时授予",
+            granted = {
+                checkSelfPermission(
+                    android.Manifest.permission.QUERY_ALL_PACKAGES) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
+            actionLabel = "查看",
             action = {
                 openSettings(Intent(
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

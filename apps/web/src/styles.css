@@ -7457,7 +7457,7 @@ select {
   margin-top: 12px;
 }
 
-/* Composer model / effort / context cluster (DSHA-style, 0.2.6.5):
+/* Composer model / effort / context cluster (参考样式, 0.2.6.5):
    database+gear model picker, coloured lightning thinking level,
    context ring. Popovers open upward, right-aligned, no layout push. */
 .composer-actions {

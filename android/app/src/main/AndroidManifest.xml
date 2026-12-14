@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.maigent.host"
-    android:versionCode="292"
-    android:versionName="2.9.2">
+    android:versionCode="294"
+    android:versionName="2.9.4">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -10,6 +10,19 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- host.app.list / host.app.launch: Android 11+ package
+         visibility otherwise filters the app list to ourselves.
+         QUERY_ALL_PACKAGES is install-time (no runtime dialog);
+         the 设置 page shows its state. <queries> is the narrower
+         fallback for launchable apps if the permission is ever
+         dropped. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
     <application
         android:label="M·Aigent"
         android:icon="@mipmap/ic_launcher"

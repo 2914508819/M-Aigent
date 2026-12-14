@@ -41,6 +41,7 @@ import {
 } from './conversation-runtime';
 import { decideToolApproval as decideToolApprovalRequest } from './tools-runtime';
 import { StreamSmoother } from './stream-smoother';
+import { clearComposerDraft } from './composer-draft';
 
 // Live tool-loop state for one streaming reply: steps as they run,
 // approval cards awaiting a decision, and the pure-chat fallback note.
@@ -621,6 +622,7 @@ export function useConversations({
   const deleteChat = useCallback(
     async (conversationId: string) => {
       const result = await deleteConversationRequest(conversationId);
+      clearComposerDraft(conversationId);
       // Drop any pending outbox entries for the deleted conversation so
       // they cannot resurrect it on the next merge.
       const remaining = outboxRef.current.filter((item) => item.conversationId !== conversationId);

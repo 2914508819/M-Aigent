@@ -42,7 +42,6 @@ import {
   ChevronUp,
   Smartphone,
   ShieldAlert,
-  Settings,
   Sparkles,
   Wrench,
   Zap,
@@ -109,13 +108,17 @@ export const EFFORT_OPTIONS: Array<{
   color: string;
   filled: boolean;
 }> = [
-  { id: 'auto', label: '默认', en: 'Auto', color: '#22c55e', filled: true },
-  { id: 'off', label: '关', en: 'Off', color: '#ef4444', filled: true },
-  { id: 'low', label: '低', en: 'Low', color: 'currentColor', filled: false },
+  { id: 'auto', label: '自动', en: 'Auto', color: '#22c55e', filled: true },
+  { id: 'off', label: '关闭', en: 'Off', color: '#ef4444', filled: true },
+  { id: 'low', label: '轻度', en: 'Low', color: '#38bdf8', filled: true },
   { id: 'medium', label: '中', en: 'Medium', color: '#3b82f6', filled: true },
-  { id: 'high', label: '高', en: 'High', color: '#eab308', filled: true },
+  { id: 'high', label: '高', en: 'High', color: '#8b5cf6', filled: true },
   { id: 'max', label: '极高', en: 'Max', color: '#d946ef', filled: true },
 ];
+
+// Slider stops (video style, 2.9.9): off -> max left to right; auto is
+// the zap toggle beside the label, moving the slider leaves auto.
+export const EFFORT_STOPS = EFFORT_OPTIONS.filter((option) => option.id !== 'auto');
 
 function messageTime(message: ChatMessage) {
   if (!message.createdAt) return '';
@@ -913,12 +916,14 @@ export function ChatPage({
   const chooseEffort = (id: ReasoningEffort) => {
     setReasoningEffort(id);
     localStorage.setItem(REASONING_EFFORT_KEY, id);
-    setComposerMenu(null);
   };
-  // One composer popover at a time: model / effort / context ring.
-  const [composerMenu, setComposerMenu] = useState<'model' | 'effort' | 'context' | null>(null);
+  // One composer popover at a time: merged model+effort card / context
+  // ring. Inside the card, modelList swaps the slider for the list.
+  const [composerMenu, setComposerMenu] = useState<'model' | 'context' | null>(null);
+  const [modelListOpen, setModelListOpen] = useState(false);
   useEffect(() => {
     setComposerMenu(null);
+    setModelListOpen(false);
   }, [conversation.id]);
   useEffect(() => {
     if (!composerMenu) return;
@@ -1619,6 +1624,17 @@ export function ChatPage({
       : null;
   const effortOption =
     EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ?? EFFORT_OPTIONS[0];
+  const selectedModelName =
+    models?.find((model) => model.id === selectedModel)?.name || selectedModel || '未选择模型';
+  // Auto has no stop of its own: park the knob at 轻度, dimmed by the
+  // auto toggle state; dragging picks that stop and leaves auto.
+  const effortStopIndex =
+    reasoningEffort === 'auto'
+      ? 1
+      : Math.max(
+          0,
+          EFFORT_STOPS.findIndex((option) => option.id === reasoningEffort),
+        );
 
   // Streaming reply body (reasoning fold + interleaved timeline),
   // shared by the bottom streaming article for a fresh send and by
@@ -2506,122 +2522,148 @@ export function ChatPage({
                 <span className="composer-menu-wrap">
                   {composerMenu === 'model' && (
                     <span
-                      className="composer-menu composer-menu-model"
-                      role="menu"
-                      aria-label="选择模型"
+                      className="composer-menu composer-menu-model-card"
+                      role="dialog"
+                      aria-label="模型与推理等级"
                     >
-                      <span className="composer-menu-head">
-                        <span>模型</span>
-                        <small>{selectedModel || '未选择'}</small>
-                      </span>
-                      {models === null ? (
-                        <span className="composer-menu-note">读取模型中…</span>
-                      ) : models.length === 0 ? (
-                        <span className="composer-menu-note">
-                          {modelError ? '模型列表不可用' : '尚无可用模型'}
-                          <a href="/magpie/" target="_blank" rel="noreferrer">
-                            去 Magpie 添加供应商
-                          </a>
-                        </span>
+                      {modelListOpen ? (
+                        <>
+                          <span className="composer-menu-head">
+                            <button
+                              type="button"
+                              className="model-card-back"
+                              aria-label="返回推理等级"
+                              onClick={() => setModelListOpen(false)}
+                            >
+                              <ChevronLeft size={16} aria-hidden="true" />
+                              模型
+                            </button>
+                            <small>{selectedModel || '未选择'}</small>
+                          </span>
+                          {models === null ? (
+                            <span className="composer-menu-note">读取模型中…</span>
+                          ) : models.length === 0 ? (
+                            <span className="composer-menu-note">
+                              {modelError ? '模型列表不可用' : '尚无可用模型'}
+                              <a href="/magpie/" target="_blank" rel="noreferrer">
+                                去 Magpie 添加供应商
+                              </a>
+                            </span>
+                          ) : (
+                            models.map((model) => (
+                              <button
+                                type="button"
+                                key={model.id}
+                                role="menuitemradio"
+                                aria-checked={selectedModel === model.id}
+                                className={`composer-menu-item${selectedModel === model.id ? ' selected' : ''}`}
+                                onClick={() => {
+                                  chooseModel(model.id);
+                                  setModelListOpen(false);
+                                }}
+                              >
+                                <span className="composer-menu-item-main">
+                                  <span className="composer-menu-item-name">
+                                    {model.name || model.id}
+                                  </span>
+                                  <small>
+                                    {model.id}
+                                    {model.contextWindow
+                                      ? ` · ${formatCompactTokens(model.contextWindow)} 上下文`
+                                      : ''}
+                                  </small>
+                                </span>
+                                {selectedModel === model.id && (
+                                  <Check size={17} aria-hidden="true" />
+                                )}
+                              </button>
+                            ))
+                          )}
+                        </>
                       ) : (
-                        models.map((model) => (
+                        <>
+                          <span className="model-card-top">
+                            <button
+                              type="button"
+                              className={`model-card-auto${reasoningEffort === 'auto' ? ' selected' : ''}`}
+                              aria-pressed={reasoningEffort === 'auto'}
+                              aria-label="推理等级自动"
+                              title="自动（上游默认）"
+                              onClick={() => chooseEffort('auto')}
+                            >
+                              <Zap size={15} aria-hidden="true" />
+                            </button>
+                            <span
+                              className="model-card-effort"
+                              style={{ color: effortOption.color }}
+                            >
+                              {effortOption.label}
+                            </span>
+                            <span className="model-card-top-spacer" aria-hidden="true" />
+                          </span>
                           <button
                             type="button"
-                            key={model.id}
-                            role="menuitemradio"
-                            aria-checked={selectedModel === model.id}
-                            className={`composer-menu-item${selectedModel === model.id ? ' selected' : ''}`}
-                            onClick={() => {
-                              chooseModel(model.id);
-                              setComposerMenu(null);
-                            }}
+                            className="model-card-model"
+                            aria-label={`切换模型，当前${selectedModel || '未选择'}`}
+                            onClick={() => setModelListOpen(true)}
                           >
-                            <span className="composer-menu-item-main">
-                              <span className="composer-menu-item-name">
-                                {model.name || model.id}
-                              </span>
-                              <small>
-                                {model.id}
-                                {model.contextWindow
-                                  ? ` · ${formatCompactTokens(model.contextWindow)} 上下文`
-                                  : ''}
-                              </small>
-                            </span>
-                            {selectedModel === model.id && <Check size={17} aria-hidden="true" />}
+                            <span>{selectedModelName}</span>
+                            <ChevronRight size={14} aria-hidden="true" />
                           </button>
-                        ))
+                          <span className="effort-slider-wrap">
+                            <span className="effort-slider-dots" aria-hidden="true">
+                              {EFFORT_STOPS.map((option) => (
+                                <i key={option.id} />
+                              ))}
+                            </span>
+                            <input
+                              type="range"
+                              className="effort-slider"
+                              min={0}
+                              max={EFFORT_STOPS.length - 1}
+                              step={1}
+                              value={effortStopIndex}
+                              aria-label={`推理等级，当前${effortOption.label}`}
+                              style={
+                                {
+                                  '--effort-fill': `${(effortStopIndex / (EFFORT_STOPS.length - 1)) * 100}%`,
+                                } as React.CSSProperties
+                              }
+                              onChange={(event) =>
+                                chooseEffort(EFFORT_STOPS[Number(event.target.value)].id)
+                              }
+                            />
+                          </span>
+                          <span className="effort-slider-labels" aria-hidden="true">
+                            {EFFORT_STOPS.map((option) => (
+                              <span
+                                key={option.id}
+                                className={reasoningEffort === option.id ? 'selected' : ''}
+                              >
+                                {option.label}
+                              </span>
+                            ))}
+                          </span>
+                        </>
                       )}
                     </span>
                   )}
                   <button
                     type="button"
-                    className="composer-icon-button"
-                    aria-haspopup="menu"
+                    className="composer-icon-button model-pill"
+                    aria-haspopup="dialog"
                     aria-expanded={composerMenu === 'model'}
-                    aria-label={`选择模型，当前${selectedModel || '未选择'}`}
-                    title={selectedModel ? `模型：${selectedModel}` : '选择模型'}
-                    onClick={() => setComposerMenu(composerMenu === 'model' ? null : 'model')}
+                    aria-label={`选择模型，当前${selectedModel || '未选择'}，推理等级${effortOption.label}`}
+                    title={`模型：${selectedModel || '未选择'} · 推理等级：${effortOption.label}`}
+                    onClick={() => {
+                      setModelListOpen(false);
+                      setComposerMenu(composerMenu === 'model' ? null : 'model');
+                    }}
                   >
-                    <span className="model-db-icon">
-                      <Database size={16} aria-hidden="true" />
-                      <Settings size={9} aria-hidden="true" className="model-db-gear" />
+                    <span className="model-pill-name">{selectedModelName}</span>
+                    <span className="model-pill-effort" style={{ color: effortOption.color }}>
+                      {effortOption.label}
                     </span>
-                  </button>
-                </span>
-                <span className="composer-menu-wrap">
-                  {composerMenu === 'effort' && (
-                    <span className="composer-menu" role="menu" aria-label="推理等级">
-                      <span className="composer-menu-head">
-                        <span>推理等级</span>
-                        <small>
-                          {effortOption.label} · {effortOption.en}
-                        </small>
-                      </span>
-                      {EFFORT_OPTIONS.map((option) => (
-                        <button
-                          type="button"
-                          key={option.id}
-                          role="menuitemradio"
-                          aria-checked={reasoningEffort === option.id}
-                          className={`composer-menu-item${reasoningEffort === option.id ? ' selected' : ''}`}
-                          onClick={() => chooseEffort(option.id)}
-                        >
-                          <Zap
-                            size={17}
-                            aria-hidden="true"
-                            style={{
-                              color: option.color,
-                              fill: option.filled ? option.color : 'none',
-                            }}
-                          />
-                          <span className="composer-menu-item-main">
-                            <span className="composer-menu-item-name">
-                              {option.label} · {option.en}
-                            </span>
-                          </span>
-                          {reasoningEffort === option.id && <Check size={17} aria-hidden="true" />}
-                        </button>
-                      ))}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    className="composer-icon-button effort-button"
-                    aria-haspopup="menu"
-                    aria-expanded={composerMenu === 'effort'}
-                    aria-label={`推理等级，当前${effortOption.label} ${effortOption.en}`}
-                    title={`推理等级：${effortOption.label} · ${effortOption.en}`}
-                    onClick={() => setComposerMenu(composerMenu === 'effort' ? null : 'effort')}
-                  >
-                    <Zap
-                      size={16}
-                      aria-hidden="true"
-                      style={{
-                        color: effortOption.color,
-                        fill: effortOption.filled ? effortOption.color : 'none',
-                      }}
-                    />
-                    <span>{effortOption.en}</span>
                   </button>
                 </span>
                 <span className="composer-menu-wrap">

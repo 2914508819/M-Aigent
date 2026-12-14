@@ -1332,10 +1332,12 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
   }) as HTMLTextAreaElement;
   assert.equal(textbox.disabled, false);
   const modelPicker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1',
+    name: '选择模型，当前fake/fake-model-1，推理等级自动',
     exact: true,
   });
   await user.click(modelPicker);
+  assert.ok(screen.getByRole('slider', { name: /推理等级，当前自动/ }));
+  await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   assert.ok(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   // Chat topbar is one clean row: drawer + folder/project name on the left,
@@ -1355,10 +1357,10 @@ test('初始界面可直接在默认项目聊天，不强求创建项目', async
     exact: true,
   });
   assert.equal(pickerButton.querySelectorAll('svg').length, 1);
-  // Model picker is the database+gear icon button (参考样式), with
-  // the lightning effort button and context ring beside it.
-  assert.ok(modelPicker.querySelector('.model-db-icon'));
-  assert.ok(screen.getByRole('button', { name: /推理等级，当前默认 Auto/ }));
+  // Merged pill (2.9.9): model name + effort label, context ring beside.
+  assert.ok(modelPicker.querySelector('.model-pill-name'));
+  assert.match(modelPicker.textContent ?? '', /Fake One/);
+  assert.match(modelPicker.textContent ?? '', /自动/);
   assert.ok(screen.getByRole('button', { name: /上下文用量/ }));
   // Composer footnote is dsh-style stat pills, not the old hint text.
   assert.equal(screen.queryByText(/会话保存在服务端/), null);
@@ -3150,7 +3152,7 @@ test('损坏本地缓存恢复默认，页面不白屏', async () => {
 test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型', async () => {
   const user = await start();
   const picker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1',
+    name: '选择模型，当前fake/fake-model-1，推理等级自动',
     exact: true,
   });
   assert.ok(
@@ -3159,12 +3161,15 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
     ),
   );
   await user.click(picker);
+  await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
-  // Lightning effort menu: pick 极高 Max, persisted and sent along.
-  await user.click(screen.getByRole('button', { name: /推理等级，当前默认 Auto/ }));
-  await user.click(screen.getByRole('menuitemradio', { name: /极高 · Max/ }));
+  // Slider card: back on the slider view, drag to 极高 (stop 4),
+  // persisted and sent along.
+  const slider = screen.getByRole('slider', { name: /推理等级/ });
+  fireEvent.change(slider, { target: { value: '4' } });
   assert.equal(localStorage.getItem('m-aigent.reasoning-effort'), 'max');
+  await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   await sendMessage(user, '你好');
   await waitFor(() => assert.equal(messagePosts.length, 1));
   assert.equal(messagePosts[0].model, 'fake/fake-model-2');
@@ -3173,7 +3178,7 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   cleanup();
   await start();
   await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-2',
+    name: '选择模型，当前fake/fake-model-2，推理等级极高',
     exact: true,
   });
 });
@@ -3181,7 +3186,7 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
 test('切模型后发送不丢会话，流式回复落库', async () => {
   const user = await start();
   const picker = await screen.findByRole('button', {
-    name: '选择模型，当前fake/fake-model-1',
+    name: '选择模型，当前fake/fake-model-1，推理等级自动',
     exact: true,
   });
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '第一句');
@@ -3189,7 +3194,9 @@ test('切模型后发送不丢会话，流式回复落库', async () => {
   await waitForSaved('第一句');
   const conversationId = state().activeConversationId;
   await user.click(picker);
+  await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
+  await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   assert.equal(state().activeConversationId, conversationId);
   await user.type(screen.getByRole('textbox', { name: '消息内容' }), '切模型后第二句');
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));

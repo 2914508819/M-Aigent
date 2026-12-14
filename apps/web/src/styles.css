@@ -7580,7 +7580,9 @@ select {
   font-size: 16px;
   font-weight: 700;
 }
-/* MAX: animated gradient label + flowing sparkle slider (video). */
+/* MAX: galaxy slider + gradient labels. The labels always run at
+   this normal speed; fast mode only speeds the slider (playbackRate
+   in Chat.tsx), never the MAX text. */
 .model-card-effort.is-max,
 .model-pill-effort.is-max,
 .effort-slider-labels .is-max {
@@ -7596,16 +7598,67 @@ select {
     background-position: 200% 0;
   }
 }
+/* Seamless closed loop: every layer is a repeating tile whose
+   gradient starts and ends on the same colour, and the keyframe
+   shifts each layer by exactly one tile width, so the end frame is
+   identical to the start frame -- no gap, no jump, the fill never
+   drains away like a one-way stream. Different tile widths give
+   parallax: stars drift slowly, nebula flows faster, like a galaxy.
+   The track is fully covered at MAX (no --effort-fill sizing). */
 .effort-slider.is-max {
-  background:
-    linear-gradient(90deg, #4f46e5, #7c3aed, #c026d3, #7c3aed, #4f46e5) 0 / var(--effort-fill, 0%)
-      100% no-repeat,
-    var(--soft);
+  background-color: #171233;
+  background-image:
+    radial-gradient(circle at 9px 8px, rgba(255, 255, 255, 0.95) 0 1px, transparent 1.6px),
+    radial-gradient(circle at 31px 19px, rgba(191, 219, 254, 0.9) 0 1px, transparent 1.6px),
+    radial-gradient(circle at 47px 6px, rgba(255, 255, 255, 0.75) 0 0.8px, transparent 1.4px),
+    radial-gradient(ellipse 54px 16px at 34px 14px, rgba(217, 70, 239, 0.42), transparent 72%),
+    radial-gradient(ellipse 72px 20px at 96px 10px, rgba(56, 189, 248, 0.34), transparent 72%),
+    linear-gradient(
+      90deg,
+      #171233 0%,
+      #312e81 22%,
+      #6d28d9 46%,
+      #c026d3 68%,
+      #3730a3 86%,
+      #171233 100%
+    );
   background-size:
-    200% 100%,
-    100% 100%;
-  animation: effort-max-flow 2.4s linear infinite;
-  box-shadow: 0 0 14px rgba(168, 85, 247, 0.45);
+    56px 28px,
+    56px 28px,
+    56px 28px,
+    168px 28px,
+    168px 28px,
+    224px 28px;
+  background-repeat: repeat-x;
+  animation: effort-galaxy-flow 7s linear infinite;
+  box-shadow:
+    0 0 14px rgba(168, 85, 247, 0.45),
+    inset 0 0 10px rgba(23, 18, 51, 0.65);
+}
+.effort-slider.is-max.is-fast {
+  box-shadow:
+    0 0 20px rgba(192, 38, 211, 0.65),
+    inset 0 0 10px rgba(23, 18, 51, 0.65);
+}
+@keyframes effort-galaxy-flow {
+  from {
+    background-position:
+      0 0,
+      0 0,
+      0 0,
+      0 0,
+      0 0,
+      0 0;
+  }
+  to {
+    background-position:
+      56px 0,
+      56px 0,
+      56px 0,
+      168px 0,
+      168px 0,
+      224px 0;
+  }
 }
 .effort-slider-sparkles {
   position: absolute;
@@ -7621,6 +7674,7 @@ select {
   height: 3px;
   border-radius: 50%;
   background: #fff;
+  box-shadow: 0 0 6px 1px rgba(216, 180, 254, 0.85);
   opacity: 0.25;
   animation: effort-sparkle 1.8s ease-in-out infinite;
 }

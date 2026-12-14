@@ -3,6 +3,7 @@ import {
   memo,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -99,9 +100,9 @@ export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 export const REASONING_EFFORT_KEY = 'm-aigent.reasoning-effort';
 export const FAST_MODE_KEY = 'm-aigent.fast-mode';
 
-// Thinking levels (Codex model picker, 3.0.0): six slider stops
-// Auto / 关 / 低 / 中 / 高 / MAX. auto sends no parameter (upstream
-// default); the rest map server-side to reasoning_effort /
+// Thinking levels (Codex model picker, 3.0.0; reordered 3.0.2):
+// six slider stops 关 / Auto / 低 / 中 / 高 / MAX. auto sends no
+// parameter (upstream default); the rest map server-side to reasoning_effort /
 // reasoning.effort (max -> xhigh, off -> none). The lightning toggle
 // is separate: Codex fast mode, sent as service_tier="priority".
 export const EFFORT_OPTIONS: Array<{
@@ -111,15 +112,15 @@ export const EFFORT_OPTIONS: Array<{
   color: string;
   filled: boolean;
 }> = [
-  { id: 'auto', label: 'Auto', en: 'Auto', color: '#94a3b8', filled: true },
   { id: 'off', label: '关', en: 'Off', color: '#ef4444', filled: true },
+  { id: 'auto', label: 'Auto', en: 'Auto', color: '#94a3b8', filled: true },
   { id: 'low', label: '低', en: 'Low', color: '#38bdf8', filled: true },
   { id: 'medium', label: '中', en: 'Medium', color: '#3b82f6', filled: true },
   { id: 'high', label: '高', en: 'High', color: '#8b5cf6', filled: true },
   { id: 'max', label: 'MAX', en: 'MAX', color: '#a855f7', filled: true },
 ];
 
-// Slider stops: all six levels left to right, Auto first (3.0.0).
+// Slider stops: all six levels left to right, 关 first (3.0.2).
 export const EFFORT_STOPS = EFFORT_OPTIONS;
 
 function messageTime(message: ChatMessage) {
@@ -1137,6 +1138,7 @@ export function ChatPage({
   const photoInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const effortSliderWrap = useRef<HTMLSpanElement>(null);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   useEffect(() => {
     if (!attachMenuOpen) return;
@@ -1642,7 +1644,8 @@ export function ChatPage({
       ? Math.min(100, Math.round((contextUsed / contextWindow) * 100))
       : null;
   const effortOption =
-    EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ?? EFFORT_OPTIONS[0];
+    EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ??
+    EFFORT_OPTIONS.find((option) => option.id === 'auto')!;
   const selectedModelName =
     models?.find((model) => model.id === selectedModel)?.name || selectedModel || '未选择模型';
   const effortStopIndex = Math.max(
@@ -1650,6 +1653,18 @@ export function ChatPage({
     EFFORT_STOPS.findIndex((option) => option.id === reasoningEffort),
   );
   const isMaxEffort = reasoningEffort === 'max';
+  // Fast mode speeds up only the MAX galaxy slider + its stars.
+  // playbackRate keeps the current phase, so toggling fast does not
+  // make the loop jump; the MAX labels live outside the wrap and
+  // keep their normal speed.
+  useLayoutEffect(() => {
+    const wrap = effortSliderWrap.current;
+    if (!wrap || typeof wrap.getAnimations !== 'function') return;
+    const rate = fastMode ? 3 : 1;
+    for (const animation of wrap.getAnimations({ subtree: true })) {
+      animation.playbackRate = rate;
+    }
+  }, [fastMode, isMaxEffort, composerMenu, modelListOpen]);
 
   // Streaming reply body (reasoning fold + interleaved timeline),
   // shared by the bottom streaming article for a fresh send and by
@@ -2640,7 +2655,10 @@ export function ChatPage({
                             <span>{selectedModelName}</span>
                             <ChevronRight size={14} aria-hidden="true" />
                           </button>
-                          <span className={`effort-slider-wrap${isMaxEffort ? ' is-max' : ''}`}>
+                          <span
+                            ref={effortSliderWrap}
+                            className={`effort-slider-wrap${isMaxEffort ? ' is-max' : ''}${fastMode ? ' is-fast' : ''}`}
+                          >
                             {isMaxEffort && (
                               <span className="effort-slider-sparkles" aria-hidden="true">
                                 <i />
@@ -2660,7 +2678,7 @@ export function ChatPage({
                             </span>
                             <input
                               type="range"
-                              className={`effort-slider${isMaxEffort ? ' is-max' : ''}`}
+                              className={`effort-slider${isMaxEffort ? ' is-max' : ''}${fastMode ? ' is-fast' : ''}`}
                               min={0}
                               max={EFFORT_STOPS.length - 1}
                               step={1}
@@ -2668,7 +2686,10 @@ export function ChatPage({
                               aria-label={`推理等级，当前${effortOption.label}`}
                               style={
                                 {
-                                  '--effort-fill': `${(effortStopIndex / (EFFORT_STOPS.length - 1)) * 100}%`,
+                                  // Fill ends at the thumb centre (50% of the
+                                  // 28px white thumb): thumb centre travels
+                                  // 14px .. width-14px across the stops.
+                                  '--effort-fill': `calc(14px + ${effortStopIndex / (EFFORT_STOPS.length - 1)} * (100% - 28px))`,
                                 } as React.CSSProperties
                               }
                               onChange={(event) =>

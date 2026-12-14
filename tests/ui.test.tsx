@@ -3164,14 +3164,29 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
-  // Slider card: six stops Auto/关/低/中/高/MAX; drag to MAX
-  // (stop 5), toggle lightning fast mode, both persisted and sent.
+  // Slider card: six stops 关/Auto/低/中/高/MAX (3.0.2); drag to
+  // MAX (stop 5), toggle lightning fast mode, both persisted/sent.
   const slider = screen.getByRole('slider', { name: /推理等级/ });
   assert.equal(slider.getAttribute('max'), '5');
+  assert.deepEqual(
+    [...document.querySelectorAll('.effort-slider-labels > span')].map((el) => el.textContent),
+    ['关', 'Auto', '低', '中', '高', 'MAX'],
+  );
+  // Auto is stop 1: fill ends at the thumb centre (50% of thumb).
+  assert.equal(slider.style.getPropertyValue('--effort-fill'), 'calc(14px + 0.2 * (100% - 28px))');
   fireEvent.change(slider, { target: { value: '5' } });
   assert.equal(localStorage.getItem('m-aigent.reasoning-effort'), 'max');
   await user.click(screen.getByRole('button', { name: '快速思考', exact: true }));
   assert.equal(localStorage.getItem('m-aigent.fast-mode'), '1');
+  // MAX galaxy slider gets the fast marker (its animation speeds up);
+  // the MAX text labels must not, they keep normal speed.
+  assert.match(slider.className, /\bis-max\b/);
+  assert.match(slider.className, /\bis-fast\b/);
+  for (const label of document.querySelectorAll(
+    '.model-card-effort.is-max, .model-pill-effort.is-max, .effort-slider-labels .is-max',
+  )) {
+    assert.doesNotMatch(label.className, /\bis-fast\b/);
+  }
   await user.click(screen.getByRole('button', { name: '关闭菜单', exact: true }));
   await sendMessage(user, '你好');
   await waitFor(() => assert.equal(messagePosts.length, 1));

@@ -7604,23 +7604,24 @@ select {
    identical to the start frame -- no gap, no jump, the fill never
    drains away like a one-way stream. Different tile widths give
    parallax: stars drift slowly, nebula flows faster, like a galaxy.
+   Negative offsets: the flow runs right to left (3.0.3).
    The track is fully covered at MAX (no --effort-fill sizing). */
 .effort-slider.is-max {
-  background-color: #171233;
+  background-color: #2a1b6e;
   background-image:
     radial-gradient(circle at 9px 8px, rgba(255, 255, 255, 0.95) 0 1px, transparent 1.6px),
     radial-gradient(circle at 31px 19px, rgba(191, 219, 254, 0.9) 0 1px, transparent 1.6px),
     radial-gradient(circle at 47px 6px, rgba(255, 255, 255, 0.75) 0 0.8px, transparent 1.4px),
-    radial-gradient(ellipse 54px 16px at 34px 14px, rgba(217, 70, 239, 0.42), transparent 72%),
-    radial-gradient(ellipse 72px 20px at 96px 10px, rgba(56, 189, 248, 0.34), transparent 72%),
+    radial-gradient(ellipse 54px 16px at 34px 14px, rgba(232, 121, 249, 0.55), transparent 72%),
+    radial-gradient(ellipse 72px 20px at 96px 10px, rgba(56, 189, 248, 0.48), transparent 72%),
     linear-gradient(
       90deg,
-      #171233 0%,
-      #312e81 22%,
-      #6d28d9 46%,
-      #c026d3 68%,
-      #3730a3 86%,
-      #171233 100%
+      #2a1b6e 0%,
+      #4338ca 22%,
+      #7c3aed 46%,
+      #d946ef 68%,
+      #4f46e5 86%,
+      #2a1b6e 100%
     );
   background-size:
     56px 28px,
@@ -7633,12 +7634,12 @@ select {
   animation: effort-galaxy-flow 7s linear infinite;
   box-shadow:
     0 0 14px rgba(168, 85, 247, 0.45),
-    inset 0 0 10px rgba(23, 18, 51, 0.65);
+    inset 0 0 10px rgba(76, 29, 149, 0.45);
 }
 .effort-slider.is-max.is-fast {
   box-shadow:
     0 0 20px rgba(192, 38, 211, 0.65),
-    inset 0 0 10px rgba(23, 18, 51, 0.65);
+    inset 0 0 10px rgba(76, 29, 149, 0.45);
 }
 @keyframes effort-galaxy-flow {
   from {
@@ -7652,12 +7653,12 @@ select {
   }
   to {
     background-position:
-      56px 0,
-      56px 0,
-      56px 0,
-      168px 0,
-      168px 0,
-      224px 0;
+      -56px 0,
+      -56px 0,
+      -56px 0,
+      -168px 0,
+      -168px 0,
+      -224px 0;
   }
 }
 .effort-slider-sparkles {
@@ -7797,7 +7798,7 @@ select {
   margin: 0;
   border-radius: 999px;
   background:
-    linear-gradient(90deg, #0ea5e9, #6366f1, #a855f7) 0 / var(--effort-fill, 0%) 100% no-repeat,
+    linear-gradient(90deg, #38bdf8, #818cf8, #c084fc) 0 / var(--effort-fill, 0%) 100% no-repeat,
     var(--soft);
   cursor: pointer;
 }

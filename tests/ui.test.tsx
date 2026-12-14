@@ -3174,6 +3174,21 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   );
   // Auto is stop 1: fill ends at the thumb centre (50% of thumb).
   assert.equal(slider.style.getPropertyValue('--effort-fill'), 'calc(14px + 0.2 * (100% - 28px))');
+  // Auto is green (3.0.3): card title and selected slider label.
+  assert.equal(document.querySelector('.model-card-effort').style.color, 'rgb(34, 197, 94)');
+  assert.equal(
+    document.querySelector('.effort-slider-labels .selected').style.color,
+    'rgb(34, 197, 94)',
+  );
+  // Galaxy flow runs right to left; fast mode rate 3.5x (3.0.3).
+  const { readFileSync } = await import('node:fs');
+  const styles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /@keyframes effort-galaxy-flow \{[\s\S]*?-224px 0;/);
+  const chatSource = readFileSync(
+    new URL('../apps/web/src/pages/Chat.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(chatSource, /const rate = fastMode \? 3\.5 : 1;/);
   fireEvent.change(slider, { target: { value: '5' } });
   assert.equal(localStorage.getItem('m-aigent.reasoning-effort'), 'max');
   await user.click(screen.getByRole('button', { name: '快速思考', exact: true }));

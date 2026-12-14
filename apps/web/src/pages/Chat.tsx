@@ -113,7 +113,7 @@ export const EFFORT_OPTIONS: Array<{
   filled: boolean;
 }> = [
   { id: 'off', label: '关', en: 'Off', color: '#ef4444', filled: true },
-  { id: 'auto', label: 'Auto', en: 'Auto', color: '#94a3b8', filled: true },
+  { id: 'auto', label: 'Auto', en: 'Auto', color: '#22c55e', filled: true },
   { id: 'low', label: '低', en: 'Low', color: '#38bdf8', filled: true },
   { id: 'medium', label: '中', en: 'Medium', color: '#3b82f6', filled: true },
   { id: 'high', label: '高', en: 'High', color: '#8b5cf6', filled: true },
@@ -1660,7 +1660,7 @@ export function ChatPage({
   useLayoutEffect(() => {
     const wrap = effortSliderWrap.current;
     if (!wrap || typeof wrap.getAnimations !== 'function') return;
-    const rate = fastMode ? 3 : 1;
+    const rate = fastMode ? 3.5 : 1;
     for (const animation of wrap.getAnimations({ subtree: true })) {
       animation.playbackRate = rate;
     }
@@ -2702,6 +2702,11 @@ export function ChatPage({
                               <span
                                 key={option.id}
                                 className={`${reasoningEffort === option.id ? 'selected' : ''}${option.id === 'max' && isMaxEffort ? ' is-max' : ''}`}
+                                style={
+                                  reasoningEffort === option.id && option.id !== 'max'
+                                    ? { color: option.color }
+                                    : undefined
+                                }
                               >
                                 {option.label}
                               </span>

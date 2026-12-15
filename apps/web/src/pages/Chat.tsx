@@ -88,15 +88,56 @@ import {
   stripMessageBreaks,
 } from '../message-bubbles';
 import { toolDisplayName } from '../tool-names';
-import { loadComposerDraft, saveComposerDraft } from '../composer-draft';
+import {
+  loadComposerAttachments,
+  loadComposerDraft,
+  saveComposerAttachments,
+  saveComposerDraft,
+} from '../composer-draft';
 const MarkdownMessage = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.MarkdownMessage })),
 );
 const FilePreviewCard = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.FilePreviewCard })),
 );
+const FilePreview = lazy(() =>
+  import('../Markdown').then((module) => ({ default: module.FilePreview })),
+);
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
+export const SELECTED_MODEL_NAME_KEY = 'm-aigent.selected-model-name';
+
+// Composer pill shows the model name only, never the provider
+// prefix of the id (lvluo/deepseek-…): the model list loads async,
+// so falling back to the raw id flashed the provider name and then
+// shrank the pill when the real name arrived (3.0.5). The chosen
+// model's display name is cached next to its id, so the pill is
+// stable from the first frame; without a cache the id's provider
+// segment is stripped instead of shown.
+export function modelDisplayName(id: string, name?: string | null): string {
+  if (name) return name;
+  if (!id) return '未选择模型';
+  const slash = id.indexOf('/');
+  return slash >= 0 ? id.slice(slash + 1) || id : id;
+}
+
+function loadCachedModelName(id: string): string {
+  try {
+    const raw = localStorage.getItem(SELECTED_MODEL_NAME_KEY) ?? '';
+    const split = raw.indexOf('\n');
+    if (split < 0 || raw.slice(0, split) !== id) return '';
+    return raw.slice(split + 1);
+  } catch {
+    return '';
+  }
+}
+
+function cacheModelName(id: string, name?: string | null) {
+  try {
+    if (id && name) localStorage.setItem(SELECTED_MODEL_NAME_KEY, `${id}\n${name}`);
+    else localStorage.removeItem(SELECTED_MODEL_NAME_KEY);
+  } catch {}
+}
 export const REASONING_EFFORT_KEY = 'm-aigent.reasoning-effort';
 export const FAST_MODE_KEY = 'm-aigent.fast-mode';
 
@@ -878,6 +919,27 @@ export function ChatPage({
     setDraftState(text);
     saveComposerDraft(draftOwner.current, text);
   };
+  // Belt and braces for page switches / app backgrounding: flush
+  // whatever the textarea currently holds (IME composition may not
+  // have fired onChange yet) when the page hides or unmounts.
+  const composerTextarea = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    const flush = () => {
+      const text = composerTextarea.current?.value ?? draftRef.current;
+      draftRef.current = text;
+      saveComposerDraft(draftOwner.current, text);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, []);
   // Async send/append/edit completions land after the user may have
   // switched conversations or typed something new. Only the exact
   // text that was sent is cleared, and only from its own
@@ -903,9 +965,30 @@ export function ChatPage({
     if (!sending) setAppendedNotes([]);
   }, [sending]);
   const [openStat, setOpenStat] = useState<'session' | 'usage' | null>(null);
-  const [attachments, setAttachments] = useState<Array<{ ref: AttachmentRef; preview?: string }>>(
-    [],
-  );
+  // Carried attachments persist per conversation like the draft
+  // text (refs only), so switching pages / backgrounding the app
+  // does not drop files the user already attached.
+  const [attachments, setAttachmentsState] = useState<
+    Array<{ ref: AttachmentRef; preview?: string }>
+  >(() => loadComposerAttachments(conversation.id).map((ref) => ({ ref })));
+  const attachmentsOwner = useRef(conversation.id);
+  const attachmentsRef = useRef(attachments);
+  const setAttachments = (
+    next:
+      | Array<{ ref: AttachmentRef; preview?: string }>
+      | ((
+          items: Array<{ ref: AttachmentRef; preview?: string }>,
+        ) => Array<{ ref: AttachmentRef; preview?: string }>),
+  ) => {
+    const value = typeof next === 'function' ? next(attachmentsRef.current) : next;
+    attachmentsRef.current = value;
+    setAttachmentsState(value);
+    saveComposerAttachments(
+      attachmentsOwner.current,
+      value.map((item) => item.ref),
+    );
+  };
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
   const [uploading, setUploading] = useState(false);
   // Model selection comes straight from Magpie's service interface
   // (/v1/models via the gateway client); the choice persists locally.
@@ -913,6 +996,9 @@ export function ChatPage({
   const [modelError, setModelError] = useState('');
   const [selectedModel, setSelectedModel] = useState(
     () => localStorage.getItem(SELECTED_MODEL_KEY) ?? '',
+  );
+  const [cachedModelName, setCachedModelName] = useState(() =>
+    loadCachedModelName(localStorage.getItem(SELECTED_MODEL_KEY) ?? ''),
   );
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
     const stored = localStorage.getItem(REASONING_EFFORT_KEY);
@@ -981,10 +1067,15 @@ export function ChatPage({
         setModels(result.models);
         setModelError('');
         setSelectedModel((current) => {
-          if (current && result.models.some((model) => model.id === current)) return current;
-          const next = result.models[0]?.id ?? '';
-          if (next) localStorage.setItem(SELECTED_MODEL_KEY, next);
-          return next;
+          const kept =
+            current && result.models.some((model) => model.id === current)
+              ? current
+              : (result.models[0]?.id ?? '');
+          if (kept) localStorage.setItem(SELECTED_MODEL_KEY, kept);
+          const name = result.models.find((model) => model.id === kept)?.name ?? '';
+          cacheModelName(kept, name);
+          setCachedModelName(name);
+          return kept;
         });
       })
       .catch((error: unknown) => {
@@ -1128,10 +1219,12 @@ export function ChatPage({
     return () => media.removeEventListener?.('change', onChange);
   }, []);
   const enterSends = enterBehavior === 'send' || (enterBehavior === 'auto' && !coarsePointer);
-  const chooseModel = (id: string) => {
+  const chooseModel = (id: string, name?: string | null) => {
     setSelectedModel(id);
     if (id) localStorage.setItem(SELECTED_MODEL_KEY, id);
     else localStorage.removeItem(SELECTED_MODEL_KEY);
+    cacheModelName(id, name);
+    setCachedModelName(name ?? '');
   };
   const textarea = useRef<HTMLTextAreaElement>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
@@ -1296,7 +1389,10 @@ export function ChatPage({
     draftOwner.current = conversation.id;
     draftRef.current = loadComposerDraft(conversation.id);
     setDraftState(draftRef.current);
-    setAttachments([]);
+    attachmentsOwner.current = conversation.id;
+    attachmentsRef.current = loadComposerAttachments(conversation.id).map((ref) => ({ ref }));
+    setAttachmentsState(attachmentsRef.current);
+    setPreviewAttachment(null);
     setOpenStat(null);
     pinnedToBottom.current = true;
     setShowJumpToBottom(false);
@@ -1646,8 +1742,10 @@ export function ChatPage({
   const effortOption =
     EFFORT_OPTIONS.find((option) => option.id === reasoningEffort) ??
     EFFORT_OPTIONS.find((option) => option.id === 'auto')!;
-  const selectedModelName =
-    models?.find((model) => model.id === selectedModel)?.name || selectedModel || '未选择模型';
+  const selectedModelName = modelDisplayName(
+    selectedModel,
+    models?.find((model) => model.id === selectedModel)?.name || cachedModelName,
+  );
   const effortStopIndex = Math.max(
     0,
     EFFORT_STOPS.findIndex((option) => option.id === reasoningEffort),
@@ -2289,15 +2387,25 @@ export function ChatPage({
               <div className="attachment-list">
                 {attachments.map((item, index) => (
                   <span className="attachment-chip" key={item.ref.id}>
-                    {item.preview ? (
-                      <img className="attachment-thumb" src={item.preview} alt={item.ref.name} />
-                    ) : (
-                      <FileText size={13} />
-                    )}
-                    <span className="attachment-chip-name">
-                      {item.ref.name}
-                      <small>{formatFileSize(item.ref.size)}</small>
-                    </span>
+                    <button
+                      type="button"
+                      className="attachment-chip-preview"
+                      aria-label={`预览附件 ${item.ref.name}`}
+                      title={item.ref.name}
+                      onClick={() => setPreviewAttachment(item.ref)}
+                    >
+                      <FileText size={13} aria-hidden="true" />
+                      <span>
+                        {item.ref.kind === 'image'
+                          ? '图片'
+                          : item.ref.kind === 'video'
+                            ? '视频'
+                            : item.ref.kind === 'audio'
+                              ? '音频'
+                              : '文件'}
+                        {' · 点开预览'}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       aria-label={`移除附件 ${item.ref.name}`}
@@ -2310,8 +2418,25 @@ export function ChatPage({
                 {uploading && <span className="attachment-uploading">上传中…</span>}
               </div>
             )}
+            {previewAttachment && (
+              <Suspense fallback={null}>
+                <FilePreview
+                  target={{
+                    name: previewAttachment.name,
+                    url: attachmentUrl(conversation.id, previewAttachment.id),
+                    downloadUrl: attachmentUrl(conversation.id, previewAttachment.id, true),
+                    size: previewAttachment.size,
+                  }}
+                  conversationId={conversation.id}
+                  onClose={() => setPreviewAttachment(null)}
+                />
+              </Suspense>
+            )}
             <textarea
-              ref={textarea}
+              ref={(element) => {
+                textarea.current = element;
+                composerTextarea.current = element;
+              }}
               aria-label="消息内容"
               placeholder={
                 sending
@@ -2325,6 +2450,7 @@ export function ChatPage({
               disabled={!writable}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              onCompositionEnd={(event) => setDraft(event.currentTarget.value)}
               onFocus={() => {
                 if (pinnedToBottom.current)
                   setTimeout(() => {
@@ -2568,7 +2694,7 @@ export function ChatPage({
                               <ChevronLeft size={16} aria-hidden="true" />
                               模型
                             </button>
-                            <small>{selectedModel || '未选择'}</small>
+                            <small>{selectedModelName}</small>
                           </span>
                           {models === null ? (
                             <span className="composer-menu-note">读取模型中…</span>
@@ -2588,13 +2714,13 @@ export function ChatPage({
                                 aria-checked={selectedModel === model.id}
                                 className={`composer-menu-item${selectedModel === model.id ? ' selected' : ''}`}
                                 onClick={() => {
-                                  chooseModel(model.id);
+                                  chooseModel(model.id, model.name);
                                   setModelListOpen(false);
                                 }}
                               >
                                 <span className="composer-menu-item-main">
                                   <span className="composer-menu-item-name">
-                                    {model.name || model.id}
+                                    {modelDisplayName(model.id, model.name)}
                                   </span>
                                   <small>
                                     {model.id}

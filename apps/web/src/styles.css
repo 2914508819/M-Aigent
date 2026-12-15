@@ -1151,6 +1151,15 @@ select {
   place-items: center;
   color: var(--muted);
 }
+.attachment-chip .attachment-chip-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 2px;
+  color: var(--secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
 .message-attachment {
   margin-top: 8px;
   width: fit-content;

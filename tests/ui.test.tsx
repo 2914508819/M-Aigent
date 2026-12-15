@@ -3182,6 +3182,14 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   await user.click(screen.getByRole('button', { name: /切换模型，当前fake\/fake-model-1/ }));
   await user.click(screen.getByRole('menuitemradio', { name: /fake\/fake-model-2/ }));
   assert.equal(localStorage.getItem('m-aigent.selected-model'), 'fake/fake-model-2');
+  // Pill shows the model name only, never the provider prefix, and
+  // the display name is cached so a fresh mount does not flash the
+  // raw id then shrink (3.0.5).
+  assert.equal(document.querySelector('.model-pill-name')?.textContent, 'Fake Two');
+  assert.equal(
+    localStorage.getItem('m-aigent.selected-model-name'),
+    'fake/fake-model-2\nFake Two',
+  );
   // Slider card: six stops 关/Auto/低/中/高/MAX (3.0.2); drag to
   // MAX (stop 5), toggle lightning fast mode, both persisted/sent.
   const slider = screen.getByRole('slider', { name: /推理等级/ });
@@ -5377,8 +5385,26 @@ test('网页卡片与外链：默认内建浏览器打开，不弹窗、不导�
 
 test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、发送后清除、失败保留', async () => {
   const { ChatPage } = await import('../apps/web/src/pages/Chat');
-  const { composerDraftKey, loadComposerDraft, saveComposerDraft } =
-    await import('../apps/web/src/composer-draft');
+  const {
+    composerAttachmentsKey,
+    composerDraftKey,
+    loadComposerAttachments,
+    loadComposerDraft,
+    saveComposerAttachments,
+    saveComposerDraft,
+  } = await import('../apps/web/src/composer-draft');
+  const { modelDisplayName } = await import('../apps/web/src/pages/Chat');
+  assert.equal(modelDisplayName('lvluo/deepseek-v4.1-flash-1017'), 'deepseek-v4.1-flash-1017');
+  assert.equal(modelDisplayName('lvluo/x', 'DeepSeek V4.1 Flash'), 'DeepSeek V4.1 Flash');
+  // Carried attachments persist per conversation; junk is dropped.
+  saveComposerAttachments('draft-conv-a', [
+    { id: 'att-1', name: '照片.jpg', mime: 'image/jpeg', size: 123, kind: 'image' },
+    { id: '', name: '坏', mime: '', size: -1, kind: 'file' } as any,
+  ]);
+  assert.deepEqual(loadComposerAttachments('draft-conv-a'), [
+    { id: 'att-1', name: '照片.jpg', mime: 'image/jpeg', size: 123, kind: 'image' },
+  ]);
+  assert.deepEqual(loadComposerAttachments('draft-conv-b'), []);
   // Helper level: uncreated conversation gets its own slot, empty
   // text leaves no key, and a throwing storage never propagates.
   saveComposerDraft(null, '未建对话的草稿');
@@ -5451,13 +5477,28 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
     view = render(<ChatPage {...base} conversation={conversationA} />);
   });
   const textbox = () => screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
+  // Carried attachment restored on mount as a click-to-preview chip:
+  // no thumbnail, no filename shown (3.0.5).
+  const chip = screen.getByRole('button', { name: '预览附件 照片.jpg', exact: true });
+  assert.equal(chip.textContent?.trim(), '图片 · 点开预览');
+  assert.equal(document.querySelector('.attachment-thumb'), null);
+  assert.equal(document.querySelector('.attachment-chip-name'), null);
+  await user.click(chip);
+  assert.ok(await screen.findByRole('dialog', { name: '预览 照片.jpg' }));
+  await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));
   await user.type(textbox(), '甲的草稿');
+  // Backgrounding flushes the draft (visibilitychange hidden).
+  Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+  document.dispatchEvent(new dom.window.Event('visibilitychange'));
+  assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的草稿');
+  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的草稿');
   // Switch to B: empty, its own draft; A untouched.
   await act(async () => {
     view!.rerender(<ChatPage {...base} conversation={conversationB} />);
   });
   assert.equal(textbox().value, '');
+  assert.equal(screen.queryByRole('button', { name: '预览附件 照片.jpg' }), null);
   await user.type(textbox(), '乙的草稿');
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-b')), '乙的草稿');
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), '甲的草稿');
@@ -5466,6 +5507,7 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
     view!.rerender(<ChatPage {...base} conversation={conversationA} />);
   });
   assert.equal(textbox().value, '甲的草稿');
+  assert.ok(screen.getByRole('button', { name: '预览附件 照片.jpg', exact: true }));
   await user.clear(textbox());
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), null);
   await user.type(textbox(), '甲的新草稿');
@@ -5486,6 +5528,7 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
   await user.click(screen.getByRole('button', { name: '发送消息', exact: true }));
   await waitFor(() => assert.equal(textbox().value, ''));
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-a')), null);
+  assert.equal(localStorage.getItem(composerAttachmentsKey('draft-conv-a')), null);
   assert.equal(localStorage.getItem(composerDraftKey('draft-conv-b')), '乙的草稿');
 });
 

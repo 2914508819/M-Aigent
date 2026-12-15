@@ -162,6 +162,18 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 15_000,
   },
   {
+    // Task-end system notification (3.0.4): server-initiated only,
+    // deliberately no model tool spec (like browser preview), so
+    // the AI cannot post task notifications itself. The host posts
+    // it only while the app is not in the foreground.
+    capability: 'host.task.notify',
+    tool: 'host_task_notify',
+    risk: 'write',
+    sideEffects: 'idempotent',
+    requiresApproval: false,
+    timeoutMs: 5_000,
+  },
+  {
     capability: 'host.browser.open',
     tool: 'browser_open',
     risk: 'write',

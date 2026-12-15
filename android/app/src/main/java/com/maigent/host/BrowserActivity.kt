@@ -497,12 +497,14 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        TaskNotification.activityResumed()
         handler.post(ticker)
     }
 
     override fun onPause() {
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(hideBar)
+        TaskNotification.activityPaused()
         super.onPause()
     }
 

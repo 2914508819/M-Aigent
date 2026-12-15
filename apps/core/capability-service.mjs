@@ -387,6 +387,22 @@ export async function createCapabilityService(options) {
         ...(keepCurrent ? { keepCurrent: true } : {}),
       });
     },
+    // Task-end system notification (3.0.4): subagent terminal state
+    // -> host.task.notify over the own bridge. Gated by the
+    // taskEndNotification setting (default on). Every failure —
+    // setting off, desktop run, old APK without the capability,
+    // bridge unreachable — is a silent skip envelope, never a
+    // throw into the subagent completion/handoff path.
+    async notifyTaskEnd(payload) {
+      try {
+        const settings = await toolSettings.get();
+        if (settings.taskEndNotification === false)
+          return { ok: false, skipped: true, reason: 'disabled' };
+        return await ownBridgeClient.invoke('host.task.notify', payload ?? {});
+      } catch {
+        return { ok: false, skipped: true, reason: 'bridge_unavailable' };
+      }
+    },
     // One live-preview frame for the webpage card window (2.7.19).
     async browserPreview() {
       return ownBridgeClient.invoke('host.browser.preview', {});
@@ -418,6 +434,7 @@ export async function createCapabilityService(options) {
         inferenceChannel: settings.inferenceChannel ?? 'direct',
         toolRoundLimit: settings.toolRoundLimit === undefined ? 50 : settings.toolRoundLimit,
         subagentLimit: settings.subagentLimit === undefined ? 3 : settings.subagentLimit,
+        taskEndNotification: settings.taskEndNotification !== false,
         agentLoopConnected: true,
       };
     },

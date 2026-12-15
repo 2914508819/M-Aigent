@@ -20,6 +20,7 @@ object Capabilities {
     val all = listOf(
         Spec("host.device.describe", "设备信息", "读取本机型号与系统版本", false),
         Spec("host.notify", "发送通知", "在本机弹出通知", false),
+        Spec("host.task.notify", "任务结束通知", "后台子代理完成/失败时发系统通知，App 在前台不发", false),
         Spec("host.app.list", "应用列表", "列出可启动的应用", false),
         Spec("host.clipboard.read", "读剪贴板", "读取剪贴板文本", false),
         Spec("host.clipboard.write", "写剪贴板", "写入剪贴板文本", false),

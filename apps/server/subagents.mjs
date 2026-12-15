@@ -51,6 +51,7 @@ export class SubagentManager {
   #runner;
   #getLimit;
   #onHandoff;
+  #onTerminal;
   #onError;
   #records = [];
   #live = new Map(); // id -> { controller, inbox: string[], promise }
@@ -66,13 +67,18 @@ export class SubagentManager {
    * to persist each time; the value lands on disk with the existing
    * end-of-run persist). onHandoff(record) is called once per
    * finished run so the app can inject the result into the parent
-   * conversation.
+   * conversation. onTerminal(record) is the task-end notification
+   * hook (3.0.4): fired once per run that reaches completed /
+   * failed (and once per record found interrupted on boot), never
+   * for a user-initiated stop. It is fire-and-forget — a slow or
+   * failing notification must never delay or break the handoff.
    */
-  constructor({ dataDirectory, runner, getLimit, onHandoff, onError = console.error }) {
+  constructor({ dataDirectory, runner, getLimit, onHandoff, onTerminal, onError = console.error }) {
     this.#directory = dataDirectory;
     this.#runner = runner;
     this.#getLimit = getLimit ?? (async () => DEFAULT_SUBAGENT_LIMIT);
     this.#onHandoff = onHandoff ?? (async () => {});
+    this.#onTerminal = onTerminal ?? (async () => {});
     this.#onError = onError;
   }
 
@@ -87,8 +93,10 @@ export class SubagentManager {
       if (error?.code !== 'ENOENT') this.#records = [];
     }
     let changed = false;
+    const interruptedNow = [];
     for (const item of this.#records) {
       if (item.status === 'running') {
+        interruptedNow.push(item);
         item.status = 'interrupted';
         item.endedAt = item.endedAt ?? new Date().toISOString();
         item.lastActivityAt = item.lastActivityAt ?? item.endedAt;
@@ -96,7 +104,21 @@ export class SubagentManager {
         changed = true;
       }
     }
-    if (changed) await this.#persist().catch(() => {});
+    if (changed) {
+      await this.#persist().catch(() => {});
+      // Only records interrupted by THIS boot notify; an old
+      // interrupted record must not re-notify on every restart.
+      for (const item of interruptedNow) this.#notifyTerminal(item);
+    }
+  }
+
+  /** Fire-and-forget terminal hook; failures are swallowed here. */
+  #notifyTerminal(item) {
+    if (!['completed', 'failed', 'interrupted'].includes(item.status)) return;
+    const snapshot = this.#public(item);
+    void Promise.resolve()
+      .then(() => this.#onTerminal(snapshot))
+      .catch(() => {});
   }
 
   #serialize(task) {
@@ -281,6 +303,10 @@ export class SubagentManager {
         item.lastActivityAt = item.endedAt;
         this.#live.delete(item.id);
         await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
+        // Task-end notification (completed/failed only; a stop the
+        // user pressed themselves does not notify). Not awaited:
+        // bridge latency/failure never touches the handoff below.
+        this.#notifyTerminal(item);
         // Handoff back to the parent conversation (completed, failed or
         // stopped — the parent hears about all three, honestly).
         await this.#onHandoff(this.#public(item)).catch((error) => this.#onError(error));

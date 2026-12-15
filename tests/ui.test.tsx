@@ -335,6 +335,8 @@ globalThis.fetch = async (input, options) => {
     if (body.inferenceChannel) toolSettingsState.inferenceChannel = body.inferenceChannel;
     if ('toolRoundLimit' in body) toolSettingsState.toolRoundLimit = body.toolRoundLimit;
     if ('subagentLimit' in body) toolSettingsState.subagentLimit = body.subagentLimit;
+    if ('taskEndNotification' in body)
+      toolSettingsState.taskEndNotification = body.taskEndNotification;
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
@@ -1291,6 +1293,7 @@ beforeEach(() => {
     inferenceChannel: 'direct',
     toolRoundLimit: 50,
     subagentLimit: 3,
+    taskEndNotification: true,
     tools: {},
     ownBridge: { baseUrl: 'http://127.0.0.1:3190', configured: false, tokenConfigured: false },
   };
@@ -3059,6 +3062,21 @@ test('设置页授权档位保存到后端并回显，失败回滚', async () =>
   await user.click(screen.getByRole('radio', { name: '5 个', exact: true }));
   await waitFor(() => assert.equal(toolSettingsState.subagentLimit, 5));
   assert.deepEqual(toolSettingsPuts.at(-1), { subagentLimit: 5 });
+  // Task-end notification switch (3.0.4): default on, saves to backend.
+  assert.match(document.body.textContent ?? '', /任务结束通知/);
+  const taskNotify = screen.getByRole('switch', { name: '任务结束通知', exact: true });
+  await waitFor(() => assert.equal(taskNotify.getAttribute('aria-checked'), 'true'));
+  await user.click(taskNotify);
+  await waitFor(() => assert.equal(toolSettingsState.taskEndNotification, false));
+  assert.deepEqual(toolSettingsPuts.at(-1), { taskEndNotification: false });
+  await waitFor(() =>
+    assert.equal(
+      screen
+        .getByRole('switch', { name: '任务结束通知', exact: true })
+        .getAttribute('aria-checked'),
+      'false',
+    ),
+  );
   const review = screen.getByRole('radio', { name: 'Auto review EXP', exact: true });
   await waitFor(() => assert.equal(review.getAttribute('aria-checked'), 'true'));
   await user.click(screen.getByRole('radio', { name: '仅可查看', exact: true }));

@@ -23,6 +23,7 @@ import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { SubagentManager } from './subagents.mjs';
+import { buildTaskEndNotification } from './task-notification.mjs';
 import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
 import {
   probeService,
@@ -1308,6 +1309,13 @@ export async function createApp(options = {}) {
     dataDirectory: adapter.dataDirectory ?? dataDirectory,
     runner: runSubagent,
     getLimit: async () => (await capabilities.getToolSettings()).subagentLimit,
+    // Task-end notification (3.0.4): fire-and-forget from the
+    // manager; notifyTaskEnd itself never throws. Approvals are
+    // untouched — they stay in-app, this is terminal states only.
+    onTerminal: async (item) => {
+      const payload = buildTaskEndNotification(item);
+      if (payload) await capabilities.notifyTaskEnd(payload);
+    },
     onError: options.onError ?? console.error,
     onHandoff: async (item) => {
       // Handoff goes TO the main agent as a hidden note (2.9.6),

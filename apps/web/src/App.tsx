@@ -83,7 +83,19 @@ const navigation = [
 
 function currentPage(): Page {
   const hash = location.hash.slice(1);
+  if (hash.startsWith('chat/')) return 'chat';
   return navigation.some((item) => item.id === hash) ? (hash as Page) : 'chat';
+}
+
+// Task-end notification tap target (3.0.4): the Android host opens
+// the workbench at #chat/<conversationId>; select that conversation
+// once it is present in the workspace, then the normal page-hash
+// sync rewrites the hash back to plain #chat.
+function hashConversationId(): string | null {
+  const hash = location.hash.slice(1);
+  if (!hash.startsWith('chat/')) return null;
+  const id = decodeURIComponent(hash.slice('chat/'.length)).trim();
+  return id || null;
 }
 
 const PENDING_PROJECT_KEY = 'm-aigent.project-create.v1';
@@ -233,6 +245,9 @@ export function App() {
   const { state, update, storageError, legacyArchive, saveLegacyArchive, legacyError } =
     useWorkspace();
   const [page, setPage] = useState<Page>(currentPage);
+  const [pendingConversationId, setPendingConversationId] = useState<string | null>(
+    hashConversationId,
+  );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerExpanded, setPickerExpanded] = useState<Set<string>>(new Set());
@@ -376,7 +391,11 @@ export function App() {
     document.title = `M·Aigent · ${page === 'chat' ? activeProject.name : pageLabel}`;
   }, [page, activeProject.name, pageLabel]);
   useEffect(() => {
-    const onHash = () => setPage(currentPage());
+    const onHash = () => {
+      setPage(currentPage());
+      const id = hashConversationId();
+      if (id) setPendingConversationId(id);
+    };
     const onKey = (event: KeyboardEvent) => {
       if (document.querySelector('[role="dialog"]') && (event.ctrlKey || event.metaKey)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
@@ -490,6 +509,22 @@ export function App() {
     }));
     navigate('chat');
   }
+  useEffect(() => {
+    if (!pendingConversationId) return;
+    const project = state.projects.find((item) =>
+      item.conversations.some((chat) => chat.id === pendingConversationId),
+    );
+    if (project) {
+      setPendingConversationId(null);
+      selectProject(project, pendingConversationId);
+    } else if (runtime && !runtimeLoading) {
+      // Workspace loaded and the conversation is not in it (deleted
+      // since the notification): stay where we are, drop the target.
+      setPendingConversationId(null);
+    }
+    // selectProject is stable enough for this one-shot jump.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingConversationId, state.projects, runtime, runtimeLoading]);
   function newConversation() {
     if (activeProject.kind === 'project' || activeProject.kind === 'root') {
       void chats.createInProject(activeProject.id);

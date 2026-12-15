@@ -210,6 +210,7 @@ class BridgeServer(private val context: Context) {
                 .put("sdkInt", Build.VERSION.SDK_INT)
                 .put("hostVersion", Components.APP_VERSION))
             "host.notify" -> notify(args)
+            "host.task.notify" -> taskNotify(args)
             "host.app.list" -> appList()
             "host.clipboard.read" -> clipboardRead()
             "host.clipboard.write" -> clipboardWrite(args)
@@ -363,6 +364,34 @@ class BridgeServer(private val context: Context) {
             .build()
         manager.notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notification)
         return ok("通知已发送：$title")
+    }
+
+    /**
+     * host.task.notify (3.0.4): server-initiated task-end entry,
+     * posted only while the app is not in the foreground. A skip
+     * (foreground / no notification permission) is still ok=true —
+     * the service must never treat it as a task failure.
+     */
+    private fun taskNotify(args: JSONObject): JSONObject {
+        val title = args.optString("title", "后台任务").take(120)
+        val text = args.optString("text").take(300)
+        if (text.isEmpty()) return fail("INVALID_ARGUMENT", "task.notify 需要 text。")
+        val skipped = TaskNotification.post(
+            context,
+            title = title,
+            text = text,
+            conversationId = args.optString("conversationId").take(256),
+            groupKey = args.optString("groupKey").take(256),
+            notificationKey = args.optString("notificationKey").take(256),
+        )
+        return if (skipped == null) {
+            ok("任务结束通知已发送：$title", JSONObject().put("posted", true))
+        } else {
+            ok(
+                "任务结束通知未发送（$skipped）",
+                JSONObject().put("posted", false).put("reason", skipped),
+            )
+        }
     }
 
     private fun appList(): JSONObject {

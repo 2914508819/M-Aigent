@@ -63,7 +63,8 @@ NodeService（:node 独立进程，前台服务）
 - Magpie arm64 由固定源码交叉编译（`GOOS=linux GOARCH=arm64
   CGO_ENABLED=0`），模型管理不降级；构建机没有 vendor 源码/Go 时
   脚本如实警告并跳过，App 以 `MAIGENT_AUTO_START_EMBEDDED=0` 降级运行。
-- 自有桥能力：已实现 `host.device.describe`、`host.notify`、
+- 自有桥能力：已实现 `host.device.describe`、`host.notify`、`host.task.notify`
+  （任务结束系统通知，App 前台不发；非模型工具）、
   `host.app.list`、`host.clipboard.read/write`；待授权（无障碍/录屏等，
   invoke 返回 `AUTHORIZATION_PENDING`）：`host.ui.*`、`host.app.launch`、
   `host.ask`、`host.location`。token 只走 `X-M-Aigent-Bridge-Token` header。

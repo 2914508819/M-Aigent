@@ -151,6 +151,7 @@ export function publicToolSettings(settings) {
     inferenceChannel: rest.inferenceChannel,
     toolRoundLimit: rest.toolRoundLimit,
     subagentLimit: rest.subagentLimit,
+    taskEndNotification: rest.taskEndNotification !== false,
     tools: rest.tools ?? {},
     // Own bridge host config: token is write-only, never echoed.
     ownBridge: {
@@ -247,6 +248,9 @@ export class ToolSettingsStore {
       subagentLimit: SUBAGENT_LIMITS.includes(parsed?.subagentLimit)
         ? parsed.subagentLimit
         : DEFAULT_SUBAGENT_LIMIT,
+      // Task-end system notification (3.0.4): default on; only an
+      // explicit false in the settings file turns it off.
+      taskEndNotification: parsed?.taskEndNotification !== false,
       tools,
       ownBridge,
     };
@@ -273,6 +277,7 @@ export class ToolSettingsStore {
           'inferenceChannel',
           'toolRoundLimit',
           'subagentLimit',
+          'taskEndNotification',
           'tools',
           'ownBridge',
         ].includes(key)
@@ -302,6 +307,8 @@ export class ToolSettingsStore {
       );
     if (patch.subagentLimit !== undefined && !SUBAGENT_LIMITS.includes(patch.subagentLimit))
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'subagentLimit 仅接受 1、2、3 或 5。');
+    if (patch.taskEndNotification !== undefined && typeof patch.taskEndNotification !== 'boolean')
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'taskEndNotification 应为布尔值。');
     if (patch.tools !== undefined) {
       if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
@@ -355,6 +362,8 @@ export class ToolSettingsStore {
       if (patch.inferenceChannel !== undefined) settings.inferenceChannel = patch.inferenceChannel;
       if (patch.toolRoundLimit !== undefined) settings.toolRoundLimit = patch.toolRoundLimit;
       if (patch.subagentLimit !== undefined) settings.subagentLimit = patch.subagentLimit;
+      if (patch.taskEndNotification !== undefined)
+        settings.taskEndNotification = patch.taskEndNotification;
       if (patch.ownBridge !== undefined) {
         if (patch.ownBridge.baseUrl !== undefined)
           settings.ownBridge.baseUrl = normalizeOwnBridgeBaseUrl(patch.ownBridge.baseUrl);

@@ -265,6 +265,7 @@ class MainActivity : Activity() {
             // so the log rolled before the user tapped 启动.
             showPage(0)
             refreshHome()
+            handleTaskIntent(intent)
             handler.post(pollRunnable)
             handler.post(logPollRunnable)
             handler.post(loadingTimerRunnable)
@@ -1859,6 +1860,38 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Task-end notification tap (3.0.4): foreground the workbench
+     * and deep-link to the parent conversation the handoff went to.
+     * Service not healthy: just show the shell honestly instead of
+     * pretending to locate the conversation.
+     */
+    private fun handleTaskIntent(intent: Intent?) {
+        val conversationId = intent
+            ?.getStringExtra(TaskNotification.EXTRA_CONVERSATION_ID)
+            ?.takeIf { it.isNotEmpty() && it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' } }
+            ?: return
+        intent.removeExtra(TaskNotification.EXTRA_CONVERSATION_ID)
+        if (healthy) {
+            showWeb(conversationId)
+            return
+        }
+        io.execute {
+            val now = ServiceProbe.isHealthy(Prefs.serviceUrl(this))
+            healthy = now
+            runOnUiThread {
+                refreshHome()
+                if (now) showWeb(conversationId)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTaskIntent(intent)
+    }
+
     private fun openWeb() {
         if (!healthy) {
             // `healthy` is a 3s poll cache and can be stale right after
@@ -1877,7 +1910,7 @@ class MainActivity : Activity() {
         showWeb()
     }
 
-    private fun showWeb() {
+    private fun showWeb(conversationId: String? = null) {
         shell.visibility = View.GONE
         webContainer.visibility = View.VISIBLE
         val url = Prefs.serviceUrl(this)
@@ -1896,9 +1929,21 @@ class MainActivity : Activity() {
         val sameOrigin = originOf(loaded) != null && originOf(loaded) == originOf(url)
         if (webLoadFailed || loaded == null || !sameOrigin) {
             clearWebHistoryOnLoad = true
-            webView.loadUrl(url)
+            // Deep link rides the initial load as #chat/<id>; the web
+            // UI selects that conversation once the workspace loads.
+            webView.loadUrl(
+                if (conversationId != null) "$url#chat/${Uri.encode(conversationId)}" else url,
+            )
         } else {
             webView.onResume()
+            if (conversationId != null) {
+                // Workbench already alive: hash change is the jump,
+                // no reload (a reload would sever live streams).
+                // conversationId is charset-checked in handleTaskIntent.
+                webView.evaluateJavascript(
+                    "location.hash = 'chat/$conversationId'", null,
+                )
+            }
         }
     }
 
@@ -1980,12 +2025,18 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        TaskNotification.activityResumed()
         applyImmersive()
         // Returning from system settings / permission dialogs:
         // re-read every permission state so 设置 reflects grants
         // immediately, whichever page is showing.
         try { refreshPermissionStates() } catch (_: Throwable) {}
         if (currentPage == 0) try { refreshHome() } catch (_: Throwable) {}
+    }
+
+    override fun onPause() {
+        TaskNotification.activityPaused()
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

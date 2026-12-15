@@ -704,6 +704,27 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 ))}
               </div>
             </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>任务结束通知</h3>
+                <p>
+                  后台子代理任务完成或失败、且 App
+                  不在前台时，发一条系统通知（点开定位到对应主对话）；App
+                  正在前台时不弹。审批申请不受影响，仍在应用内弹出。默认开。
+                </p>
+              </div>
+              <Switch
+                checked={settings.taskEndNotification}
+                disabled={saving}
+                label="任务结束通知"
+                onChange={() =>
+                  void save(
+                    { taskEndNotification: !settings.taskEndNotification },
+                    `任务结束通知「${settings.taskEndNotification ? '关' : '开'}」`,
+                  )
+                }
+              />
+            </div>
             <div className="setting-row approval-mode-row">
               <div className="setting-description">
                 <h3>授权档位</h3>

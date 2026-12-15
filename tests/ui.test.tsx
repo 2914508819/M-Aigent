@@ -2371,23 +2371,27 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
     4,
   );
   assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
-  assert.ok(screen.getByRole('heading', { name: '调研娃', exact: true }));
-  // Subagent scheduling (2.9.8): running count/limit in the title,
-  // 运行中/已结束 groups, elapsed + last activity, 安静中 badge,
-  // formatted duration on the finished card, main-conversation entry.
+  // Topology view (3.1.2): parent node + child nodes with status
+  // colors/legend, click node enters its conversation, 详情 selects
+  // the detail card (elapsed/last-activity/安静中/duration live there).
   assert.match(document.body.textContent ?? '', /子代理（运行中 1\/3，深度上限 1）/);
-  assert.ok(screen.getByRole('heading', { name: '运行中（1）', exact: true }));
-  assert.ok(screen.getByRole('heading', { name: '已结束（1）', exact: true }));
+  assert.ok(screen.getByRole('button', { name: /主对话 .*点击进入/ }));
+  assert.ok(screen.getByRole('button', { name: /子代理 调研娃，运行中，点击进入子会话/ }));
+  assert.ok(screen.getByRole('button', { name: /子代理 收尾娃，已完成，点击进入子会话/ }));
+  assert.equal(document.querySelectorAll('.topology-edges path').length, 2);
+  assert.ok(document.querySelector('.topology-edge-flow'));
   assert.match(document.body.textContent ?? '', /已运行 5:0\d/);
   assert.match(document.body.textContent ?? '', /上次活动 3 分钟前/);
   assert.ok(screen.getByText('安静中', { exact: true }));
+  await user.click(screen.getByRole('button', { name: '收尾娃 详情', exact: true }));
   assert.match(document.body.textContent ?? '', /结束 /);
   assert.match(document.body.textContent ?? '', /耗时 2:05/);
+  await user.click(screen.getByRole('button', { name: '调研娃 详情', exact: true }));
   assert.doesNotMatch(document.body.textContent ?? '', /subagent_spawn/);
   assert.ok(screen.getByRole('button', { name: /查看子会话/ }));
-  assert.equal(screen.getAllByRole('button', { name: /查看主会话/ }).length, 2);
+  assert.equal(screen.getAllByRole('button', { name: /查看主会话/ }).length, 1);
   await user.click(screen.getByRole('button', { name: /停止/ }));
-  assert.ok(await screen.findByText('已停止', { exact: true }));
+  await waitFor(() => assert.ok(screen.getAllByText('已停止', { exact: true }).length >= 2));
   assert.match(document.body.textContent ?? '', /调度器运行中/);
   assert.ok(screen.getByRole('button', { name: /新建定时任务/ }));
   assert.equal(screen.queryByRole('button', { name: /演示/ }), null);

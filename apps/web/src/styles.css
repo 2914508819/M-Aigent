@@ -8730,3 +8730,156 @@ select {
     transform: translateY(0);
   }
 }
+
+/* Subagent topology view (3.1.2): parent node left, children right,
+ * status-colored curved edges; running edges flow, dots pulse. */
+.topology-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 4px 0 12px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.topology-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.topology-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.topology-group {
+  position: relative;
+  display: grid;
+  grid-template-columns: 33% 1fr;
+  align-items: center;
+  margin-bottom: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.topology-edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.topology-edge-flow {
+  animation: topology-flow 1.2s linear infinite;
+}
+@keyframes topology-flow {
+  to {
+    stroke-dashoffset: -2.8;
+  }
+}
+.topology-node {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+  background: var(--soft);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.topology-parent {
+  border-color: var(--purple);
+  background: color-mix(in srgb, var(--purple) 12%, var(--surface));
+}
+.topology-children {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-left: 12%;
+}
+.topology-child {
+  padding: 0;
+  background: var(--surface);
+}
+.topology-child.selected {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--purple) 45%, transparent);
+}
+.topology-child-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.topology-detail-chip {
+  flex: none;
+  margin-right: 8px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.topology-dot {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+.topology-dot.parent {
+  background: var(--purple);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--purple) 22%, transparent);
+}
+.topology-dot.pulsing {
+  animation: topology-pulse 1.4s ease-in-out infinite;
+}
+@keyframes topology-pulse {
+  50% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, #8b5cf6 18%, transparent);
+  }
+}
+.topology-node-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.topology-node-text strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.topology-node-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+@media (prefers-reduced-motion: reduce) {
+  .topology-edge-flow,
+  .topology-dot.pulsing {
+    animation: none;
+  }
+}

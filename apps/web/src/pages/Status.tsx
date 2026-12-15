@@ -105,6 +105,9 @@ interface SubagentRecord {
   // startedAt when showing 上次活动.
   lastActivityAt?: string | null;
   durationMs: number | null;
+  // Topology node labels (3.1.2), enriched by /api/status.
+  parentConversationTitle?: string | null;
+  conversationTitle?: string | null;
 }
 interface StatusData {
   tasks: {
@@ -212,6 +215,13 @@ const SUBAGENT_STATUS_LABEL: Record<string, string> = {
   stopped: '已停止',
   interrupted: '已中断',
 };
+const SUBAGENT_STATUS_COLOR: Record<string, string> = {
+  running: '#8b5cf6',
+  completed: '#22c55e',
+  failed: '#ef4444',
+  stopped: '#94a3b8',
+  interrupted: '#f59e0b',
+};
 const TRIGGER_LABEL: Record<string, string> = {
   schedule: '定时',
   manual: '手动',
@@ -261,6 +271,7 @@ export function StatusPage({
   const [confirmDeleteTask, setConfirmDeleteTask] = useState('');
   const [bridgeBusy, setBridgeBusy] = useState('');
   const [confirmBridgeStop, setConfirmBridgeStop] = useState(false);
+  const [selectedSubagentId, setSelectedSubagentId] = useState('');
   async function runBridgeAction(action: BridgeServiceAction) {
     if (bridgeBusy) return;
     setBridgeBusy(action);
@@ -589,6 +600,149 @@ export function StatusPage({
     );
   }
 
+  // Topology view (3.1.2): one block per parent conversation — main
+  // node on the left, its subagent nodes stacked on the right, curved
+  // edges colored by status (running edges flow). Clicking a node
+  // enters that conversation; the 详情 chip selects the record shown
+  // in the detail card below (task/result/stop stay reachable).
+  function subagentMeta(item: SubagentRecord) {
+    const running = item.status === 'running';
+    const startedMs = Date.parse(item.startedAt);
+    const endedMs = item.endedAt ? Date.parse(item.endedAt) : Number.NaN;
+    const elapsedMs = running
+      ? Number.isFinite(startedMs)
+        ? Math.max(0, nowMs - startedMs)
+        : item.durationMs
+      : (item.durationMs ??
+        (Number.isFinite(startedMs) && Number.isFinite(endedMs) ? endedMs - startedMs : null));
+    const lastActivityMs = Date.parse(item.lastActivityAt ?? item.endedAt ?? item.startedAt ?? '');
+    const quiet =
+      running && Number.isFinite(lastActivityMs) && nowMs - lastActivityMs >= SUBAGENT_QUIET_MS;
+    return { running, elapsedMs, lastActivityMs, quiet, duration: formatDurationMs(elapsedMs) };
+  }
+
+  function renderSubagentTopology() {
+    const visible = [...runningSubagents, ...finishedSubagents.slice(0, 20)];
+    const groups = new Map<string, SubagentRecord[]>();
+    for (const item of visible) {
+      const key = item.parentConversationId || 'unknown';
+      groups.set(key, [...(groups.get(key) ?? []), item]);
+    }
+    const selected = visible.find((item) => item.id === selectedSubagentId) ?? visible[0] ?? null;
+    return (
+      <>
+        <div className="topology-legend" aria-label="子代理状态图例">
+          {Object.entries(SUBAGENT_STATUS_LABEL).map(([status, label]) => (
+            <span key={status}>
+              <i style={{ background: SUBAGENT_STATUS_COLOR[status] }} />
+              {label}
+            </span>
+          ))}
+        </div>
+        {[...groups.entries()].map(([parentId, items]) => {
+          const rows = items.length;
+          const parentTitle =
+            items.find((item) => item.parentConversationTitle)?.parentConversationTitle || '主对话';
+          const project = items[0].projectId || projectId;
+          return (
+            <div className="topology-group" key={parentId}>
+              <svg
+                className="topology-edges"
+                viewBox={`0 0 100 ${rows * 10}`}
+                preserveAspectRatio="none"
+                aria-hidden="true"
+              >
+                {items.map((item, index) => {
+                  const y = index * 10 + 5;
+                  const mid = (rows * 10) / 2;
+                  return (
+                    <path
+                      key={item.id}
+                      d={`M 33 ${mid} C 39 ${mid}, 39 ${y}, 45 ${y}`}
+                      fill="none"
+                      stroke={SUBAGENT_STATUS_COLOR[item.status] ?? '#94a3b8'}
+                      strokeWidth={item.status === 'running' ? 0.55 : 0.4}
+                      strokeDasharray={item.status === 'running' ? '1.6 1.2' : undefined}
+                      className={item.status === 'running' ? 'topology-edge-flow' : ''}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  );
+                })}
+              </svg>
+              <button
+                type="button"
+                className="topology-node topology-parent"
+                aria-label={`主对话 ${parentTitle}，点击进入`}
+                onClick={() => onOpenConversation?.(project, parentId)}
+              >
+                <span className="topology-dot parent" />
+                <span className="topology-node-text">
+                  <strong>{parentTitle}</strong>
+                  <small>主对话 · {items.length} 个子代理</small>
+                </span>
+              </button>
+              <div className="topology-children">
+                {items.map((item) => {
+                  const meta = subagentMeta(item);
+                  const color = SUBAGENT_STATUS_COLOR[item.status] ?? '#94a3b8';
+                  return (
+                    <div
+                      key={item.id}
+                      className={`topology-node topology-child${selected?.id === item.id ? ' selected' : ''}`}
+                      style={{ borderColor: color }}
+                    >
+                      <button
+                        type="button"
+                        className="topology-child-main"
+                        aria-label={`子代理 ${item.label}，${SUBAGENT_STATUS_LABEL[item.status] ?? item.status}，点击进入子会话`}
+                        onClick={() => {
+                          setSelectedSubagentId(item.id);
+                          if (item.conversationId)
+                            onOpenConversation?.(item.projectId || projectId, item.conversationId);
+                        }}
+                      >
+                        <span
+                          className={`topology-dot${meta.running ? ' pulsing' : ''}`}
+                          style={{ background: color }}
+                        />
+                        <span className="topology-node-text">
+                          <strong>{item.label}</strong>
+                          <small style={{ color }}>
+                            {SUBAGENT_STATUS_LABEL[item.status] ?? item.status}
+                            {meta.quiet ? ' · 安静中' : ''}
+                            {meta.duration
+                              ? meta.running
+                                ? ` · 已运行 ${meta.duration}`
+                                : ` · 耗时 ${meta.duration}`
+                              : ''}
+                          </small>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="topology-detail-chip"
+                        aria-label={`${item.label} 详情`}
+                        onClick={() => setSelectedSubagentId(item.id)}
+                      >
+                        详情
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        {selected && (
+          <>
+            <h4 className="status-section-title">节点详情</h4>
+            <div className="task-list">{renderSubagentCard(selected)}</div>
+          </>
+        )}
+      </>
+    );
+  }
+
   const tabs = [
     { id: 'tasks' as const, label: '任务', icon: ListTodo, count: data?.tasks.active.length },
     { id: 'permissions' as const, label: '授权', icon: KeyRound },
@@ -657,22 +811,7 @@ export function StatusPage({
                   完成后交接给主代理汇总；任务流记录在这里。
                 </p>
               ) : (
-                <>
-                  {runningSubagents.length > 0 && (
-                    <>
-                      <h4 className="status-section-title">运行中（{runningSubagents.length}）</h4>
-                      <div className="task-list">{runningSubagents.map(renderSubagentCard)}</div>
-                    </>
-                  )}
-                  {finishedSubagents.length > 0 && (
-                    <>
-                      <h4 className="status-section-title">已结束（{finishedSubagents.length}）</h4>
-                      <div className="task-list">
-                        {finishedSubagents.slice(0, 20).map(renderSubagentCard)}
-                      </div>
-                    </>
-                  )}
-                </>
+                renderSubagentTopology()
               )}
 
               <div className="list-toolbar">

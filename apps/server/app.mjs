@@ -1979,7 +1979,24 @@ export async function createApp(options = {}) {
               logs: await capabilities.listToolLogs(50),
               scheduled: scheduler ? scheduler.list().tasks : [],
               scheduledRuns: scheduler ? scheduler.list().runs : [],
-              subagents: subagentManager ? subagentManager.list() : [],
+              subagents: await (async () => {
+                const records = subagentManager ? subagentManager.list() : [];
+                if (!records.length) return records;
+                // Topology view (3.1.2): node labels need real
+                // conversation titles, not raw ids.
+                let titles = new Map();
+                try {
+                  const { conversations } = await chatStore.listConversations();
+                  titles = new Map(conversations.map((c) => [c.id, c.title]));
+                } catch {}
+                return records.map((item) => ({
+                  ...item,
+                  parentConversationTitle: titles.get(item.parentConversationId) ?? null,
+                  conversationTitle: item.conversationId
+                    ? (titles.get(item.conversationId) ?? null)
+                    : null,
+                }));
+              })(),
               subagentLimit: settings.subagentLimit ?? 3,
               timezone: Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'local',
               scheduledNote: scheduler

@@ -323,8 +323,7 @@ export function App() {
     // Browser handover wake turn running server-side (2.7.19).
     chats.wakeActive.has(activeConversation.id);
   // Permission tier of the active conversation, reported up by the
-  // chat page: under 完全权限 the subbar goes silent (tool name +
-  // risk only) and work runs in the background via subagents. No
+  // chat page. No
   // turn timer any more (2.9.5) — the right end of the bar is the
   // subagent monitor ring.
   const [chatPermissionMode, setChatPermissionMode] = useState<PermissionMode | null>(null);
@@ -1331,8 +1330,10 @@ export function App() {
             </header>
             {/* Secondary chat bar: ONLY what the AI is doing right now
                 (thinking / asking permission / tool call / replying /
-                idle). Tool calls read 工具：中文名 [风险]; under
-                完全权限 that is all (background silent mode). The
+                idle). The label is the current pipeline stage with
+                its target （正在思考/测试 xx 功能/修复 xx/正在回复）,
+                the detail the recent stage trail — never a bare
+                tool name stuck on screen. The
                 right end is the subagent monitor ring — spinning
                 while a subagent works, plain ring when none, click
                 for the subagent conversation items. No timer. */}

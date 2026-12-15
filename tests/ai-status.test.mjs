@@ -14,8 +14,8 @@ const streaming = (overrides = {}) => ({
 
 test('AI 状态派生：空闲/思考/回复', () => {
   assert.deepEqual(deriveAiStatus(false, undefined), { kind: 'idle', label: '空闲' });
-  assert.equal(deriveAiStatus(true, streaming()).label, '思考问题');
-  assert.equal(deriveAiStatus(true, streaming({ reasoning: '想想' })).label, '思考问题');
+  assert.equal(deriveAiStatus(true, streaming()).label, '正在思考');
+  assert.equal(deriveAiStatus(true, streaming({ reasoning: '想想' })).label, '正在思考');
   assert.equal(
     deriveAiStatus(true, streaming({ text: '你好', timeline: [{ kind: 'text', text: '你好' }] }))
       .label,
@@ -36,7 +36,7 @@ test('AI 状态派生：空闲/思考/回复', () => {
         ],
       }),
     ).label,
-    '思考问题',
+    '正在思考',
   );
 });
 
@@ -61,13 +61,12 @@ test('AI 状态派生：申请权限优先于工具执行', () => {
     }),
   );
   assert.equal(status.kind, 'approval');
-  assert.equal(status.label, '申请权限');
-  assert.match(status.detail, /工具：执行命令 \[执行\]/);
+  assert.equal(status.label, '等待授权');
+  assert.match(status.detail, /工序：/);
 });
 
-test('AI 状态派生：完全权限后台静默，只报工具名与风险', () => {
-  // Tool running under full access: 正在思考 · 工具：网页脚本 [写入],
-  // no arguments, no step counts, no English ID.
+test('AI 状态派生：流水线工序，不卡工具名', () => {
+  // Tool running: the stage names the work + target, never 工具：….
   const running = deriveAiStatus(
     true,
     streaming({
@@ -83,9 +82,9 @@ test('AI 状态派生：完全权限后台静默，只报工具名与风险', ()
     }),
     'full',
   );
-  assert.equal(running.label, '正在思考');
-  assert.equal(running.detail, '工具：网页脚本 [写入]');
-  // Between rounds the last tool stays named while thinking.
+  assert.equal(running.label, '在网页执行脚本');
+  assert.equal(running.detail, '工序：在网页执行脚本');
+  // Between rounds it returns to 正在思考; the trail keeps history.
   const between = deriveAiStatus(
     true,
     streaming({
@@ -104,7 +103,7 @@ test('AI 状态派生：完全权限后台静默，只报工具名与风险', ()
     'full',
   );
   assert.equal(between.label, '正在思考');
-  assert.equal(between.detail, '工具：网页脚本 [写入]');
+  assert.equal(between.detail, '工序：在网页执行脚本 → 正在思考');
   // Approval under full access (subagent-raised) stays one line too.
   const approval = deriveAiStatus(
     true,
@@ -124,21 +123,21 @@ test('AI 状态派生：完全权限后台静默，只报工具名与风险', ()
     }),
     'full',
   );
-  assert.equal(approval.label, '申请权限');
-  assert.equal(approval.detail, '工具：执行命令 [执行]');
+  assert.equal(approval.label, '等待授权');
+  assert.equal(approval.detail, '工序：整理文件');
 });
 
-test('AI 状态派生：工具动词与未知工具回退', () => {
+test('AI 状态派生：工序目标与未知工具回退', () => {
   const write = deriveAiStatus(
     true,
     streaming({
       toolSteps: [
-        { callId: 'c1', name: 'file_write', argumentsSummary: 'src/a.ts', risk: 'write', status: 'running' },
+        { callId: 'c1', name: 'file_write', argumentsSummary: 'path=src/a.ts content=<9 bytes>', risk: 'write', status: 'running' },
       ],
     }),
   );
-  assert.equal(write.label, '编写文件');
-  assert.match(write.detail, /src\/a\.ts/);
+  assert.equal(write.label, '编写 a.ts');
+  assert.match(write.detail, /工序：编写 a\.ts/);
   const unknown = deriveAiStatus(
     true,
     streaming({
@@ -147,7 +146,7 @@ test('AI 状态派生：工具动词与未知工具回退', () => {
       ],
     }),
   );
-  assert.equal(unknown.label, '执行工具');
+  assert.match(unknown.label, /^执行/);
   assert.match(unknown.detail, /mcp_thing/);
   const host = deriveAiStatus(
     true,
@@ -158,6 +157,48 @@ test('AI 状态派生：工具动词与未知工具回退', () => {
     }),
   );
   assert.equal(host.label, '操作手机界面');
+});
+
+
+test('AI 状态派生：流水线工序带目标（执行/测试/修复/回复）', () => {
+  const step = (callId, name, argumentsSummary, status) => ({
+    callId, name, argumentsSummary, risk: 'execute', status,
+  });
+  // Shell commands classify by what they do, with the target named.
+  const testing = deriveAiStatus(true, streaming({
+    toolSteps: [step('c1', 'shell_exec', 'command=node --test tests/ai-status.test.mjs', 'running')],
+  }), 'full');
+  assert.equal(testing.label, '测试 ai-status 功能');
+  const building = deriveAiStatus(true, streaming({
+    toolSteps: [step('c1', 'shell_exec', 'command=npm run build', 'running')],
+  }), 'full');
+  assert.equal(building.label, '构建项目');
+  const probing = deriveAiStatus(true, streaming({
+    toolSteps: [step('c1', 'shell_exec', 'command=grep -rn deriveAiStatus apps/web/src/App.tsx', 'running')],
+  }), 'full');
+  assert.equal(probing.label, '排查 App.tsx');
+  // Failed test -> thinking about the failure, then fixing the file.
+  const afterFail = deriveAiStatus(true, streaming({
+    toolSteps: [step('c1', 'shell_exec', 'command=npm test', 'failed')],
+  }), 'full');
+  assert.equal(afterFail.label, '排查失败原因');
+  const fixing = deriveAiStatus(true, streaming({
+    toolSteps: [
+      step('c1', 'shell_exec', 'command=npm test', 'failed'),
+      step('c2', 'file_write', 'path=apps/web/src/App.tsx content=<128 bytes>', 'running'),
+    ],
+  }), 'full');
+  assert.equal(fixing.label, '修复 App.tsx 问题');
+  assert.equal(fixing.detail, '工序：测试功能 → 修复 App.tsx 问题');
+  // Stale running step must not cover streaming reply text.
+  const replying = deriveAiStatus(true, streaming({
+    text: '改好了',
+    timeline: [{ kind: 'tool', callId: 'c1' }, { kind: 'text', text: '改好了' }],
+    toolSteps: [step('c1', 'shell_exec', 'command=npm test', 'running')],
+  }), 'full');
+  assert.equal(replying.kind, 'replying');
+  assert.equal(replying.label, '正在回复');
+  assert.equal(replying.detail, '工序：测试功能 → 正在回复');
 });
 
 test('子代理监视器排序：运行中在前（先派的先），其后最近完成', () => {

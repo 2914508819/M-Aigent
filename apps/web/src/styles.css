@@ -1169,36 +1169,65 @@ select {
   display: none;
 }
 /* Image attachments show a thumbnail (no filename) so several picked
-   images can be told apart; click opens the fullscreen preview. */
+   images can be told apart; click opens the fullscreen preview.
+   Fixed 72x72 square (3.0.7): the chip, preview button and img all pin
+   the same size with flex:none so nothing squashes the thumbnail, and
+   the remove X stays a small 20px black circle in the top-right corner.
+   Specificity here must beat the legacy .attachment-thumb rule below. */
 .attachment-chip-image {
   position: relative;
+  flex: 0 0 auto;
+  width: 72px;
+  height: 72px;
   padding: 0;
   background: none;
   border-radius: 16px;
 }
 .attachment-chip-image .attachment-chip-preview {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
   padding: 0;
   border-radius: 16px;
   overflow: hidden;
   line-height: 0;
 }
-.attachment-thumb {
-  width: 64px;
-  height: 64px;
+.attachment-chip-image .attachment-thumb {
+  flex: none;
+  width: 72px;
+  height: 72px;
+  min-width: 72px;
+  min-height: 72px;
+  max-width: 72px;
+  max-height: 72px;
+  aspect-ratio: 1 / 1;
   object-fit: cover;
+  object-position: center;
   border-radius: 16px;
   display: block;
 }
 .attachment-chip-image .attachment-chip-remove {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 5px;
+  right: 5px;
+  flex: none;
   width: 20px;
   height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  max-width: 20px;
+  max-height: 20px;
+  padding: 0;
   border-radius: 50%;
   background: rgba(0, 0, 0, 0.72);
   color: #fff;
   z-index: 1;
+}
+.attachment-chip-image .attachment-chip-remove svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
 }
 .message-attachment {
   margin-top: 8px;
@@ -6285,12 +6314,6 @@ select {
 }
 
 /* Attachments & media (0.1.6.0) */
-.attachment-thumb {
-  width: 36px;
-  height: 36px;
-  object-fit: cover;
-  border-radius: 8px;
-}
 .attachment-chip-name {
   display: inline-flex;
   flex-direction: column;

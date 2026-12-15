@@ -5487,6 +5487,13 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
   assert.equal(thumb.getAttribute('alt'), '');
   assert.equal(chip.textContent?.includes('照片.jpg'), false);
   assert.equal(document.querySelector('.attachment-chip-name'), null);
+  // 3.0.7: thumbnail is a fixed 72x72 square and the remove X a small
+  // 20px circle; no legacy rule may shrink the thumb back to 36px.
+  const { readFileSync } = await import('node:fs');
+  const thumbStyles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.match(thumbStyles, /\.attachment-chip-image \.attachment-thumb \{[\s\S]*?width: 72px;[\s\S]*?height: 72px;/);
+  assert.match(thumbStyles, /\.attachment-chip-image \.attachment-chip-remove \{[\s\S]*?width: 20px;[\s\S]*?height: 20px;/);
+  assert.doesNotMatch(thumbStyles, /^\.attachment-thumb \{/m);
   await user.click(chip);
   assert.ok(await screen.findByRole('dialog', { name: '预览 照片.jpg' }));
   await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));

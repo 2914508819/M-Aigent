@@ -5477,11 +5477,15 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
     view = render(<ChatPage {...base} conversation={conversationA} />);
   });
   const textbox = () => screen.getByRole('textbox', { name: '消息内容' }) as HTMLTextAreaElement;
-  // Carried attachment restored on mount as a click-to-preview chip:
-  // no thumbnail, no filename shown (3.0.5).
+  // Carried attachment restored on mount: image shows a thumbnail
+  // (so several picks can be told apart), click opens the preview,
+  // and the filename is never shown (3.0.6).
   const chip = screen.getByRole('button', { name: '预览附件 照片.jpg', exact: true });
-  assert.equal(chip.textContent?.trim(), '图片 · 点开预览');
-  assert.equal(document.querySelector('.attachment-thumb'), null);
+  const thumb = chip.querySelector('img.attachment-thumb') as HTMLImageElement | null;
+  assert.ok(thumb);
+  assert.match(thumb.getAttribute('src') ?? '', /\/api\/attachments\/draft-conv-a\/att-1$/);
+  assert.equal(thumb.getAttribute('alt'), '');
+  assert.equal(chip.textContent?.includes('照片.jpg'), false);
   assert.equal(document.querySelector('.attachment-chip-name'), null);
   await user.click(chip);
   assert.ok(await screen.findByRole('dialog', { name: '预览 照片.jpg' }));

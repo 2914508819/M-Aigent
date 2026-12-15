@@ -2386,16 +2386,33 @@ export function ChatPage({
             {attachments.length > 0 && (
               <div className="attachment-list">
                 {attachments.map((item, index) => (
-                  <span className="attachment-chip" key={item.ref.id}>
+                  <span
+                    className={`attachment-chip${item.ref.kind === 'image' ? ' attachment-chip-image' : ''}`}
+                    key={item.ref.id}
+                  >
                     <button
                       type="button"
                       className="attachment-chip-preview"
                       aria-label={`预览附件 ${item.ref.name}`}
-                      title={item.ref.name}
                       onClick={() => setPreviewAttachment(item.ref)}
                     >
-                      <FileText size={13} aria-hidden="true" />
-                      <span>
+                      {item.ref.kind === 'image' ? (
+                        // Thumbnail so several picked images can be told
+                        // apart at a glance; click opens the fullscreen
+                        // preview. Filename is never shown (3.0.6).
+                        <img
+                          className="attachment-thumb"
+                          src={attachmentUrl(conversation.id, item.ref.id)}
+                          alt=""
+                          draggable={false}
+                          onError={(event) => {
+                            event.currentTarget.style.display = 'none';
+                            event.currentTarget.nextElementSibling?.removeAttribute('hidden');
+                          }}
+                        />
+                      ) : null}
+                      <span hidden={item.ref.kind === 'image'}>
+                        <FileText size={13} aria-hidden="true" />
                         {item.ref.kind === 'image'
                           ? '图片'
                           : item.ref.kind === 'video'
@@ -2408,6 +2425,7 @@ export function ChatPage({
                     </button>
                     <button
                       type="button"
+                      className="attachment-chip-remove"
                       aria-label={`移除附件 ${item.ref.name}`}
                       onClick={() => setAttachments((items) => items.filter((_, i) => i !== index))}
                     >

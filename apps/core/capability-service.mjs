@@ -403,6 +403,27 @@ export async function createCapabilityService(options) {
         return { ok: false, skipped: true, reason: 'bridge_unavailable' };
       }
     },
+    // Reply-done system notification (3.1.0): Node posts it itself
+    // when a conversation reply completes, via host.notify (the
+    // heads-up channel with the inline reply button; the host
+    // skips it while the app is foreground). Gated by the
+    // replyDoneNotification setting (default on); every failure is
+    // a silent skip, never a throw into the reply path.
+    async notifyReplyDone(payload, { coveredByTaskNotification = false } = {}) {
+      try {
+        const settings = await toolSettings.get();
+        if (settings.replyDoneNotification === false)
+          return { ok: false, skipped: true, reason: 'disabled' };
+        // Subagent handoff summary: the task-end notification for
+        // the same event already pinged — don't double-notify.
+        // If that toggle is off, this one still covers it.
+        if (coveredByTaskNotification && settings.taskEndNotification !== false)
+          return { ok: false, skipped: true, reason: 'task_notification' };
+        return await ownBridgeClient.invoke('host.notify', payload ?? {});
+      } catch {
+        return { ok: false, skipped: true, reason: 'bridge_unavailable' };
+      }
+    },
     // One live-preview frame for the webpage card window (2.7.19).
     async browserPreview() {
       return ownBridgeClient.invoke('host.browser.preview', {});
@@ -435,6 +456,7 @@ export async function createCapabilityService(options) {
         toolRoundLimit: settings.toolRoundLimit === undefined ? 50 : settings.toolRoundLimit,
         subagentLimit: settings.subagentLimit === undefined ? 3 : settings.subagentLimit,
         taskEndNotification: settings.taskEndNotification !== false,
+        replyDoneNotification: settings.replyDoneNotification !== false,
         agentLoopConnected: true,
       };
     },

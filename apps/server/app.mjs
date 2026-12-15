@@ -23,7 +23,7 @@ import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 import { Scheduler } from './scheduler.mjs';
 import { SubagentManager } from './subagents.mjs';
-import { buildTaskEndNotification } from './task-notification.mjs';
+import { buildReplyDoneNotification, buildTaskEndNotification } from './task-notification.mjs';
 import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
 import {
   probeService,
@@ -682,6 +682,17 @@ export async function createApp(options = {}) {
   };
   const attachmentStore = new AttachmentStore(adapter.dataDirectory ?? dataDirectory);
 
+  // Reply-done notification (3.1.0): Node posts it itself when a
+  // conversation reply completes (normal send, wake turn, scheduled
+  // task) — the model never has to remember host_notify. Fire and
+  // forget; notifyReplyDone never throws, and the host skips it
+  // while the app is in the foreground.
+  const notifyReplyDone = (conversationId, replyText, options) => {
+    void capabilities
+      .notifyReplyDone(buildReplyDoneNotification(conversationId, replyText), options)
+      .catch(() => {});
+  };
+
   // Scheduled tasks: each run opens a fresh conversation in the task's
   // project and runs the agent loop unattended (approval-needing tools
   // are auto-denied and recorded, never left hanging).
@@ -749,6 +760,7 @@ export async function createApp(options = {}) {
         },
         anchorUserMessageId: userMessageId,
       });
+      notifyReplyDone(conversationId, reply.content);
       return { conversationId };
     } catch (error) {
       const partial =
@@ -955,6 +967,7 @@ export async function createApp(options = {}) {
       };
       let history = await modelHistory(conversationId, conversation.messages);
       let anchorUserMessageId = userMessageId;
+      let lastReplyContent = '';
       for (;;) {
         const reply = await runAgentLoop({
           modelGateway,
@@ -983,6 +996,7 @@ export async function createApp(options = {}) {
             live.reasoning += text;
           },
         });
+        lastReplyContent = reply.content || '';
         await chatStore.appendAssistantMessage(conversationId, {
           text: reply.content || '（模型没有返回文本）',
           toolSteps: reply.toolStepDetails,
@@ -1019,6 +1033,9 @@ export async function createApp(options = {}) {
         ];
         anchorUserMessageId = appends.at(-1)?.id ?? anchorUserMessageId;
       }
+      notifyReplyDone(conversationId, lastReplyContent, {
+        coveredByTaskNotification: options.kind === 'subagent',
+      });
       return true;
     } catch (error) {
       const partial =
@@ -1665,6 +1682,7 @@ export async function createApp(options = {}) {
         appendedTurns: replies.length - 1,
         clientConnected,
       });
+      notifyReplyDone(conversationId, replies.at(-1)?.reply.content);
     } catch (error) {
       finished = true;
       const stopped = controller.signal.aborted || error?.code === 'MODEL_STREAM_STOPPED';
@@ -2712,8 +2730,8 @@ export async function createApp(options = {}) {
               model:
                 typeof payload.model === 'string' && payload.model
                   ? payload.model
-                  : ([...messages].reverse().find((message) => message.stats?.model)?.stats
-                      .model ?? process.env.MAIGENT_MODEL),
+                  : ([...messages].reverse().find((message) => message.stats?.model)?.stats.model ??
+                    process.env.MAIGENT_MODEL),
               toolsEnabled: payload.toolsEnabled,
               reasoningEffort: payload.reasoningEffort,
               fastMode: payload.fastMode === true,

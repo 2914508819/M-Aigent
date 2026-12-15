@@ -5,7 +5,10 @@ import path from 'node:path';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createApp } from '../apps/server/app.mjs';
 import { SubagentManager } from '../apps/server/subagents.mjs';
-import { buildTaskEndNotification } from '../apps/server/task-notification.mjs';
+import {
+  buildReplyDoneNotification,
+  buildTaskEndNotification,
+} from '../apps/server/task-notification.mjs';
 import { OWN_BRIDGE_CAPABILITIES, ownBridgeToolDefinitions } from '../apps/core/own-bridge.mjs';
 import { ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../apps/shared/chat-contract.mjs';
 
@@ -204,7 +207,7 @@ test('子代理管理器：终态触发 onTerminal，停止不触发，中断只
 // Full app with a mock own bridge: terminal state must invoke
 // host.task.notify; the setting gates it; a dead bridge changes
 // nothing about completion or handoff.
-async function fixture(t, { failInvoke = false } = {}) {
+async function fixture(t, { failInvoke = false, capabilities = ['host.task.notify'] } = {}) {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-tasknotify-app-'));
   const rootDirectory = path.join(temporary, 'root');
   const dataDirectory = path.join(temporary, 'data');
@@ -225,7 +228,7 @@ async function fixture(t, { failInvoke = false } = {}) {
             JSON.stringify({
               protocol: 1,
               host: { name: 'fake host', version: '3.0.4' },
-              capabilities: ['host.task.notify'],
+              capabilities,
             }),
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
@@ -265,6 +268,11 @@ async function fixture(t, { failInvoke = false } = {}) {
             ],
           };
         if (user.includes('子任务')) return { model: 'fake/m', content: '汇报结果：一切正常' };
+        if (user.includes('你好'))
+          return {
+            model: 'fake/m',
+            content: '第一泡先说结论。<message_break/>**最后一泡**：细节在这里。',
+          };
         return { model: 'fake/m', content: '普通回复' };
       },
     },
@@ -275,10 +283,10 @@ async function fixture(t, { failInvoke = false } = {}) {
     await rm(temporary, { recursive: true, force: true });
   });
   const url = `http://127.0.0.1:${app.address().port}`;
-  const send = async () => {
+  const send = async (text = '派活', id = 'm1') => {
     const response = await fetch(
       `${url}/api/conversations/${ROOT_CONVERSATION_ID}/messages/stream`,
-      { method: 'POST', headers, body: JSON.stringify({ id: 'm1', text: '派活' }) },
+      { method: 'POST', headers, body: JSON.stringify({ id, text }) },
     );
     assert.ok([200, 201].includes(response.status), await response.text());
   };
@@ -337,4 +345,61 @@ test('任务结束通知：桥失败不影响子代理完成与交接', async (t
   });
   await f.waitHandoff();
   assert.equal(f.invokes.length, 1, 'one attempt, no retry storm');
+});
+
+test('回复完成通知文案：标题固定，正文截回复最后一泡', () => {
+  const payload = buildReplyDoneNotification(
+    'conv-1',
+    '第一泡。<message_break/>## 最后一泡\n\n**重点** [链接](https://example.com) ' +
+      '长'.repeat(300),
+  );
+  assert.equal(payload.title, '当前有一个对话已完成回复');
+  assert.match(payload.text, /^最后一泡 重点 链接 长/);
+  assert.ok(payload.text.length <= 161, `excerpt truncated: ${payload.text.length}`);
+  assert.equal(payload.conversationId, 'conv-1');
+  assert.equal(payload.id, 'reply-done-conv-1');
+  assert.equal(payload.onlyWhenBackground, true);
+  assert.equal(
+    buildReplyDoneNotification('conv-1', '').text,
+    '当前有一个对话已完成回复',
+    'empty reply falls back to the fixed line',
+  );
+});
+
+test('回复完成通知：普通回复完成经桥发 host.notify，定位当前对话', async (t) => {
+  const f = await fixture(t, { capabilities: ['host.notify', 'host.task.notify'] });
+  const settings = await f.getJson('/api/tools/settings');
+  assert.equal(settings.replyDoneNotification, true, 'default on');
+  await f.send('你好');
+  await waitFor(() => f.invokes.length === 1);
+  assert.equal(f.invokes[0].capability, 'host.notify');
+  assert.equal(f.invokes[0].arguments.title, '当前有一个对话已完成回复');
+  assert.equal(f.invokes[0].arguments.text, '最后一泡：细节在这里。');
+  assert.equal(f.invokes[0].arguments.conversationId, ROOT_CONVERSATION_ID);
+  assert.equal(f.invokes[0].arguments.id, `reply-done-${ROOT_CONVERSATION_ID}`);
+  assert.equal(f.invokes[0].arguments.onlyWhenBackground, true);
+});
+
+test('回复完成通知：开关关闭后不发，设置持久化回显', async (t) => {
+  const f = await fixture(t, { capabilities: ['host.notify', 'host.task.notify'] });
+  const put = await fetch(`${f.url}/api/tools/settings`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ replyDoneNotification: false }),
+  });
+  assert.equal(put.status, 200);
+  assert.equal((await put.json()).replyDoneNotification, false);
+  await f.send('你好');
+  await waitFor(async () => {
+    const parent = await f.getJson(`/api/conversations/${ROOT_CONVERSATION_ID}`);
+    return parent.conversation.messages.some((message) => message.text.includes('最后一泡'));
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(f.invokes.length, 0, 'disabled setting sends nothing');
+  const bad = await fetch(`${f.url}/api/tools/settings`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ replyDoneNotification: 'yes' }),
+  });
+  assert.equal(bad.status, 400);
 });

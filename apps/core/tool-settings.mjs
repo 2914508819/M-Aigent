@@ -152,6 +152,7 @@ export function publicToolSettings(settings) {
     toolRoundLimit: rest.toolRoundLimit,
     subagentLimit: rest.subagentLimit,
     taskEndNotification: rest.taskEndNotification !== false,
+    replyDoneNotification: rest.replyDoneNotification !== false,
     tools: rest.tools ?? {},
     // Own bridge host config: token is write-only, never echoed.
     ownBridge: {
@@ -251,6 +252,8 @@ export class ToolSettingsStore {
       // Task-end system notification (3.0.4): default on; only an
       // explicit false in the settings file turns it off.
       taskEndNotification: parsed?.taskEndNotification !== false,
+      // Reply-done system notification (3.1.0): default on.
+      replyDoneNotification: parsed?.replyDoneNotification !== false,
       tools,
       ownBridge,
     };
@@ -278,6 +281,7 @@ export class ToolSettingsStore {
           'toolRoundLimit',
           'subagentLimit',
           'taskEndNotification',
+          'replyDoneNotification',
           'tools',
           'ownBridge',
         ].includes(key)
@@ -309,6 +313,11 @@ export class ToolSettingsStore {
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'subagentLimit 仅接受 1、2、3 或 5。');
     if (patch.taskEndNotification !== undefined && typeof patch.taskEndNotification !== 'boolean')
       throw failure(400, 'INVALID_TOOL_SETTINGS', 'taskEndNotification 应为布尔值。');
+    if (
+      patch.replyDoneNotification !== undefined &&
+      typeof patch.replyDoneNotification !== 'boolean'
+    )
+      throw failure(400, 'INVALID_TOOL_SETTINGS', 'replyDoneNotification 应为布尔值。');
     if (patch.tools !== undefined) {
       if (!record(patch.tools) || Object.keys(patch.tools).length > 256)
         throw failure(400, 'INVALID_TOOL_SETTINGS', 'tools 应为工具开关对象。');
@@ -364,6 +373,8 @@ export class ToolSettingsStore {
       if (patch.subagentLimit !== undefined) settings.subagentLimit = patch.subagentLimit;
       if (patch.taskEndNotification !== undefined)
         settings.taskEndNotification = patch.taskEndNotification;
+      if (patch.replyDoneNotification !== undefined)
+        settings.replyDoneNotification = patch.replyDoneNotification;
       if (patch.ownBridge !== undefined) {
         if (patch.ownBridge.baseUrl !== undefined)
           settings.ownBridge.baseUrl = normalizeOwnBridgeBaseUrl(patch.ownBridge.baseUrl);

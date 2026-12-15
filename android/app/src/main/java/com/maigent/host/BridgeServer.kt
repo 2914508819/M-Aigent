@@ -346,6 +346,16 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun notify(args: JSONObject): JSONObject {
+        // Reply-done notifications (3.1.0) are posted by Node itself
+        // on every completed reply; while the app is foreground the
+        // user is already looking at it, so skip instead of pinging.
+        // A skip is still ok=true, never a failure for the service.
+        if (args.optBoolean("onlyWhenBackground", false) && TaskNotification.inForeground) {
+            return ok(
+                "通知未发送（foreground）",
+                JSONObject().put("posted", false).put("reason", "foreground"),
+            )
+        }
         val title = args.optString("title", "M·Aigent").take(120)
         val text = args.optString("text").take(2000)
         if (text.isEmpty()) return fail("INVALID_ARGUMENT", "notify 需要 text。")
@@ -391,7 +401,7 @@ class BridgeServer(private val context: Context) {
             )
         }
         manager.notify(notificationId, builder.build())
-        return ok("通知已发送：$title")
+        return ok("通知已发送：$title", JSONObject().put("posted", true))
     }
 
     /**

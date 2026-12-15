@@ -725,6 +725,27 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 }
               />
             </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>回复完成通知</h3>
+                <p>
+                  对话回复完成、且 App
+                  不在前台时，发一条系统通知（标题「当前有一个对话已完成回复」，正文截取回复最后一条，点开定位到该对话，也可直接在通知里回复）；App
+                  正在前台时不弹。默认开。
+                </p>
+              </div>
+              <Switch
+                checked={settings.replyDoneNotification}
+                disabled={saving}
+                label="回复完成通知"
+                onChange={() =>
+                  void save(
+                    { replyDoneNotification: !settings.replyDoneNotification },
+                    `回复完成通知「${settings.replyDoneNotification ? '关' : '开'}」`,
+                  )
+                }
+              />
+            </div>
             <div className="setting-row approval-mode-row">
               <div className="setting-description">
                 <h3>授权档位</h3>

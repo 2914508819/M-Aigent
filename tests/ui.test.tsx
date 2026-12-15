@@ -337,6 +337,8 @@ globalThis.fetch = async (input, options) => {
     if ('subagentLimit' in body) toolSettingsState.subagentLimit = body.subagentLimit;
     if ('taskEndNotification' in body)
       toolSettingsState.taskEndNotification = body.taskEndNotification;
+    if ('replyDoneNotification' in body)
+      toolSettingsState.replyDoneNotification = body.replyDoneNotification;
     if (body.tools)
       for (const [key, value] of Object.entries<any>(body.tools))
         toolSettingsState.tools[key] = { enabled: value.enabled };
@@ -1294,6 +1296,7 @@ beforeEach(() => {
     toolRoundLimit: 50,
     subagentLimit: 3,
     taskEndNotification: true,
+    replyDoneNotification: true,
     tools: {},
     ownBridge: { baseUrl: 'http://127.0.0.1:3190', configured: false, tokenConfigured: false },
   };
@@ -3077,6 +3080,13 @@ test('设置页授权档位保存到后端并回显，失败回滚', async () =>
       'false',
     ),
   );
+  // Reply-done notification switch (3.1.0): default on, saves too.
+  assert.match(document.body.textContent ?? '', /回复完成通知/);
+  const replyNotify = screen.getByRole('switch', { name: '回复完成通知', exact: true });
+  await waitFor(() => assert.equal(replyNotify.getAttribute('aria-checked'), 'true'));
+  await user.click(replyNotify);
+  await waitFor(() => assert.equal(toolSettingsState.replyDoneNotification, false));
+  assert.deepEqual(toolSettingsPuts.at(-1), { replyDoneNotification: false });
   const review = screen.getByRole('radio', { name: 'Auto review EXP', exact: true });
   await waitFor(() => assert.equal(review.getAttribute('aria-checked'), 'true'));
   await user.click(screen.getByRole('radio', { name: '仅可查看', exact: true }));
@@ -3186,10 +3196,7 @@ test('模型选择来自 Magpie 接口，持久化且发送时带上所选模型
   // the display name is cached so a fresh mount does not flash the
   // raw id then shrink (3.0.5).
   assert.equal(document.querySelector('.model-pill-name')?.textContent, 'Fake Two');
-  assert.equal(
-    localStorage.getItem('m-aigent.selected-model-name'),
-    'fake/fake-model-2\nFake Two',
-  );
+  assert.equal(localStorage.getItem('m-aigent.selected-model-name'), 'fake/fake-model-2\nFake Two');
   // Slider card: six stops 关/Auto/低/中/高/MAX (3.0.2); drag to
   // MAX (stop 5), toggle lightning fast mode, both persisted/sent.
   const slider = screen.getByRole('slider', { name: /推理等级/ });
@@ -5500,8 +5507,14 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
   // 20px circle; no legacy rule may shrink the thumb back to 36px.
   const { readFileSync } = await import('node:fs');
   const thumbStyles = readFileSync(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
-  assert.match(thumbStyles, /\.attachment-chip-image \.attachment-thumb \{[\s\S]*?width: 72px;[\s\S]*?height: 72px;/);
-  assert.match(thumbStyles, /\.attachment-chip-image \.attachment-chip-remove \{[\s\S]*?width: 20px;[\s\S]*?height: 20px;/);
+  assert.match(
+    thumbStyles,
+    /\.attachment-chip-image \.attachment-thumb \{[\s\S]*?width: 72px;[\s\S]*?height: 72px;/,
+  );
+  assert.match(
+    thumbStyles,
+    /\.attachment-chip-image \.attachment-chip-remove \{[\s\S]*?width: 20px;[\s\S]*?height: 20px;/,
+  );
   assert.doesNotMatch(thumbStyles, /^\.attachment-thumb \{/m);
   await user.click(chip);
   // 3.0.8: composer image goes straight to the image lightbox, not

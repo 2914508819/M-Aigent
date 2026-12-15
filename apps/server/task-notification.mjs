@@ -85,3 +85,37 @@ export function buildTaskEndNotification(item) {
     notificationKey: `${item.id ?? 'subagent'}-${item.runs ?? 1}`,
   };
 }
+
+/**
+ * Reply-done notification (3.1.0): Node itself posts it when a
+ * conversation reply completes — the model never has to remember
+ * to call host_notify. Title is the fixed line the user asked for;
+ * the body excerpts the reply's last message bubble (after the
+ * last <message_break/>), markdown noise stripped and truncated.
+ * Sent via host.notify (heads-up channel, inline reply button);
+ * onlyWhenBackground makes the host skip it while the app is in
+ * the foreground, so watching the reply land never double-pings.
+ * Stable id per conversation: a newer reply replaces the entry
+ * instead of stacking.
+ */
+export function buildReplyDoneNotification(conversationId, replyText) {
+  const bubbles = String(replyText ?? '')
+    .split(/<message_break\s*\/>/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const last = bubbles.at(-1) ?? '';
+  const excerpt = last
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/```[a-zA-Z0-9_-]*/g, ' ')
+    .replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/gm, '')
+    .replace(/[*_`~]/g, '');
+  const text = clip(redactText(excerpt, 160), 160);
+  return {
+    title: '当前有一个对话已完成回复',
+    text: text || '当前有一个对话已完成回复',
+    conversationId: typeof conversationId === 'string' ? conversationId : '',
+    id: `reply-done-${conversationId ?? 'root'}`,
+    onlyWhenBackground: true,
+  };
+}

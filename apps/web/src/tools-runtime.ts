@@ -109,6 +109,7 @@ export interface Capabilities {
   toolRoundLimit: ToolRoundLimit;
   subagentLimit: SubagentLimit;
   taskEndNotification: boolean;
+  replyDoneNotification: boolean;
   agentLoopConnected: boolean;
   ownBridge?: OwnBridgeSettings;
 }
@@ -120,6 +121,7 @@ export interface ToolSettings {
   toolRoundLimit: ToolRoundLimit;
   subagentLimit: SubagentLimit;
   taskEndNotification: boolean;
+  replyDoneNotification: boolean;
   tools: Record<string, { enabled: boolean }>;
   ownBridge: OwnBridgeSettings;
 }
@@ -264,6 +266,7 @@ export async function loadCapabilities(): Promise<Capabilities> {
     toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
     subagentLimit: subagentLimit(result.subagentLimit),
     taskEndNotification: result.taskEndNotification !== false,
+    replyDoneNotification: result.replyDoneNotification !== false,
     agentLoopConnected: result.agentLoopConnected === true,
     ownBridge: bridgeSettings(result.ownBridge),
   };
@@ -294,6 +297,7 @@ function toolSettings(result: unknown): ToolSettings {
     toolRoundLimit: toolRoundLimit(result.toolRoundLimit),
     subagentLimit: subagentLimit(result.subagentLimit),
     taskEndNotification: result.taskEndNotification !== false,
+    replyDoneNotification: result.replyDoneNotification !== false,
     tools,
     ownBridge: bridgeSettings(result.ownBridge),
   };
@@ -312,6 +316,7 @@ export async function updateToolSettings(
     toolRoundLimit: ToolRoundLimit;
     subagentLimit: SubagentLimit;
     taskEndNotification: boolean;
+    replyDoneNotification: boolean;
     tools: Record<string, { enabled: boolean }>;
     ownBridge: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,

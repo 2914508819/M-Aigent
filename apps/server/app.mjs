@@ -2707,10 +2707,13 @@ export async function createApp(options = {}) {
               response,
               conversationId: id,
               history: await modelHistory(id, messages),
+              // No model in payload (notification inline reply):
+              // keep the conversation's last-used model.
               model:
                 typeof payload.model === 'string' && payload.model
                   ? payload.model
-                  : process.env.MAIGENT_MODEL,
+                  : ([...messages].reverse().find((message) => message.stats?.model)?.stats
+                      .model ?? process.env.MAIGENT_MODEL),
               toolsEnabled: payload.toolsEnabled,
               reasoningEffort: payload.reasoningEffort,
               fastMode: payload.fastMode === true,

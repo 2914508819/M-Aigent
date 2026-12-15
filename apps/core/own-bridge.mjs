@@ -673,10 +673,18 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_notify',
-    description: '发送系统通知（自有桥）。',
+    description:
+      '发送系统通知（自有桥，悬浮弹出）。点通知打开当前会话；通知带「回复」按钮，' +
+      '用户可直接在通知里输入回复进当前会话。conversationId 不填自动用当前会话；' +
+      'id 相同会更新同一条通知而不是叠加。',
     inputSchema: {
       type: 'object',
-      properties: { title: str(200), text: str(2000) },
+      properties: {
+        title: str(200),
+        text: str(2000),
+        conversationId: str(256),
+        id: str(128),
+      },
       required: ['text'],
       additionalProperties: false,
     },
@@ -809,7 +817,13 @@ export function ownBridgeToolDefinitions(client) {
       inputSchema: spec.inputSchema,
       outputSchema: { type: 'object' },
       async execute(args, context) {
-        const envelope = await client.invoke(capability.capability, args, {
+        // host_notify binds to the calling conversation by default
+        // so tap-to-open and inline reply land in this session.
+        const effectiveArgs =
+          spec.tool === 'host_notify' && !args?.conversationId && context.conversationId
+            ? { ...args, conversationId: context.conversationId }
+            : args;
+        const envelope = await client.invoke(capability.capability, effectiveArgs, {
           signal: context.signal,
           operationId: context.callId,
         });

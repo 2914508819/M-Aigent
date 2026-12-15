@@ -160,19 +160,51 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
-  const [failed, setFailed] = useState(false);
-  const [open, setOpen] = useState(false);
-  // System back closes the lightbox instead of leaving the page.
-  useHistoryBackClose(open, () => setOpen(false));
+/** Fullscreen image preview (3.0.8): just the picture on a dark
+ * backdrop — no file-preview page with name / 只读预览 / download
+ * header. Mounted only while open; system back, Esc, tapping
+ * anywhere or the close button all dismiss it. */
+export function ImageLightbox({
+  src,
+  alt,
+  onClose,
+}: {
+  src: string;
+  alt?: string;
+  onClose: () => void;
+}) {
+  useHistoryBackClose(true, onClose);
   useEffect(() => {
-    if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
+      if (event.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open]);
+  }, [onClose]);
+  return (
+    <span
+      className="md-lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={alt || '图片预览'}
+      onClick={onClose}
+    >
+      <img src={src} alt={alt ?? ''} />
+      <button
+        type="button"
+        className="md-lightbox-close"
+        aria-label="关闭图片预览"
+        onClick={onClose}
+      >
+        <X size={18} />
+      </button>
+    </span>
+  );
+}
+
+function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const [failed, setFailed] = useState(false);
+  const [open, setOpen] = useState(false);
   if (!src || failed)
     return (
       <span className="md-image-failed" role="img" aria-label={alt || '图片加载失败'}>
@@ -191,25 +223,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
         <img src={src} alt={alt ?? ''} loading="lazy" onError={() => setFailed(true)} />
       </button>
       {alt ? <span className="md-figcaption">{alt}</span> : null}
-      {open && (
-        <span
-          className="md-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={alt || '图片预览'}
-          onClick={() => setOpen(false)}
-        >
-          <img src={src} alt={alt ?? ''} />
-          <button
-            type="button"
-            className="md-lightbox-close"
-            aria-label="关闭图片预览"
-            onClick={() => setOpen(false)}
-          >
-            <X size={18} />
-          </button>
-        </span>
-      )}
+      {open && <ImageLightbox src={src} alt={alt} onClose={() => setOpen(false)} />}
     </span>
   );
 }
@@ -303,6 +317,9 @@ export interface FilePreviewTarget {
   url: string;
   downloadUrl: string;
   size?: number;
+  /** Attachment kind when known: an image opens the lightbox even
+   * if its name carries no image extension. */
+  kind?: 'image' | 'video' | 'audio' | 'file';
 }
 
 const PREVIEW_TEXT_EXT =
@@ -599,9 +616,10 @@ export function FilePreviewCard({
   children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  // Images are just images: no file card, no name/meta row. Tap opens
-  // the same fullscreen preview (download lives there).
-  if (PREVIEW_IMAGE_EXT.test(target.name))
+  // Images are just images: no file card, no name/meta row, and tap
+  // goes straight to the image lightbox — never the file/text
+  // preview page (3.0.8).
+  if (target.kind === 'image' || PREVIEW_IMAGE_EXT.test(target.name))
     return (
       <span className="image-only">
         <button
@@ -617,11 +635,7 @@ export function FilePreviewCard({
         </button>
         {open &&
           createPortal(
-            <FilePreview
-              target={target}
-              conversationId={conversationId}
-              onClose={() => setOpen(false)}
-            />,
+            <ImageLightbox src={target.url} onClose={() => setOpen(false)} />,
             document.body,
           )}
       </span>

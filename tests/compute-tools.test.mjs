@@ -178,6 +178,33 @@ test('script_run encoding APIs with red-line regression', async (t) => {
     ),
     'true|3|bc|true|undefined',
   );
+  // GBK (3.0.9): WHATWG index decode/encode, gb18030 label too.
+  assert.equal(
+    await run("return new TextDecoder('gbk').decode(new Uint8Array([0xc4,0xe3,0xba,0xc3,0x80]))"),
+    '你好€',
+  );
+  assert.equal(
+    await run("return Buffer.from('你好', 'gbk').toString('hex') + '|' + Buffer.from([0xc4,0xe3]).toString('gb18030')"),
+    'c4e3bac3|你',
+  );
+  // crypto.subtle.digest (3.0.9): known vectors for "abc".
+  assert.equal(
+    await run("const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')); return Buffer.from(h).toString('hex')"),
+    'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+  );
+  assert.equal(
+    await run("const h = await crypto.subtle.digest('SHA-1', new TextEncoder().encode('abc')); return Buffer.from(h).toString('hex')"),
+    'a9993e364706816aba3e25717850c26c9cd0d89d',
+  );
+  assert.equal(
+    await run("const h = await crypto.subtle.digest('MD5', new TextEncoder().encode('abc')); return Buffer.from(h).toString('hex')"),
+    '900150983cd24fb0d6963f7d28e17f72',
+  );
+  // Escape regression: constructor chain must stay blocked.
+  assert.equal(
+    await run("try { return (function(){}).constructor('return typeof process')(); } catch { return 'blocked'; }"),
+    'blocked',
+  );
   assert.match(await run('return crypto.randomUUID()'), /^[0-9a-f-]{36}$/);
   assert.equal(
     await run('const a = new Uint8Array(8); crypto.getRandomValues(a); return a.length'),

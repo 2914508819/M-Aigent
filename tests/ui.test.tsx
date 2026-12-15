@@ -5217,7 +5217,16 @@ test('图片附件只显示图片：无文件名/文件卡，点开预览', asyn
   assert.equal(document.body.textContent?.includes('点开预览'), false);
   const user = userEvent.setup({ document: dom.window.document });
   await user.click(screen.getByRole('button', { name: '查看图片', exact: true }));
-  await waitFor(() => assert.ok(document.querySelector('.file-preview-image')));
+  // 3.0.8: straight into the image lightbox — no file/text preview
+  // page (no name header, no 只读预览, no download row).
+  await waitFor(() => assert.ok(document.querySelector('.md-lightbox img')));
+  assert.equal(document.querySelector('.file-preview'), null);
+  assert.equal(document.querySelector('.file-preview-backdrop'), null);
+  assert.ok(screen.getByRole('dialog', { name: '图片预览', exact: true }));
+  assert.equal(document.body.textContent?.includes('60085.jpg'), false);
+  assert.equal(document.body.textContent?.includes('只读预览'), false);
+  await user.click(screen.getByRole('button', { name: '关闭图片预览', exact: true }));
+  await waitFor(() => assert.equal(document.querySelector('.md-lightbox'), null));
   cleanup();
 });
 
@@ -5495,8 +5504,13 @@ test('输入框草稿按对话持久化：重挂载恢复、切对话隔离、�
   assert.match(thumbStyles, /\.attachment-chip-image \.attachment-chip-remove \{[\s\S]*?width: 20px;[\s\S]*?height: 20px;/);
   assert.doesNotMatch(thumbStyles, /^\.attachment-thumb \{/m);
   await user.click(chip);
-  assert.ok(await screen.findByRole('dialog', { name: '预览 照片.jpg' }));
-  await user.click(screen.getByRole('button', { name: '关闭预览', exact: true }));
+  // 3.0.8: composer image goes straight to the image lightbox, not
+  // the file/text preview page.
+  assert.ok(await screen.findByRole('dialog', { name: '图片预览', exact: true }));
+  assert.ok(document.querySelector('.md-lightbox img'));
+  assert.equal(document.querySelector('.file-preview-backdrop'), null);
+  await user.click(screen.getByRole('button', { name: '关闭图片预览', exact: true }));
+  await waitFor(() => assert.equal(document.querySelector('.md-lightbox'), null));
   await user.type(textbox(), '甲的草稿');
   // Backgrounding flushes the draft (visibilitychange hidden).
   Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });

@@ -103,6 +103,9 @@ const FilePreviewCard = lazy(() =>
 const FilePreview = lazy(() =>
   import('../Markdown').then((module) => ({ default: module.FilePreview })),
 );
+const ImageLightbox = lazy(() =>
+  import('../Markdown').then((module) => ({ default: module.ImageLightbox })),
+);
 
 export const SELECTED_MODEL_KEY = 'm-aigent.selected-model';
 export const SELECTED_MODEL_NAME_KEY = 'm-aigent.selected-model-name';
@@ -676,6 +679,7 @@ export function AppendBubble({
                     url: attachmentUrl(conversationId, entry.id),
                     downloadUrl: attachmentUrl(conversationId, entry.id, true),
                     size: entry.size,
+                    kind: entry.kind,
                   }}
                   conversationId={conversationId}
                 />
@@ -2072,6 +2076,7 @@ export function ChatPage({
                                   url: attachmentUrl(conversation.id, entry.id),
                                   downloadUrl: attachmentUrl(conversation.id, entry.id, true),
                                   size: entry.size,
+                                  kind: entry.kind,
                                 }}
                                 conversationId={conversation.id}
                               />
@@ -2438,16 +2443,26 @@ export function ChatPage({
             )}
             {previewAttachment && (
               <Suspense fallback={null}>
-                <FilePreview
-                  target={{
-                    name: previewAttachment.name,
-                    url: attachmentUrl(conversation.id, previewAttachment.id),
-                    downloadUrl: attachmentUrl(conversation.id, previewAttachment.id, true),
-                    size: previewAttachment.size,
-                  }}
-                  conversationId={conversation.id}
-                  onClose={() => setPreviewAttachment(null)}
-                />
+                {previewAttachment.kind === 'image' ? (
+                  // Images go straight to the image lightbox, not
+                  // the file/text preview page (3.0.8).
+                  <ImageLightbox
+                    src={attachmentUrl(conversation.id, previewAttachment.id)}
+                    onClose={() => setPreviewAttachment(null)}
+                  />
+                ) : (
+                  <FilePreview
+                    target={{
+                      name: previewAttachment.name,
+                      url: attachmentUrl(conversation.id, previewAttachment.id),
+                      downloadUrl: attachmentUrl(conversation.id, previewAttachment.id, true),
+                      size: previewAttachment.size,
+                      kind: previewAttachment.kind,
+                    }}
+                    conversationId={conversation.id}
+                    onClose={() => setPreviewAttachment(null)}
+                  />
+                )}
               </Suspense>
             )}
             <textarea

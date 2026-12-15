@@ -97,7 +97,7 @@ object TaskNotification {
             }
             val group = "maigent_task_${groupKey.ifEmpty { "root" }}"
             val entryId = idFor("entry:$notificationKey")
-            val entry = Notification.Builder(context, CHANNEL_ID)
+            val entryBuilder = Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
                 .setContentTitle(title)
                 .setContentText(text)
@@ -105,7 +105,14 @@ object TaskNotification {
                 .setContentIntent(openIntent(context, conversationId, entryId))
                 .setAutoCancel(true)
                 .setGroup(group)
-                .build()
+            // Inline reply (3.0.9): answer without opening the app;
+            // the reply lands in the parent conversation.
+            if (conversationId.isNotEmpty()) {
+                entryBuilder.addAction(
+                    NotifyReply.action(context, conversationId, entryId, CHANNEL_ID, title),
+                )
+            }
+            val entry = entryBuilder.build()
             manager.notify(entryId, entry)
             // Group summary: one bundled entry per parent
             // conversation, updated in place as more children end.

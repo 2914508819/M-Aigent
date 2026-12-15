@@ -346,23 +346,51 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun notify(args: JSONObject): JSONObject {
-        val title = args.optString("title", "M·Aigent")
-        val text = args.optString("text")
+        val title = args.optString("title", "M·Aigent").take(120)
+        val text = args.optString("text").take(2000)
         if (text.isEmpty()) return fail("INVALID_ARGUMENT", "notify 需要 text。")
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return fail(
+            "AUTHORIZATION_PENDING",
+            "通知权限未授予，先请用户在系统设置里允许 M·Aigent 发送通知。",
+        )
+        val conversationId = args.optString("conversationId").take(256)
         val manager = context.getSystemService(NotificationManager::class.java)
-        val channelId = "maigent_host_notify"
+        // 3.0.9: heads-up needs IMPORTANCE_HIGH; channel importance
+        // is immutable after creation, so v2 replaces the old
+        // DEFAULT channel (deleted below) instead of editing it.
+        val channelId = "maigent_host_notify_v2"
         if (Build.VERSION.SDK_INT >= 26) {
             manager.createNotificationChannel(
-                NotificationChannel(channelId, "M·Aigent 通知", NotificationManager.IMPORTANCE_DEFAULT)
+                NotificationChannel(
+                    channelId, "M·Aigent 通知", NotificationManager.IMPORTANCE_HIGH,
+                ).apply { description = "AI 发送的系统通知，可直接回复" },
             )
+            manager.deleteNotificationChannel("maigent_host_notify")
         }
-        val notification = android.app.Notification.Builder(context, channelId)
+        // Optional stable id: same id updates/replaces the entry
+        // instead of stacking a new one every time.
+        val stableId = args.optString("id").take(128)
+        val notificationId = if (stableId.isNotEmpty())
+            200_000 + (stableId.hashCode() and 0x3fff_ffff) % 900_000
+        else (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        val builder = android.app.Notification.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(android.app.Notification.BigTextStyle().bigText(text))
+            // Tap opens the app (and the bound conversation);
+            // without a content intent the tap did nothing.
+            .setContentIntent(NotifyReply.openIntent(context, conversationId, notificationId))
             .setAutoCancel(true)
-            .build()
-        manager.notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notification)
+        if (conversationId.isNotEmpty()) {
+            builder.addAction(
+                NotifyReply.action(context, conversationId, notificationId, channelId, title),
+            )
+        }
+        manager.notify(notificationId, builder.build())
         return ok("通知已发送：$title")
     }
 
@@ -400,7 +428,11 @@ class BridgeServer(private val context: Context) {
             .filter { pm.getLaunchIntentForPackage(it.packageName) != null }
             .map { JSONObject().put("package", it.packageName)
                 .put("label", pm.getApplicationLabel(it).toString()) }
-        return ok("共 ${apps.size} 个可启动应用", JSONArray(apps))
+        // Degraded visibility must not read as "the phone has one
+        // app": say so when the list is implausibly short.
+        val hint = if (apps.size <= 1)
+            "，可能未授予应用列表权限（宿主「设置」页可查看）" else ""
+        return ok("共 ${apps.size} 个可启动应用$hint", JSONArray(apps))
     }
 
     private fun clipboardRead(): JSONObject {

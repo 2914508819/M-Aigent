@@ -209,6 +209,8 @@ let personaFilesState: any[] = [];
 let scheduledTasksState: any[] = [];
 let scheduledRunsState: any[] = [];
 let subagentsState: any[] = [];
+let boardTasksState: any[] = [];
+let boardGoalsState: any[] = [];
 function resetPersonaFiles() {
   personaFilesState = [
     ['global', 'system', 'SYSTEM.md', '全局系统提示词'],
@@ -436,6 +438,49 @@ globalThis.fetch = async (input, options) => {
       },
       personaFiles: [],
     });
+
+  if (path.startsWith('/api/task-board?') && method === 'GET')
+    return json({
+      tasks: structuredClone(boardTasksState),
+      goals: structuredClone(boardGoalsState),
+    });
+  if (path === '/api/task-board/tasks' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    const task = {
+      id: `board-task-${boardTasksState.length + 1}`,
+      ...body,
+      status: body.mode === 'now' ? 'running' : 'queued',
+      error: null,
+      createdAt: '2026-12-16T00:00:00.000Z',
+      startedAt: null,
+      endedAt: null,
+    };
+    boardTasksState.push(task);
+    return json({ task: structuredClone(task) }, 201);
+  }
+  if (path === '/api/task-board/goals' && method === 'POST') {
+    const body = JSON.parse(String(options?.body));
+    const goal = {
+      id: `board-goal-${boardGoalsState.length + 1}`,
+      ...body,
+      status: 'active',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: '2026-12-16T00:00:00.000Z',
+      completedAt: null,
+    };
+    boardGoalsState.push(goal);
+    return json({ goal: structuredClone(goal) }, 201);
+  }
+  const boardGoalPath = /^\/api\/task-board\/goals\/([^/]+)$/.exec(path);
+  if (boardGoalPath && method === 'PUT') {
+    const goal = boardGoalsState.find((item: any) => item.id === boardGoalPath[1]);
+    Object.assign(goal, JSON.parse(String(options?.body)));
+    return json({ goal: structuredClone(goal) });
+  }
+  if (boardGoalPath && method === 'DELETE') {
+    boardGoalsState = boardGoalsState.filter((item: any) => item.id !== boardGoalPath[1]);
+    return json({ deleted: true });
+  }
   if (path === '/api/scheduled-tasks' && method === 'POST') {
     const body = JSON.parse(String(options?.body));
     const task = {
@@ -1305,6 +1350,8 @@ beforeEach(() => {
   scheduledTasksState = [];
   scheduledRunsState = [];
   subagentsState = [];
+  boardTasksState = [];
+  boardGoalsState = [];
   resetPersonaFiles();
   approvalPosts = [];
   failCapabilities = false;
@@ -2324,7 +2371,7 @@ test('设置根目录为服务端只读实际值，重置不删除已登记项�
   assert.equal(messagePosts.length, 1);
 });
 
-test('状态页四页签真实数据：任务日志、授权档位、设备本机与自有桥', async () => {
+test('状态页四页签真实数据：状态拓扑、任务两卡片、设备本机与自有桥', async () => {
   const subagentNow = Date.now();
   subagentsState = [
     {
@@ -2370,8 +2417,7 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
     within(screen.getByRole('tablist', { name: '状态分类' })).getAllByRole('tab').length,
     4,
   );
-  assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
-  // Topology view (3.1.2): parent node + child nodes with status
+  // Topology view (3.1.2) lives on the 状态 tab: parent node + child nodes with status
   // colors/legend, click node enters its conversation, 详情 selects
   // the detail card (elapsed/last-activity/安静中/duration live there).
   assert.match(document.body.textContent ?? '', /子代理（运行中 1\/3，深度上限 1）/);
@@ -2392,12 +2438,30 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
   assert.equal(screen.getAllByRole('button', { name: /查看主会话/ }).length, 1);
   await user.click(screen.getByRole('button', { name: /停止/ }));
   await waitFor(() => assert.ok(screen.getAllByText('已停止', { exact: true }).length >= 2));
+  assert.match(document.body.textContent ?? '', /当前授权档位：/);
+  assert.ok(screen.getByRole('button', { name: '去设置修改', exact: true }));
+  // 任务 tab (3.1.3): two cards — current-conversation tasks and
+  // project goals tracking — plus scheduled tasks below.
+  await user.click(screen.getByRole('tab', { name: /^任务/ }));
+  assert.ok(screen.getByRole('heading', { name: '任务', exact: true }));
+  assert.ok(screen.getByRole('heading', { name: '目标', exact: true }));
+  assert.match(document.body.textContent ?? '', /追踪/);
+  assert.ok(await screen.findByText('还没有定时任务', { exact: true }));
   assert.match(document.body.textContent ?? '', /调度器运行中/);
   assert.ok(screen.getByRole('button', { name: /新建定时任务/ }));
   assert.equal(screen.queryByRole('button', { name: /演示/ }), null);
-  await user.click(screen.getByRole('tab', { name: '授权', exact: true }));
-  assert.match(document.body.textContent ?? '', /当前授权档位：/);
-  assert.ok(screen.getByRole('button', { name: '去设置修改', exact: true }));
+  await user.type(screen.getByLabelText('新任务内容', { exact: true }), '排队干这件事');
+  await user.click(screen.getByRole('tab', { name: '排队执行', exact: true }));
+  await user.click(screen.getByRole('button', { name: /添加任务/ }));
+  assert.ok(await screen.findByText('排队干这件事', { exact: true }));
+  assert.ok(screen.getByText('排队中', { exact: true }));
+  await user.click(screen.getByRole('button', { name: /新目标/ }));
+  await user.type(screen.getByLabelText('目标标题', { exact: true }), '项目长期大目标');
+  await user.type(screen.getByLabelText('目标说明', { exact: true }), '待完成说明');
+  await user.click(screen.getByRole('button', { name: /保存目标/ }));
+  assert.ok(await screen.findByText('项目长期大目标', { exact: true }));
+  await user.click(screen.getByRole('button', { name: /完成目标 项目长期大目标/ }));
+  await waitFor(() => assert.equal(boardGoalsState[0].status, 'done'));
   await user.click(screen.getByRole('tab', { name: '设备', exact: true }));
   assert.ok(screen.getByText('本机运行中', { exact: true }));
   assert.ok(screen.getByRole('heading', { name: '自有桥', exact: true }));
@@ -2409,6 +2473,7 @@ test('状态页四页签真实数据：任务日志、授权档位、设备本�
 test('定时任务：新建、立即运行、暂停、删除都在状态页任务页签完成', async () => {
   const user = await start();
   await navigate(user, '状态');
+  await user.click(screen.getByRole('tab', { name: /^任务/ }));
   await user.click(await screen.findByRole('button', { name: /新建定时任务/ }));
   await user.type(screen.getByLabelText('任务名称', { exact: true }), '每日签到');
   await user.type(screen.getByLabelText('任务提示词', { exact: true }), '签到并汇报余额');
@@ -2439,13 +2504,15 @@ test('状态与工具分类在浅深主题切换时始终只有一个选中按�
     await user.click(screen.getByRole('radio', { name: theme, exact: true }));
     assert.equal(document.documentElement.dataset.theme, theme === '深色' ? 'dark' : 'light');
     await navigate(user, '状态');
-    assertSelectedTab('状态分类', /^任务/);
-    for (const label of ['授权', '设备', '记忆']) {
+    assertSelectedTab('状态分类', /^状态/);
+    for (const label of ['设备', '记忆']) {
       await user.click(screen.getByRole('tab', { name: label, exact: true }));
       assertSelectedTab('状态分类', label);
     }
     await user.click(screen.getByRole('tab', { name: /^任务/ }));
     assertSelectedTab('状态分类', /^任务/);
+    await user.click(screen.getByRole('tab', { name: /^状态/ }));
+    assertSelectedTab('状态分类', /^状态/);
     await navigate(user, '工具');
     assertSelectedTab('工具分类', /^内置/);
     for (const label of [/^MCP/, /^技能/, /^调用日志/, /^内置/]) {

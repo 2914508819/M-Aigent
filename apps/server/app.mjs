@@ -22,6 +22,7 @@ import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
 import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 import { Scheduler } from './scheduler.mjs';
+import { TaskBoard } from './task-board.mjs';
 import { SubagentManager } from './subagents.mjs';
 import { buildReplyDoneNotification, buildTaskEndNotification } from './task-notification.mjs';
 import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
@@ -1045,8 +1046,8 @@ export async function createApp(options = {}) {
       await chatStore
         .appendAssistantMessage(conversationId, {
           text: partial
-            ? `${partial}\n\n[${options.kind === 'subagent' ? '子代理交接后汇总中断' : '浏览器交还后生成中断'}：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
-            : `${options.kind === 'subagent' ? '子代理交接后汇总失败' : '浏览器交还后生成失败'}（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
+            ? `${partial}\n\n[${options.kind === 'subagent' ? '子代理交接后汇总中断' : options.kind === 'task' ? '任务执行中断' : '浏览器交还后生成中断'}：${String(error?.message ?? '运行失败。').slice(0, 300)}]`
+            : `${options.kind === 'subagent' ? '子代理交接后汇总失败' : options.kind === 'task' ? '任务执行失败' : '浏览器交还后生成失败'}（${error?.code ?? 'MODEL_CALL_FAILED'}）：${String(error?.message ?? '运行失败。').slice(0, 300)}`,
           status: partial ? 'completed' : 'failed',
           toolSteps: error?.toolStepDetails ?? [],
           segments: error?.segments ?? [],
@@ -1401,6 +1402,47 @@ export async function createApp(options = {}) {
           ...(options.schedulerOptions ?? {}),
         });
   if (scheduler) await scheduler.initialize();
+
+  // Task board (3.1.3): 任务 tab. A task's text lands in its
+  // conversation as a normal user message (deterministic id, so a
+  // restart re-run never duplicates it). 'now' while the
+  // conversation is generating appends into the live run （追加）;
+  // otherwise the conversation is woken for one turn, same model
+  // and permission inheritance as other wake turns. 'queue' tasks
+  // are only started by the board while the conversation is idle.
+  const runBoardTask = async (task) => {
+    const messageId = `taskboard-${task.id}`;
+    const run = activeRuns.get(task.conversationId);
+    if (task.mode === 'now' && run?.accepting) {
+      run.pending += 1;
+      try {
+        const saved = await chatStore.appendUserMessage(
+          task.conversationId,
+          { id: messageId, text: task.text },
+          { append: true },
+        );
+        if (!saved.replayed) run.queue.push({ id: messageId });
+      } finally {
+        run.pending -= 1;
+      }
+      return;
+    }
+    await chatStore.appendUserMessage(task.conversationId, { id: messageId, text: task.text });
+    const ok = await wakeConversation(task.conversationId, messageId, { kind: 'task' });
+    if (!ok)
+      throw new AppError(
+        409,
+        'TASK_RUN_FAILED',
+        '任务执行失败：模型未配置、对话正忙或生成中断，详情看对话里的回复。',
+      );
+  };
+  const taskBoard = new TaskBoard({
+    dataDirectory: adapter.dataDirectory ?? dataDirectory,
+    runner: runBoardTask,
+    isBusy: (conversationId) => activeRuns.has(conversationId) || wakeRunning.has(conversationId),
+    onError: options.onError ?? console.error,
+  });
+  await taskBoard.initialize();
 
   // Shared SSE model reply for a fresh send and for regenerate/retry
   // (which persists as a new version of the same assistant message).
@@ -2052,6 +2094,54 @@ export async function createApp(options = {}) {
           } else {
             fields(await readJson(request, bodyLimit), [], '删除定时任务请求');
             sendJson(response, 200, await scheduler.remove(taskId));
+          }
+        } else if (pathname === '/api/task-board') {
+          allowMethod(request, response, ['GET']);
+          const params = new URL(request.url, origin).searchParams;
+          sendJson(
+            response,
+            200,
+            taskBoard.list(params.get('projectId') ?? '', params.get('conversationId') ?? ''),
+          );
+        } else if (pathname === '/api/task-board/tasks') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['projectId', 'conversationId', 'text', 'mode'], '新建任务请求');
+          // The task must bind to a real conversation, not a stale id.
+          await chatStore.getConversation(payload.conversationId);
+          sendJson(response, 201, { task: await taskBoard.createTask(payload) });
+        } else if (/^\/api\/task-board\/tasks\/[^/]+\/(run|cancel)$/.test(pathname)) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          fields(await readJson(request, bodyLimit), [], '任务操作请求');
+          const taskId = pathname.split('/')[4];
+          const task = pathname.endsWith('/run')
+            ? await taskBoard.runTaskNow(taskId)
+            : await taskBoard.cancelTask(taskId);
+          sendJson(response, 200, { task });
+        } else if (/^\/api\/task-board\/tasks\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['DELETE']);
+          requireMutationHeaders(request);
+          fields(await readJson(request, bodyLimit), [], '删除任务请求');
+          sendJson(response, 200, await taskBoard.deleteTask(pathname.split('/')[4]));
+        } else if (pathname === '/api/task-board/goals') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['projectId', 'title', 'note'], '新建目标请求');
+          sendJson(response, 201, { goal: await taskBoard.createGoal(payload) });
+        } else if (/^\/api\/task-board\/goals\/[^/]+$/.test(pathname)) {
+          allowMethod(request, response, ['PUT', 'DELETE']);
+          requireMutationHeaders(request);
+          const goalId = pathname.split('/')[4];
+          if (request.method === 'PUT') {
+            const payload = await readJson(request, bodyLimit);
+            fields(payload, ['title', 'note', 'status'], '更新目标请求');
+            sendJson(response, 200, { goal: await taskBoard.updateGoal(goalId, payload) });
+          } else {
+            fields(await readJson(request, bodyLimit), [], '删除目标请求');
+            sendJson(response, 200, await taskBoard.deleteGoal(goalId));
           }
         } else if (pathname === '/api/persona-memory') {
           allowMethod(request, response, ['GET', 'PUT']);
@@ -2857,7 +2947,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|context-estimate|scheduled-tasks|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|context-estimate|scheduled-tasks|task-board|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {
@@ -2921,6 +3011,7 @@ export async function createApp(options = {}) {
     closingStores ??= (async () => {
       // Stop the scheduler (aborting unattended runs) before stores close.
       await scheduler?.close().catch(() => {});
+      taskBoard.close();
       await subagentManager?.closeAll().catch(() => {});
       // Wake turns (browser handover / subagent handoff summary)
       // write to the chat store; abort and drain them before the

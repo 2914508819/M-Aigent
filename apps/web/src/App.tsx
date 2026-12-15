@@ -251,7 +251,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerExpanded, setPickerExpanded] = useState<Set<string>>(new Set());
-  const [statusTab, setStatusTab] = useState<StatusTab>('tasks');
+  const [statusTab, setStatusTab] = useState<StatusTab>('status');
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [serverVersion, setServerVersion] = useState('');
   const [projectAttempt, setProjectAttempt] = useState<ProjectAttempt | null>(pendingProject);
@@ -1483,6 +1483,8 @@ export function App() {
               activeTab={statusTab}
               onTabChange={setStatusTab}
               projectId={activeProject.id}
+              conversationId={activeConversation.id}
+              conversationTitle={activeConversation.title}
               projects={state.projects
                 .filter((project) => project.kind === 'project' || project.kind === 'root')
                 .map((project) => ({ id: project.id, name: project.name }))}

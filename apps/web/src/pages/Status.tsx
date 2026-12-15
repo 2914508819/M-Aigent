@@ -15,6 +15,8 @@ import {
   Server,
   ShieldCheck,
   Smartphone,
+  Target,
+  Check,
 } from 'lucide-react';
 import { Badge, Modal, Switch, Tabs } from '../components';
 import { request } from '../runtime';
@@ -29,10 +31,11 @@ import {
 import type { StatusTab } from '../domain/types';
 import { toolDisplayName } from '../tool-names';
 
-// Real status page (no demo data): tasks = in-flight generations +
-// tool-call logs, permissions = live permission tier / tool switches /
-// own-bridge capability state, devices = this host + own bridge,
-// memory = the actual SYSTEM/SOUL/MEMORY.md files injected on send.
+// Real status page (no demo data), tabs 状态/任务/设备/记忆 (3.1.3):
+// 状态 = subagent topology + in-flight generations + tool logs +
+// permission tier, 任务 = current-conversation tasks （立即/排队） +
+// project goals tracking + scheduled tasks, 设备 = this host + own
+// bridge, 记忆 = the actual SYSTEM/SOUL/MEMORY.md files.
 
 interface ToolLog {
   at?: string;
@@ -108,6 +111,28 @@ interface SubagentRecord {
   // Topology node labels (3.1.2), enriched by /api/status.
   parentConversationTitle?: string | null;
   conversationTitle?: string | null;
+}
+interface BoardTask {
+  id: string;
+  projectId: string;
+  conversationId: string;
+  text: string;
+  mode: 'now' | 'queue';
+  status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  endedAt: string | null;
+}
+interface BoardGoal {
+  id: string;
+  projectId: string;
+  title: string;
+  note: string;
+  status: 'active' | 'done';
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
 }
 interface StatusData {
   tasks: {
@@ -222,6 +247,13 @@ const SUBAGENT_STATUS_COLOR: Record<string, string> = {
   stopped: '#94a3b8',
   interrupted: '#f59e0b',
 };
+const BOARD_TASK_STATUS_LABEL: Record<BoardTask['status'], string> = {
+  queued: '排队中',
+  running: '执行中',
+  done: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
 const TRIGGER_LABEL: Record<string, string> = {
   schedule: '定时',
   manual: '手动',
@@ -233,6 +265,8 @@ export function StatusPage({
   activeTab: tab,
   onTabChange: setTab,
   projectId,
+  conversationId = '',
+  conversationTitle = '',
   projects = [],
   onOpenSettings,
   onOpenConversation,
@@ -241,6 +275,8 @@ export function StatusPage({
   activeTab: StatusTab;
   onTabChange: (tab: StatusTab) => void;
   projectId: string;
+  conversationId?: string;
+  conversationTitle?: string;
   projects?: { id: string; name: string }[];
   onOpenSettings: () => void;
   onOpenConversation?: (projectId: string, conversationId: string) => void;
@@ -272,6 +308,17 @@ export function StatusPage({
   const [bridgeBusy, setBridgeBusy] = useState('');
   const [confirmBridgeStop, setConfirmBridgeStop] = useState(false);
   const [selectedSubagentId, setSelectedSubagentId] = useState('');
+  const [board, setBoard] = useState<{ tasks: BoardTask[]; goals: BoardGoal[] }>({
+    tasks: [],
+    goals: [],
+  });
+  const [boardBusy, setBoardBusy] = useState(false);
+  const [newTaskText, setNewTaskText] = useState('');
+  const [newTaskMode, setNewTaskMode] = useState<'now' | 'queue'>('now');
+  const [goalForm, setGoalForm] = useState<null | { id: string | null; title: string; note: string }>(
+    null,
+  );
+  const [confirmDeleteGoal, setConfirmDeleteGoal] = useState('');
   async function runBridgeAction(action: BridgeServiceAction) {
     if (bridgeBusy) return;
     setBridgeBusy(action);
@@ -287,6 +334,17 @@ export function StatusPage({
     }
   }
 
+  const loadBoard = useCallback(async () => {
+    try {
+      const result = await request<{ tasks: BoardTask[]; goals: BoardGoal[] }>(
+        `/api/task-board?projectId=${encodeURIComponent(projectId)}&conversationId=${encodeURIComponent(conversationId)}`,
+      );
+      setBoard(result);
+    } catch {
+      // Board is one tab; a failure there must not blank the page.
+    }
+  }, [projectId, conversationId]);
+
   const load = useCallback(async () => {
     try {
       const [status, persona] = await Promise.all([
@@ -297,11 +355,12 @@ export function StatusPage({
       ]);
       setData(status);
       setFiles(persona.files);
+      void loadBoard();
       setError('');
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : '状态加载失败。');
     }
-  }, [projectId]);
+  }, [projectId, loadBoard]);
 
   useEffect(() => {
     void load();
@@ -309,8 +368,8 @@ export function StatusPage({
 
   // Keep scheduled-task state (running / next run / records) fresh.
   useEffect(() => {
-    if (tab !== 'tasks') return;
-    const timer = setInterval(() => void load(), 10_000);
+    if (tab !== 'tasks' && tab !== 'status') return;
+    const timer = setInterval(() => void load(), tab === 'tasks' ? 5_000 : 10_000);
     return () => clearInterval(timer);
   }, [tab, load]);
 
@@ -459,6 +518,57 @@ export function StatusPage({
     } finally {
       setTaskBusy(false);
     }
+  }
+
+
+  async function boardRequest(path: string, method: string, body: unknown, done: string) {
+    if (boardBusy) return false;
+    setBoardBusy(true);
+    try {
+      await request(path, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+        body: JSON.stringify(body),
+      });
+      notify(done);
+      await loadBoard();
+      return true;
+    } catch (boardError) {
+      notify(boardError instanceof Error ? boardError.message : '操作失败。');
+      return false;
+    } finally {
+      setBoardBusy(false);
+    }
+  }
+
+  async function addBoardTask() {
+    const text = newTaskText.trim();
+    if (!text || !conversationId) return;
+    const ok = await boardRequest(
+      '/api/task-board/tasks',
+      'POST',
+      { projectId, conversationId, text, mode: newTaskMode },
+      newTaskMode === 'now' ? '任务已开始执行。' : '任务已排队，当前对话空闲时按顺序执行。',
+    );
+    if (ok) setNewTaskText('');
+  }
+
+  async function saveGoal() {
+    if (!goalForm || !goalForm.title.trim()) return;
+    const ok = goalForm.id
+      ? await boardRequest(
+          `/api/task-board/goals/${goalForm.id}`,
+          'PUT',
+          { title: goalForm.title.trim(), note: goalForm.note.trim() },
+          '目标已保存。',
+        )
+      : await boardRequest(
+          '/api/task-board/goals',
+          'POST',
+          { projectId, title: goalForm.title.trim(), note: goalForm.note.trim() },
+          '目标已添加，开始追踪。',
+        );
+    if (ok) setGoalForm(null);
   }
 
   async function saveTask() {
@@ -743,9 +853,12 @@ export function StatusPage({
     );
   }
 
+  const boardActiveCount = board.tasks.filter(
+    (task) => task.status === 'queued' || task.status === 'running',
+  ).length;
   const tabs = [
-    { id: 'tasks' as const, label: '任务', icon: ListTodo, count: data?.tasks.active.length },
-    { id: 'permissions' as const, label: '授权', icon: KeyRound },
+    { id: 'status' as const, label: '状态', icon: Activity, count: data?.tasks.active.length },
+    { id: 'tasks' as const, label: '任务', icon: ListTodo, count: boardActiveCount || undefined },
     { id: 'devices' as const, label: '设备', icon: Monitor },
     { id: 'memory' as const, label: '记忆', icon: Brain },
   ];
@@ -774,45 +887,291 @@ export function StatusPage({
         >
           {tab === 'tasks' && (
             <>
-              <div className="stats-grid">
-                {[
-                  { label: '进行中生成', value: data.tasks.active.length, icon: Activity },
-                  { label: '定时任务', value: scheduledTasks.length, icon: ListTodo },
-                  {
-                    label: '已启用',
-                    value: scheduledTasks.filter((task) => task.enabled).length,
-                    icon: CheckCircle2,
-                  },
-                  {
-                    label: '运行记录',
-                    value: scheduledRuns.length,
-                    icon: Clock3,
-                  },
-                ].map(({ label, value, icon: Icon }) => (
-                  <div className="stat-card" key={label}>
-                    <span className="stat-icon purple">
-                      <Icon size={19} />
-                    </span>
-                    <div>
-                      <span>{label}</span>
-                      <strong>{value.toString().padStart(2, '0')}</strong>
+              <section className="board-card" aria-label="任务">
+                <div className="board-card-head">
+                  <span className="board-card-icon purple">
+                    <ListTodo size={19} />
+                  </span>
+                  <div>
+                    <h3>任务</h3>
+                    <p>
+                      当前对话{conversationTitle ? `「${conversationTitle}」` : ''}的任务：
+                      立即执行直接开干（生成中则追加进去），排队执行等对话空闲后按顺序跑。
+                    </p>
+                  </div>
+                </div>
+                <textarea
+                  aria-label="新任务内容"
+                  className="text-input form-textarea board-task-input"
+                  placeholder="写下要当前对话执行的任务…"
+                  value={newTaskText}
+                  onChange={(event) => setNewTaskText(event.target.value)}
+                  rows={3}
+                />
+                <div className="board-task-actions">
+                  <div className="persona-segmented board-mode-segmented" role="tablist" aria-label="执行方式">
+                    {(
+                      [
+                        { mode: 'now', label: '立即执行' },
+                        { mode: 'queue', label: '排队执行' },
+                      ] as const
+                    ).map(({ mode, label }) => (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={newTaskMode === mode}
+                        key={mode}
+                        className={newTaskMode === mode ? 'active' : ''}
+                        onClick={() => setNewTaskMode(mode)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="button button-primary button-small"
+                    disabled={boardBusy || !newTaskText.trim() || !conversationId}
+                    onClick={() => void addBoardTask()}
+                  >
+                    <Plus size={15} />
+                    添加任务
+                  </button>
+                </div>
+                {board.tasks.length === 0 ? (
+                  <p className="subtle-notice">当前对话还没有任务。</p>
+                ) : (
+                  <div className="board-list">
+                    {[...board.tasks].reverse().map((task) => (
+                      <article className="board-row" key={task.id}>
+                        <div className="board-row-main">
+                          <div className="task-title">
+                            <h3>{task.text}</h3>
+                            <Badge
+                              tone={
+                                task.status === 'running'
+                                  ? 'purple'
+                                  : task.status === 'done'
+                                    ? 'green'
+                                    : task.status === 'failed'
+                                      ? 'red'
+                                      : 'gray'
+                              }
+                            >
+                              {BOARD_TASK_STATUS_LABEL[task.status]}
+                            </Badge>
+                            <Badge>{task.mode === 'now' ? '立即执行' : '排队执行'}</Badge>
+                          </div>
+                          {task.error && <p>{task.error}</p>}
+                          <div className="task-meta">
+                            <span>创建 {new Date(task.createdAt).toLocaleString()}</span>
+                            {task.endedAt && (
+                              <span>结束 {new Date(task.endedAt).toLocaleString()}</span>
+                            )}
+                          </div>
+                          <div className="scheduled-actions">
+                            {task.status === 'queued' && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="button button-secondary button-small"
+                                  disabled={boardBusy}
+                                  onClick={() =>
+                                    void boardRequest(
+                                      `/api/task-board/tasks/${task.id}/run`,
+                                      'POST',
+                                      {},
+                                      '任务已开始执行。',
+                                    )
+                                  }
+                                >
+                                  <Play size={14} />
+                                  立即执行
+                                </button>
+                                <button
+                                  type="button"
+                                  className="button button-secondary button-small"
+                                  disabled={boardBusy}
+                                  onClick={() =>
+                                    void boardRequest(
+                                      `/api/task-board/tasks/${task.id}/cancel`,
+                                      'POST',
+                                      {},
+                                      '任务已取消。',
+                                    )
+                                  }
+                                >
+                                  取消
+                                </button>
+                              </>
+                            )}
+                            {task.status !== 'running' && task.status !== 'queued' && (
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                disabled={boardBusy}
+                                onClick={() =>
+                                  void boardRequest(
+                                    `/api/task-board/tasks/${task.id}`,
+                                    'DELETE',
+                                    {},
+                                    '任务记录已删除。',
+                                  )
+                                }
+                              >
+                                删除记录
+                              </button>
+                            )}
+                            {onOpenConversation && (
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                onClick={() => onOpenConversation(projectId, task.conversationId)}
+                              >
+                                查看对话
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="board-card" aria-label="目标">
+                <div className="board-card-head">
+                  <span className="board-card-icon green">
+                    <Target size={19} />
+                  </span>
+                  <div>
+                    <h3>目标</h3>
+                    <p>
+                      <span className="board-tracking-dot" aria-hidden="true" />
+                      <span className="board-tracking-label">追踪</span>
+                      {' · '}本项目长期大目标与待完成目标，勾选即完成。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="button button-primary button-small board-goal-add"
+                    onClick={() => setGoalForm({ id: null, title: '', note: '' })}
+                  >
+                    <Plus size={15} />
+                    新目标
+                  </button>
+                </div>
+                {goalForm && (
+                  <div className="board-goal-form">
+                    <input
+                      aria-label="目标标题"
+                      className="text-input"
+                      placeholder="目标标题，例如：把 M-Aigent 后台模式做完"
+                      value={goalForm.title}
+                      onChange={(event) => setGoalForm({ ...goalForm, title: event.target.value })}
+                    />
+                    <input
+                      aria-label="目标说明"
+                      className="text-input"
+                      placeholder="进度说明（可选），例如：子代理拓扑已推，待状态机细节"
+                      value={goalForm.note}
+                      onChange={(event) => setGoalForm({ ...goalForm, note: event.target.value })}
+                    />
+                    <div className="board-task-actions">
+                      <button
+                        type="button"
+                        className="button button-secondary button-small"
+                        onClick={() => setGoalForm(null)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-primary button-small"
+                        disabled={boardBusy || !goalForm.title.trim()}
+                        onClick={() => void saveGoal()}
+                      >
+                        <Save size={14} />
+                        保存目标
+                      </button>
                     </div>
                   </div>
-                ))}
-              </div>
-
-              <h3 className="status-section-title">
-                子代理（运行中 {runningSubagents.length}/{data.tasks.subagentLimit ?? 3}
-                ，深度上限 1）
-              </h3>
-              {subagents.length === 0 ? (
-                <p className="subtle-notice">
-                  还没有子代理。在对话里让 AI 派活，它会启动子代理在后台并行干活，
-                  完成后交接给主代理汇总；任务流记录在这里。
-                </p>
-              ) : (
-                renderSubagentTopology()
-              )}
+                )}
+                {board.goals.length === 0 ? (
+                  <p className="subtle-notice">还没有目标。点「新目标」把项目长期大目标写进来追踪。</p>
+                ) : (
+                  <div className="board-list">
+                    {[...board.goals]
+                      .sort((a, b) =>
+                        a.status === b.status
+                          ? a.createdAt.localeCompare(b.createdAt)
+                          : a.status === 'active'
+                            ? -1
+                            : 1,
+                      )
+                      .map((goal) => (
+                        <article
+                          className={`board-row board-goal-row${goal.status === 'done' ? ' done' : ''}`}
+                          key={goal.id}
+                        >
+                          <button
+                            type="button"
+                            className="board-goal-check"
+                            aria-label={goal.status === 'done' ? `恢复目标 ${goal.title}` : `完成目标 ${goal.title}`}
+                            aria-pressed={goal.status === 'done'}
+                            disabled={boardBusy}
+                            onClick={() =>
+                              void boardRequest(
+                                `/api/task-board/goals/${goal.id}`,
+                                'PUT',
+                                { status: goal.status === 'done' ? 'active' : 'done' },
+                                goal.status === 'done' ? '目标已恢复追踪。' : '目标已完成。',
+                              )
+                            }
+                          >
+                            {goal.status === 'done' && <Check size={15} />}
+                          </button>
+                          <div className="board-row-main">
+                            <h3 className="board-goal-title">{goal.title}</h3>
+                            {goal.note && <p>{goal.note}</p>}
+                            <div className="scheduled-actions">
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                disabled={boardBusy}
+                                onClick={() =>
+                                  setGoalForm({ id: goal.id, title: goal.title, note: goal.note })
+                                }
+                              >
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="button button-secondary button-small"
+                                disabled={boardBusy}
+                                onClick={() => {
+                                  if (confirmDeleteGoal !== goal.id) {
+                                    setConfirmDeleteGoal(goal.id);
+                                    return;
+                                  }
+                                  setConfirmDeleteGoal('');
+                                  void boardRequest(
+                                    `/api/task-board/goals/${goal.id}`,
+                                    'DELETE',
+                                    {},
+                                    '目标已删除。',
+                                  );
+                                }}
+                              >
+                                {confirmDeleteGoal === goal.id ? '确认删除？' : '删除'}
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      ))}
+                  </div>
+                )}
+              </section>
 
               <div className="list-toolbar">
                 <h3 className="status-section-title">定时任务</h3>
@@ -1004,6 +1363,50 @@ export function StatusPage({
                 </div>
               )}
 
+            </>
+          )}
+          {tab === 'status' && (
+            <>
+              <div className="stats-grid">
+                {[
+                  { label: '进行中生成', value: data.tasks.active.length, icon: Activity },
+                  { label: '定时任务', value: scheduledTasks.length, icon: ListTodo },
+                  {
+                    label: '已启用',
+                    value: scheduledTasks.filter((task) => task.enabled).length,
+                    icon: CheckCircle2,
+                  },
+                  {
+                    label: '运行记录',
+                    value: scheduledRuns.length,
+                    icon: Clock3,
+                  },
+                ].map(({ label, value, icon: Icon }) => (
+                  <div className="stat-card" key={label}>
+                    <span className="stat-icon purple">
+                      <Icon size={19} />
+                    </span>
+                    <div>
+                      <span>{label}</span>
+                      <strong>{value.toString().padStart(2, '0')}</strong>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <h3 className="status-section-title">
+                子代理（运行中 {runningSubagents.length}/{data.tasks.subagentLimit ?? 3}
+                ，深度上限 1）
+              </h3>
+              {subagents.length === 0 ? (
+                <p className="subtle-notice">
+                  还没有子代理。在对话里让 AI 派活，它会启动子代理在后台并行干活，
+                  完成后交接给主代理汇总；任务流记录在这里。
+                </p>
+              ) : (
+                renderSubagentTopology()
+              )}
+
               {data.tasks.active.length > 0 && (
                 <>
                   <h3 className="status-section-title">进行中生成</h3>
@@ -1070,8 +1473,9 @@ export function StatusPage({
               )}
             </>
           )}
-          {tab === 'permissions' && (
+          {tab === 'status' && (
             <>
+              <h3 className="status-section-title">授权</h3>
               <div className="notice-card">
                 <ShieldCheck size={19} />
                 <div>

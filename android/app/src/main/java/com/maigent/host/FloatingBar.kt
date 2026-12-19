@@ -94,6 +94,7 @@ object FloatingBar {
         scheduler = null
         wasRunning = false
         completedUntil = 0L
+        appContext?.let { LiveIsland.cancel(it) }
         main.post { hide() }
     }
 
@@ -111,6 +112,11 @@ object FloatingBar {
                 Settings.canDrawOverlays(context) &&
                 Prefs.serviceDesired(context) &&
                 !TaskNotification.inForeground
+            // 任务进度上岛 (3.1.8) rides this same poll but needs
+            // no overlay grant; either consumer keeps the poll alive.
+            val islandWanted = Prefs.liveIslandEnabled(context) &&
+                Prefs.serviceDesired(context) &&
+                !TaskNotification.inForeground
             if (!eligible) {
                 // Foreground / switch off / permission revoked /
                 // service stopped: hide and forget the running
@@ -120,17 +126,23 @@ object FloatingBar {
                 wasRunning = false
                 completedUntil = 0L
                 main.post { hide() }
-                return
+                if (!islandWanted) {
+                    LiveIsland.cancel(context)
+                    return
+                }
             }
             val summary = fetchSummary(context)
             if (summary == null) {
                 // Node unreachable: hide quietly, retry next poll.
                 wasRunning = false
                 completedUntil = 0L
+                LiveIsland.cancel(context)
                 main.post { hide() }
                 return
             }
-            val (total, label) = summary
+            val (total, label, detail) = summary
+            LiveIsland.update(context, total, label, detail)
+            if (!eligible) return
             when {
                 total > 0 && label != null -> {
                     wasRunning = true
@@ -150,8 +162,8 @@ object FloatingBar {
         }
     }
 
-    /** (total, label) from the local service, or null when unreachable/invalid. */
-    private fun fetchSummary(context: Context): Pair<Int, String?>? = try {
+    /** (total, label, detail) from the local service, or null when unreachable/invalid. */
+    private fun fetchSummary(context: Context): Triple<Int, String?, String?>? = try {
         val conn = URL("${Prefs.serviceUrl(context)}/api/background-tasks")
             .openConnection() as HttpURLConnection
         conn.connectTimeout = 1200
@@ -162,7 +174,11 @@ object FloatingBar {
         val json = JSONObject(body)
         val total = json.optInt("total", -1)
         if (total < 0) null
-        else total to json.optString("label").takeIf { it.isNotEmpty() && it != "null" }
+        else Triple(
+            total,
+            json.optString("label").takeIf { it.isNotEmpty() && it != "null" },
+            json.optString("detail").takeIf { it.isNotEmpty() && it != "null" },
+        )
     } catch (_: Exception) {
         null
     }

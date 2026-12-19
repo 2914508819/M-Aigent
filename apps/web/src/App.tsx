@@ -1366,7 +1366,10 @@ export function App() {
                   {aiStatus.detail}
                 </span>
               )}
-              <span onClick={(event) => event.stopPropagation()}>
+              <span
+                className="chat-subbar-monitor"
+                onClick={(event) => event.stopPropagation()}
+              >
                 <SubagentMonitor
                   onOpenConversation={(projectId, conversationId) => {
                     void chats.refresh().then(() => {

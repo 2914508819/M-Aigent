@@ -9074,3 +9074,13 @@ select {
 .chat-subbar-step-result {
   color: var(--text);
 }
+
+/* 3.1.8: monitor wrapper must push itself to the right end even when
+ * there is no status detail (idle) — margin-left:auto on the inner
+ * .subagent-monitor alone does nothing inside this wrapper span, so
+ * the ring sat next to the 空闲 label on the left. */
+.chat-subbar-monitor {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+}

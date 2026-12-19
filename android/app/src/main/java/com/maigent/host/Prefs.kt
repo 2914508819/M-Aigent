@@ -95,6 +95,19 @@ object Prefs {
         prefs(context).edit().putBoolean("floating_bar_enabled", enabled).apply()
     }
 
+    /**
+     * 任务进度上岛 (3.1.8): Android 16 Live Updates promoted
+     * notification. Default on — it is a standard notification,
+     * systems without promotion just show it quietly; the switch
+     * in App 设置 turns it off entirely.
+     */
+    fun liveIslandEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("live_island_enabled", true)
+
+    fun setLiveIslandEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("live_island_enabled", enabled).apply()
+    }
+
     /** Last dragged capsule position (px, TOP|START gravity); -1 = default spot. */
     fun floatingBarX(context: Context): Int =
         prefs(context).getInt("floating_bar_x", -1)

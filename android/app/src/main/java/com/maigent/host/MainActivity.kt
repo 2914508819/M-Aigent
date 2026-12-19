@@ -1625,6 +1625,35 @@ class MainActivity : Activity() {
         ).apply { leftMargin = dp(12) })
         appCard.addView(floatingBarRow)
         refreshFloatingBarSwitch()
+        // 任务进度上岛 (3.1.8): Android 16 Live Updates standard
+        // channel (HyperOS maps it to 超级岛); default on, no
+        // overlay grant needed, quiet ongoing notification where
+        // the system does not promote.
+        val liveIslandRow = LinearLayout(this)
+        liveIslandRow.orientation = LinearLayout.HORIZONTAL
+        liveIslandRow.gravity = Gravity.CENTER_VERTICAL
+        liveIslandRow.setPadding(0, dp(12), 0, 0)
+        val liveIslandTexts = LinearLayout(this)
+        liveIslandTexts.orientation = LinearLayout.VERTICAL
+        liveIslandTexts.addView(label("任务进度上岛", 15f, textColor, bold = true))
+        liveIslandTexts.addView(label(
+            "后台任务进行中时上超级岛/状态栏显示进度（Android 16 Live Updates），" +
+                "任务结束自动下岛",
+            12f, secondary,
+        ).apply { setPadding(0, dp(2), 0, 0) })
+        liveIslandRow.addView(liveIslandTexts, LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val liveIslandSwitch = Switch(this)
+        liveIslandSwitch.isChecked = Prefs.liveIslandEnabled(this)
+        liveIslandSwitch.setOnCheckedChangeListener { _, checked ->
+            Prefs.setLiveIslandEnabled(this, checked)
+            if (!checked) LiveIsland.cancel(this)
+            else toast("上岛已开启，切到其他应用时显示任务进度")
+        }
+        liveIslandRow.addView(liveIslandSwitch, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(12) })
+        appCard.addView(liveIslandRow)
         appCard.addView(label("服务地址", 13f, secondary)
             .apply { setPadding(0, dp(12), 0, dp(6)) })
         serviceUrlInput = input("http://127.0.0.1:4173", Prefs.serviceUrl(this))

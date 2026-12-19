@@ -242,3 +242,11 @@ test('3.1.7: 二级顶栏点本身展开收起（无按钮）+ 工具调用写�
   const chats = await readFile(new URL('../apps/web/src/useConversations.ts', import.meta.url), 'utf8');
   assert.match(chats, /apply\(\[saved\]\)/);
 });
+
+test('3.1.8: 子代理监视器圆环恒在二级顶栏右端（空闲无 detail 也不跑偏）', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const app = await readFile(new URL('../apps/web/src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /className="chat-subbar-monitor"[\s\S]*?<SubagentMonitor/);
+  const css = await readFile(new URL('../apps/web/src/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.chat-subbar-monitor\s*\{[^}]*margin-left:\s*auto/);
+});

@@ -37,6 +37,9 @@ class HostService : Service() {
         // opens the app after the process died, and that must not
         // auto-start the service. Arming happens in onStartCommand.
         scheduler.scheduleWithFixedDelay({ probe() }, 0, 5, TimeUnit.SECONDS)
+        // 后台任务悬浮条 (3.1.4): own 2s poll, gated inside on the
+        // 设置 switch + overlay grant + backgrounded app.
+        FloatingBar.start(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -59,6 +62,7 @@ class HostService : Service() {
     override fun onDestroy() {
         watchdogArmed = false
         scheduler.shutdownNow()
+        FloatingBar.stop()
         bridge?.stop()
         super.onDestroy()
     }

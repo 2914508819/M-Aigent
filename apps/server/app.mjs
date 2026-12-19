@@ -25,6 +25,7 @@ import { Scheduler } from './scheduler.mjs';
 import { TaskBoard } from './task-board.mjs';
 import { SubagentManager } from './subagents.mjs';
 import { buildReplyDoneNotification, buildTaskEndNotification } from './task-notification.mjs';
+import { summarizeBackgroundTasks } from './background-tasks.mjs';
 import { SUBAGENT_TOOL_NAMES } from '../core/subagent-tools.mjs';
 import {
   probeService,
@@ -2331,6 +2332,20 @@ export async function createApp(options = {}) {
           if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
             throw new AppError(400, 'INVALID_LOG_LIMIT', 'limit 请填写 1–200 的整数。');
           sendJson(response, 200, { logs: await capabilities.listToolLogs(limit) });
+        } else if (pathname === '/api/background-tasks') {
+          // Floating bar (3.1.4): the Android host polls this while
+          // backgrounded. Deliberately tiny — /api/status builds the
+          // tool catalog and log tails and must not be polled.
+          allowMethod(request, response, ['GET']);
+          sendJson(
+            response,
+            200,
+            summarizeBackgroundTasks({
+              subagents: subagentManager ? subagentManager.list() : [],
+              runningCount: subagentManager ? subagentManager.runningCount : 0,
+              activeGenerations: activeGenerations.values(),
+            }),
+          );
         } else if (pathname === '/api/subagents') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, {
@@ -2947,7 +2962,7 @@ export async function createApp(options = {}) {
           // under /api/ belongs to the full Magpie web UI when it runs.
           const ownNamespace =
             pathname === '/api' ||
-            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|context-estimate|scheduled-tasks|task-board|subagents|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
+            /^\/api\/(conversations|projects|search|tool-calls|tools|tool-approvals|mcp|model-gateway|health|capabilities|status|persona-memory|context-estimate|scheduled-tasks|task-board|subagents|background-tasks|bridges|bridge|skills|workspace|about|attachments|media)(\/|$)/.test(
               pathname,
             );
           if (!ownNamespace && magpieProxy) {

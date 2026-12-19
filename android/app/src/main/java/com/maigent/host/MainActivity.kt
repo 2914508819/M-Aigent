@@ -138,6 +138,12 @@ class MainActivity : Activity() {
     private lateinit var pullServerUrlInput: EditText
     private var pullTypeSelection = "git"
     private lateinit var bridgeTokenInput: EditText
+    // 后台任务悬浮条 switch (3.1.4): refreshed with permission states
+    // on resume; pending = user flipped it on and is in the system
+    // overlay-grant page right now.
+    private lateinit var floatingBarSwitch: Switch
+    private var floatingBarPendingEnable = false
+    private var floatingBarSwitchSyncing = false
 
     private val dark: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -1332,7 +1338,32 @@ class MainActivity : Activity() {
         parent.addView(row)
     }
 
+    /**
+     * 悬浮条 switch state = pref on AND overlay granted. Returning
+     * from the system grant page (onResume / focus regain, same
+     * refresh path as every permission row) settles a pending
+     * enable: granted -> pref on, still denied -> pref stays off
+     * and the switch falls back, never a lying "on".
+     */
+    private fun refreshFloatingBarSwitch() {
+        if (!::floatingBarSwitch.isInitialized) return
+        if (floatingBarPendingEnable) {
+            floatingBarPendingEnable = false
+            if (Settings.canDrawOverlays(this)) {
+                Prefs.setFloatingBarEnabled(this, true)
+                toast("悬浮条已开启，切到其他应用时显示后台进度")
+            } else {
+                Prefs.setFloatingBarEnabled(this, false)
+            }
+        }
+        floatingBarSwitchSyncing = true
+        floatingBarSwitch.isChecked =
+            Prefs.floatingBarEnabled(this) && Settings.canDrawOverlays(this)
+        floatingBarSwitchSyncing = false
+    }
+
     private fun refreshPermissionStates() {
+        try { refreshFloatingBarSwitch() } catch (_: Throwable) {}
         for (refresh in privilegeRefreshers) try { refresh() } catch (_: Throwable) {}
         for ((view, granted) in permissionStates) {
             val ok = try { granted() } catch (_: Exception) { false }
@@ -1490,7 +1521,7 @@ class MainActivity : Activity() {
             action = { openSettings(Privilege.accessibilitySettingsIntent()) },
         )
         permissionRow(
-            permCard, "悬浮窗", "悬浮显示与后台弹窗",
+            permCard, "悬浮窗", "后台任务悬浮条与悬浮显示（开关在下方 App 设置）",
             granted = { Settings.canDrawOverlays(this) },
             actionLabel = "去开启",
             action = {
@@ -1545,6 +1576,54 @@ class MainActivity : Activity() {
 
         val appCard = card()
         appCard.addView(label("App 设置", 16f, textColor, bold = true))
+        // 后台任务悬浮条 (3.1.4): default off; flipping on without
+        // the overlay grant jumps to the system grant page and the
+        // switch settles on return (refreshFloatingBarSwitch).
+        val floatingBarRow = LinearLayout(this)
+        floatingBarRow.orientation = LinearLayout.HORIZONTAL
+        floatingBarRow.gravity = Gravity.CENTER_VERTICAL
+        floatingBarRow.setPadding(0, dp(12), 0, 0)
+        val floatingBarTexts = LinearLayout(this)
+        floatingBarTexts.orientation = LinearLayout.VERTICAL
+        floatingBarTexts.addView(label("后台任务悬浮条", 15f, textColor, bold = true))
+        floatingBarTexts.addView(label(
+            "切到其他应用时，在屏幕边缘显示子代理/回复进度小条，" +
+                "可拖动，点小条回 App（需悬浮窗权限）",
+            12f, secondary,
+        ).apply { setPadding(0, dp(2), 0, 0) })
+        floatingBarRow.addView(floatingBarTexts, LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        floatingBarSwitch = Switch(this)
+        floatingBarSwitch.setOnCheckedChangeListener { _, checked ->
+            if (floatingBarSwitchSyncing) return@setOnCheckedChangeListener
+            when {
+                !checked -> {
+                    Prefs.setFloatingBarEnabled(this, false)
+                    FloatingBar.hideNow()
+                }
+                Settings.canDrawOverlays(this) -> {
+                    Prefs.setFloatingBarEnabled(this, true)
+                    toast("悬浮条已开启，切到其他应用时显示后台进度")
+                }
+                else -> {
+                    // No grant yet: don't pretend it's on — go get
+                    // the grant, settle the switch on return.
+                    floatingBarPendingEnable = true
+                    floatingBarSwitchSyncing = true
+                    floatingBarSwitch.isChecked = false
+                    floatingBarSwitchSyncing = false
+                    openSettings(Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    ))
+                }
+            }
+        }
+        floatingBarRow.addView(floatingBarSwitch, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(12) })
+        appCard.addView(floatingBarRow)
+        refreshFloatingBarSwitch()
         appCard.addView(label("服务地址", 13f, secondary)
             .apply { setPadding(0, dp(12), 0, dp(6)) })
         serviceUrlInput = input("http://127.0.0.1:4173", Prefs.serviceUrl(this))

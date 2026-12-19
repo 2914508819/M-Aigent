@@ -83,6 +83,32 @@ object Prefs {
         }
     }
 
+    /**
+     * 后台任务悬浮条 (3.1.4): default off. The switch only takes
+     * effect together with the SYSTEM_ALERT_WINDOW grant; either
+     * one missing means the bar never appears.
+     */
+    fun floatingBarEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("floating_bar_enabled", false)
+
+    fun setFloatingBarEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("floating_bar_enabled", enabled).apply()
+    }
+
+    /** Last dragged capsule position (px, TOP|START gravity); -1 = default spot. */
+    fun floatingBarX(context: Context): Int =
+        prefs(context).getInt("floating_bar_x", -1)
+
+    fun floatingBarY(context: Context): Int =
+        prefs(context).getInt("floating_bar_y", -1)
+
+    fun setFloatingBarPosition(context: Context, x: Int, y: Int) {
+        prefs(context).edit()
+            .putInt("floating_bar_x", x)
+            .putInt("floating_bar_y", y)
+            .apply()
+    }
+
     /** Per-capability tool switches (工具 page), default on. */
     fun capabilityEnabled(context: Context, capability: String): Boolean =
         prefs(context).getBoolean("cap_$capability", true)

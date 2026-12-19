@@ -235,6 +235,14 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   const notifyBody = JSON.parse(seen.at(-1).body);
   assert.equal(notifyBody.capability, 'host.notify');
   assert.equal(notifyBody.arguments.conversationId, 'conv-1');
+  // host_root (3.1.5): root channel supersedes Shizuku/adb rung;
+  // execute risk, approval-gated, command required.
+  const rootTool = definitions.find((entry) => entry.name === 'host_root');
+  assert.ok(rootTool);
+  assert.equal(rootTool.capability, 'host.root.exec');
+  assert.equal(rootTool.risk, 'execute');
+  assert.equal(rootTool.requiresApproval, true);
+  assert.deepEqual(rootTool.inputSchema.required, ['command']);
   const location = definitions.find((entry) => entry.name === 'host_location');
   assert.equal(location.risk, 'read');
   assert.equal(location.requiresApproval, true);
@@ -333,7 +341,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '3.1.4');
+  assert.equal(status.device.version, '3.1.5');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

@@ -33,6 +33,10 @@ class HostService : Service() {
         ServiceNotification.cleanUpLegacy(this)
         startForeground(ServiceNotification.ID, ServiceNotification.build(this))
         bridge = BridgeServer(this).also { it.start() }
+        // Root 拉活 (3.1.5): with a cached grant, bring the resident
+        // su shell + accessibility back as soon as the host process
+        // is up; no Shizuku / wireless-debugging trip.
+        Privilege.reviveRootAsync(this)
         // No Node start here: onCreate also runs when the user merely
         // opens the app after the process died, and that must not
         // auto-start the service. Arming happens in onStartCommand.

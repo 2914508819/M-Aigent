@@ -1223,15 +1223,16 @@ class MainActivity : Activity() {
         }
         var reviveKicked = false
         fun refresh() {
-            // Root granted but accessibility dead: revive in the
-            // background once per card, then repaint (2.9.7). The
-            // repaint must not kick another revive in a loop.
-            if (!reviveKicked && !HostAccessibilityService.connected &&
-                Privilege.rootGranted(this)
+            // Root granted but privileged side dead: revive root
+            // channel + accessibility in the background once per
+            // card, then repaint (2.9.7, 3.1.5). The repaint must
+            // not kick another revive in a loop.
+            if (!reviveKicked && Privilege.rootGranted(this) &&
+                (!HostAccessibilityService.connected || !Privilege.rootShellAlive())
             ) {
                 reviveKicked = true
                 io.execute {
-                    Privilege.reviveAccessibility(this, waitMs = 3_000)
+                    Privilege.reviveRoot(this, waitA11yMs = 3_000)
                     runOnUiThread { refreshPermissionStates() }
                 }
             }

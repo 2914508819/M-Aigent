@@ -171,6 +171,8 @@ export function pipelineStage(step: StageStep, afterFailure = false): string {
       return '按手机按键';
     case 'host_launch':
       return '打开应用';
+    case 'host_root':
+      return 'Root 执行命令';
     case 'host_apps':
       return '列应用';
     case 'host_device':

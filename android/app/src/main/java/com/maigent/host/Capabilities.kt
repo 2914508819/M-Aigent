@@ -6,7 +6,8 @@ package com.maigent.host
  * (ask / location); invoke answers AUTHORIZATION_PENDING for them
  * honestly. `needsAccessibility` capabilities are implemented by
  * HostAccessibilityService and only declared in bridge health while
- * the service is connected.
+ * the service is connected; `needsRoot` ones (3.1.5) only while a
+ * root grant is cached (the resident su shell revives on use).
  */
 object Capabilities {
     data class Spec(
@@ -15,6 +16,7 @@ object Capabilities {
         val description: String,
         val pending: Boolean,
         val needsAccessibility: Boolean = false,
+        val needsRoot: Boolean = false,
     )
 
     val all = listOf(
@@ -31,6 +33,7 @@ object Capabilities {
         Spec("host.ui.key", "按键", "模拟系统按键（需无障碍授权）", false, true),
         Spec("host.ui.swipe", "滑动", "模拟滑动手势（需无障碍授权）", false, true),
         Spec("host.app.launch", "启动应用", "按包名打开指定应用", false),
+        Spec("host.root.exec", "Root 命令", "以 Root 身份执行 shell 命令（常驻 su 通道自动拉活，需 Root 授权）", false, needsRoot = true),
         Spec("host.browser.open", "打开网页", "内建浏览器打开公开网址", false),
         Spec("host.browser.read", "读取网页", "读内建浏览器当前页正文与元素", false),
         Spec("host.browser.click", "点击网页", "点内建浏览器页面元素", false),
@@ -47,5 +50,6 @@ object Capabilities {
     val implemented = all.filter { !it.pending }.map { it.id }
     val pendingAuthorization = all.filter { it.pending }.map { it.id }
     val accessibility = all.filter { it.needsAccessibility }.map { it.id }
+    val root = all.filter { it.needsRoot }.map { it.id }
     val browser = all.filter { it.id.startsWith("host.browser.") }.map { it.id }
 }

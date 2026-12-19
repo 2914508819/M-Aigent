@@ -37,6 +37,7 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   host_swipe: '滑动屏幕',
   host_apps: '应用列表',
   host_launch: '启动应用',
+  host_root: 'Root 命令',
   host_clipboard_read: '读取剪贴板',
   host_clipboard_write: '写入剪贴板',
   host_notify: '发送通知',

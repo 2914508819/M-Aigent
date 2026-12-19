@@ -140,21 +140,23 @@ class BridgeServer(private val context: Context) {
     }
 
     private fun health(): JSONObject {
-        // Root revive (2.9.7): ui.* tools are only declared while
-        // accessibility is connected, so a dead service would hide
+        // Root revive (2.9.7, widened 3.1.5): ui.* tools are only
+        // declared while accessibility is connected and root.* only
+        // with a cached grant, so a dead privileged side would hide
         // them from the model entirely. With root granted, kick a
-        // throttled revive here; the next health poll declares
-        // them once connected.
-        if (!HostAccessibilityService.connected)
-            Privilege.reviveAccessibilityAsync(context)
+        // throttled revive (resident su shell + accessibility)
+        // here; the next health poll declares them once up.
+        Privilege.reviveRootAsync(context)
         val a11y = HostAccessibilityService.connected
-        // ui.* only count as available while accessibility is connected;
-        // until then they are pending authorization, not declared.
+        val root = Privilege.rootGranted(context)
         val available = implemented.filter {
-            enabled(it) && (a11y || it !in Capabilities.accessibility)
+            enabled(it) &&
+                (a11y || it !in Capabilities.accessibility) &&
+                (root || it !in Capabilities.root)
         }
         val enabledPending = (pendingAuthorization +
-            if (a11y) emptyList() else Capabilities.accessibility)
+            (if (a11y) emptyList() else Capabilities.accessibility) +
+            (if (root) emptyList() else Capabilities.root))
             .filter { enabled(it) }
         val disabled = (implemented + pendingAuthorization).filter { !enabled(it) }
         val tier = Privilege.currentTier(context)
@@ -165,6 +167,8 @@ class BridgeServer(private val context: Context) {
             .put("pendingAuthorization", JSONArray(enabledPending))
             .put("disabled", JSONArray(disabled))
             .put("accessibilityConnected", a11y)
+            .put("rootGranted", root)
+            .put("rootShellAlive", Privilege.rootShellAlive())
             .put("privilegeTier", tier.id)
             .put("privilege", JSONArray(Privilege.rungs(context).map { rung ->
                 JSONObject()
@@ -215,6 +219,7 @@ class BridgeServer(private val context: Context) {
             "host.clipboard.read" -> clipboardRead()
             "host.clipboard.write" -> clipboardWrite(args)
             "host.app.launch" -> appLaunch(args)
+            "host.root.exec" -> rootExec(args)
             in Capabilities.browser -> BrowserEngine.invoke(context, capability, args)
             in Capabilities.accessibility -> ui(capability, args)
             in pendingAuthorization -> fail(
@@ -222,6 +227,33 @@ class BridgeServer(private val context: Context) {
                 "能力 $capability 宿主尚未实现（待接入）；不要重试，告诉用户等后续版本。",
             )
             else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
+        }
+    }
+
+    /** host.root.exec (3.1.5): resident su shell, revived on use. */
+    private fun rootExec(args: JSONObject): JSONObject {
+        val command = args.optString("command")
+        if (command.isEmpty()) return fail("INVALID_ARGUMENT", "root.exec 需要 command。")
+        if (!Privilege.rootGranted(context)) return fail(
+            "AUTHORIZATION_PENDING",
+            "Root 未授权：先请用户在宿主「能力」页权限阶梯里点「请求 Root」；不要重试，也不要改走 Shizuku/无线调试。",
+        )
+        val timeoutMs = args.optLong("timeoutMs", 30_000).coerceIn(1_000, 120_000)
+        val result = Privilege.rootExec(context, command, timeoutMs)
+        val value = JSONObject()
+            .put("exitCode", result.exitCode)
+            .put("output", result.output)
+            .put("timedOut", result.timedOut)
+        return if (result.exitCode == 0) {
+            ok(result.output.ifEmpty { "Root 命令执行成功（无输出）" }, value)
+        } else {
+            // Non-zero exit is a real result, not a transport
+            // failure: carry output + exitCode so the model can
+            // read the error instead of guessing.
+            fail(
+                if (result.timedOut) "ROOT_TIMEOUT" else "ROOT_COMMAND_FAILED",
+                "Root 命令退出码 ${result.exitCode}：${result.output}",
+            ).put("value", value)
         }
     }
 

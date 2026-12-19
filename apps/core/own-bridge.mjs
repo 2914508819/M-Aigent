@@ -138,6 +138,17 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 30_000,
   },
   {
+    // Root channel (3.1.5): resident su shell in the host, revived
+    // on use once the user grants root on the 能力 page. Supersedes
+    // the Shizuku/wireless-debugging rung — root > adb.
+    capability: 'host.root.exec',
+    tool: 'host_root',
+    risk: 'execute',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 135_000,
+  },
+  {
     capability: 'host.clipboard.read',
     tool: 'host_clipboard_read',
     risk: 'read',
@@ -643,6 +654,21 @@ const TOOL_SPECS = [
     },
   },
   { tool: 'host_apps', description: '列出宿主已安装应用（自有桥）。', inputSchema: noArgs },
+  {
+    tool: 'host_root',
+    description:
+      '以 Root 身份在手机上执行 shell 命令（自有桥常驻 su 通道，死了自动拉活，不需要 Shizuku/无线调试）。' +
+      '返回 value.exitCode 与 value.output；非零退出码是真实结果，读 output 里的报错，不要当通道故障重试。' +
+      '未 Root 授权时返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页点「请求 Root」。' +
+      '这是最高权限：命令先想清再发，破坏性操作（删文件、改系统设置、停服务）务必在审批里说清。',
+    approvalPrompt: '以 Root 身份执行命令：{command}',
+    inputSchema: {
+      type: 'object',
+      properties: { command: str(8000), timeoutMs: int(1000, 120000) },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
   {
     tool: 'host_launch',
     description: '启动应用（自有桥），package 为包名。',

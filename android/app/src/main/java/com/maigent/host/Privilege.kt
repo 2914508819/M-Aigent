@@ -19,9 +19,13 @@ import java.util.concurrent.TimeUnit
  *   API library we cannot bind its binder, so "installed" is the
  *   honest ceiling until the API is linked). Wireless-debugging
  *   toggle state is read from Settings.Global when readable.
+ *   Superseded by root (3.1.5, user: 没root玩什么AI): with root
+ *   granted the ADB/Shizuku rung is not needed at all.
  * - Root: su binary presence is passive detection; an actual grant
  *   is only claimed after `su -c id` returns uid=0, which the user
- *   triggers explicitly from the 能力 page (Magisk prompt).
+ *   triggers explicitly from the 能力 page (Magisk prompt). Once
+ *   granted, a resident su shell is kept alive and revived on
+ *   demand (root 拉活, 3.1.5) — no Shizuku, no wireless debugging.
  */
 object Privilege {
 
@@ -157,6 +161,162 @@ object Privilege {
         }
     }
 
+
+    // ---------- root channel revive (3.1.5) ----------
+    // Root supersedes the Shizuku/wireless-debugging rung: once the
+    // user grants su on the 能力 page, a resident root shell is
+    // kept alive here and revived whenever it dies (process killed,
+    // `exit` in a command, timeout kill). Revive also re-kicks
+    // accessibility, so one root grant brings the whole privileged
+    // side back. Auto-revive only fires with a cached grant — it
+    // must never pop a surprise Magisk prompt.
+    data class RootResult(
+        val exitCode: Int,
+        val output: String,
+        val timedOut: Boolean = false,
+    )
+
+    private val rootLock = Any()
+    @Volatile private var rootProcess: Process? = null
+    @Volatile private var rootReader: java.io.BufferedReader? = null
+    @Volatile private var rootWriter: java.io.BufferedWriter? = null
+    @Volatile private var rootAlive = false
+    @Volatile private var lastRootReviveAt = 0L
+
+    fun rootShellAlive(): Boolean = rootAlive && rootProcess?.isAlive == true
+
+    private fun killRootShellLocked() {
+        rootAlive = false
+        try { rootWriter?.close() } catch (_: Exception) {}
+        try { rootProcess?.destroyForcibly() } catch (_: Exception) {}
+        rootProcess = null
+        rootReader = null
+        rootWriter = null
+    }
+
+    /** Run one command on the resident shell; rootLock must be held. */
+    private fun runRootLocked(command: String, timeoutMs: Long): RootResult {
+        val reader = rootReader ?: return RootResult(-1, "Root 通道未拉活")
+        val writer = rootWriter ?: return RootResult(-1, "Root 通道未拉活")
+        val marker = "__MAIGENT_DONE_${System.nanoTime()}__"
+        var result = RootResult(-1, "Root 命令无输出（通道已断）")
+        val worker = Thread {
+            try {
+                writer.write(command)
+                writer.write("\necho $marker:$?\n")
+                writer.flush()
+                val out = StringBuilder()
+                var truncated = false
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("$marker:")) {
+                        result = RootResult(
+                            trimmed.removePrefix("$marker:").toIntOrNull() ?: -1,
+                            out.toString().trimEnd() +
+                                if (truncated) "\n（输出过长，已截断）" else "",
+                        )
+                        break
+                    }
+                    if (out.length < 65_536) {
+                        out.append(line).append('\n')
+                    } else {
+                        truncated = true
+                    }
+                }
+            } catch (e: Exception) {
+                result = RootResult(-1, "Root 命令失败：${e.message}")
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        worker.join(timeoutMs)
+        if (worker.isAlive) {
+            // Hung command (or unbalanced quote): kill the shell so
+            // the next call revives a fresh one instead of queueing
+            // behind a corpse.
+            killRootShellLocked()
+            worker.join(2_000)
+            return RootResult(-1, "Root 命令超时（${timeoutMs / 1000} 秒），通道已重置", timedOut = true)
+        }
+        if (result.exitCode == -1) rootAlive = false
+        return result
+    }
+
+    /** Spawn + uid=0 verify the resident shell; rootLock must be held. */
+    private fun spawnRootShellLocked(): Boolean {
+        killRootShellLocked()
+        val su = suBinary() ?: "su"
+        for (cmd in listOf(listOf(su), listOf(su, "-c", "sh"))) {
+            try {
+                val process = ProcessBuilder(cmd).redirectErrorStream(true).start()
+                rootProcess = process
+                rootReader = process.inputStream.bufferedReader()
+                rootWriter = process.outputStream.bufferedWriter()
+                val probe = runRootLocked("id", 10_000)
+                if (!probe.timedOut && probe.exitCode == 0 &&
+                    probe.output.contains("uid=0")
+                ) {
+                    rootAlive = true
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+            killRootShellLocked()
+        }
+        return false
+    }
+
+    /**
+     * Blocking root revive: resident shell up (uid=0 verified) +
+     * accessibility re-kicked. Call off the main thread.
+     */
+    fun reviveRoot(context: Context, waitA11yMs: Long = 0): String {
+        if (!rootGranted(context)) return "未 Root 授权，不自动拉活"
+        val shell = synchronized(rootLock) {
+            if (rootShellAlive()) "Root 通道已拉活"
+            else if (spawnRootShellLocked()) "Root 通道已拉活（常驻 su 会话）"
+            else {
+                // Cached grant no longer works (revoked in Magisk):
+                // stop pretending, user re-requests on the 能力 page.
+                setRootGranted(context, false)
+                "Root 拉活失败，授权可能已被撤销，请在「能力」页重新请求 Root"
+            }
+        }
+        if (!rootGranted(context)) return shell
+        val a11y = reviveAccessibility(context, waitMs = waitA11yMs)
+        return "$shell；$a11y"
+    }
+
+    /** Throttled background revive for health polls / app start. */
+    fun reviveRootAsync(context: Context) {
+        if (!rootGranted(context)) return
+        if (rootShellAlive() && HostAccessibilityService.connected) return
+        val now = System.currentTimeMillis()
+        if (now - lastRootReviveAt < 30_000) return
+        lastRootReviveAt = now
+        Thread { reviveRoot(context) }.start()
+    }
+
+    /**
+     * Run a shell command as root on the resident session,
+     * reviving it first if it died. Blocking; serialized.
+     */
+    fun rootExec(context: Context, command: String, timeoutMs: Long = 30_000): RootResult {
+        if (!rootGranted(context))
+            return RootResult(-1, "未 Root 授权：先请用户在宿主「能力」页点「请求 Root」")
+        synchronized(rootLock) {
+            if (!rootShellAlive() && !spawnRootShellLocked()) {
+                setRootGranted(context, false)
+                return RootResult(
+                    -1,
+                    "Root 通道拉活失败，授权可能已被撤销；先请用户在宿主「能力」页重新请求 Root",
+                )
+            }
+            return runRootLocked(command, timeoutMs.coerceIn(1_000, 120_000))
+        }
+    }
+
     fun shizukuInstalled(context: Context): Boolean = try {
         context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
         true
@@ -199,9 +359,11 @@ object Privilege {
                 "su 请求超时（30 秒），可能在等授权弹窗确认。"
             } else if (process.exitValue() == 0 && output.contains("uid=0")) {
                 setRootGranted(context, true)
-                // Root in hand: revive accessibility right away so
-                // host.ui.* works without a settings trip (2.9.7).
-                val revive = reviveAccessibility(context, waitMs = 3_000)
+                // Root in hand: pull the whole privileged side up
+                // right away — resident su shell + accessibility —
+                // so host.root.* / host.ui.* work without a
+                // settings trip or Shizuku (2.9.7, 3.1.5).
+                val revive = reviveRoot(context, waitA11yMs = 3_000)
                 "Root 已授权：$output（$revive）"
             } else {
                 setRootGranted(context, false)
@@ -238,6 +400,8 @@ object Privilege {
                 // must be started and the API linked. Report honestly.
                 granted = false,
                 status = when {
+                    root ->
+                        "已有 Root，不需要 Shizuku/无线调试（Root 通道直接拉活）"
                     shizuku && wifiAdb == true ->
                         "Shizuku 已安装、无线调试已开：在 Shizuku 里启动服务后接入（API 绑定待下一版）"
                     shizuku ->
@@ -251,7 +415,9 @@ object Privilege {
                 Tier.ROOT,
                 granted = root,
                 status = when {
-                    root -> "已授权（su uid=0 验证过）"
+                    root && rootShellAlive() ->
+                        "已授权，Root 通道已拉活（常驻 su 会话，host.root.* 可用）"
+                    root -> "已授权，Root 通道待拉活（用时自动拉活）"
                     su != null -> "检测到 su（$su），点「请求 Root」弹授权确认"
                     else -> "未检测到 su，设备可能未 Root"
                 },

@@ -41,7 +41,9 @@ function baseName(path: string): string {
 function argValue(summary: string, keys: string[]): string {
   for (const key of keys) {
     const match = summary.match(
-      new RegExp(`(?:^| )${key}=([\\s\\S]*?)(?= (?:timeout|cwd|path|content|risk|limit|maxChars|index|selector|submit|multiple)=|$)`),
+      new RegExp(
+        `(?:^| )${key}=([\\s\\S]*?)(?= (?:timeout|cwd|path|content|risk|limit|maxChars|index|selector|submit|multiple)=|$)`,
+      ),
     );
     if (match?.[1]?.trim()) return match[1].trim();
   }
@@ -61,7 +63,11 @@ function shellStage(command: string): string {
   const cmd = command.trim();
   const lower = cmd.toLowerCase();
   const testFile = cmd.match(/([\w.-]+)\.test\.[a-z]+/i)?.[1];
-  if (/\b(node\s+--test|npm\s+(run\s+)?test|vitest|jest|pytest|gradlew?\s+.*test|go\s+test|cargo\s+test)\b/.test(lower))
+  if (
+    /\b(node\s+--test|npm\s+(run\s+)?test|vitest|jest|pytest|gradlew?\s+.*test|go\s+test|cargo\s+test)\b/.test(
+      lower,
+    )
+  )
     return testFile ? `测试 ${testFile} 功能` : '测试功能';
   if (/typecheck|tsc\b/.test(lower)) return '检查类型';
   if (/assemble|gradlew?\b.*\b(build|assemble)/.test(lower)) return '构建 APK';
@@ -78,7 +84,10 @@ function shellStage(command: string): string {
     const file = cmd.match(/[\w./-]+\.[a-z]{1,5}\b/g)?.pop();
     return file ? `修复 ${baseName(file)}` : '修复问题';
   }
-  if (/\b(grep|rg|find|ls|cat|head|tail|wc|du|df|ps|env|which)\b/.test(lower) || /sed\s+-n/.test(lower)) {
+  if (
+    /\b(grep|rg|find|ls|cat|head|tail|wc|du|df|ps|env|which)\b/.test(lower) ||
+    /sed\s+-n/.test(lower)
+  ) {
     const file = cmd.match(/[\w./-]+\.[a-z]{1,5}\b/g)?.pop();
     return file ? `排查 ${baseName(file)}` : '排查问题';
   }
@@ -244,16 +253,15 @@ export function deriveAiStatus(
       detail: stageTrail(steps),
     };
   if (!sending) return { kind: 'idle', label: '空闲' };
-  // Text streaming after the last tool = replying, even if a step
-  // still reads running (its settle event was missed): never let a
-  // stale tool stage cover the reply.
-  if (streaming?.text && lastTimeline?.kind === 'text')
+  const runningIndex = steps.map((step) => step.status).lastIndexOf('running');
+  // A running tool is 工作中 (its pipeline stage), never 正在回复,
+  // even if reply text already streamed before the tool call.
+  if (runningIndex < 0 && streaming?.text && lastTimeline?.kind === 'text')
     return {
       kind: 'replying',
       label: '正在回复',
       detail: stageTrail(steps, '正在回复'),
     };
-  const runningIndex = steps.map((step) => step.status).lastIndexOf('running');
   if (runningIndex >= 0) {
     const afterFailure = steps
       .slice(0, runningIndex)
@@ -276,8 +284,6 @@ export function deriveAiStatus(
   return {
     kind: 'thinking',
     label: '正在思考',
-    detail:
-      stageTrail(steps, '正在思考') ??
-      (streaming?.reasoning ? '推理中' : '等待模型响应'),
+    detail: stageTrail(steps, '正在思考') ?? (streaming?.reasoning ? '推理中' : '等待模型响应'),
   };
 }

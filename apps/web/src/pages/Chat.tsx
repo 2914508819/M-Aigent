@@ -1771,10 +1771,17 @@ export function ChatPage({
   // Streaming reply body (reasoning fold + interleaved timeline),
   // shared by the bottom streaming article for a fresh send and by
   // the in-place rewrite cover over the old reply.
-  const streamingStatus =
-    streaming?.text || streaming?.toolSteps?.length || streaming?.approvals?.length
+  // Tool calls are work, not replying: 工作中 while any tool runs
+  // (or waits on approval), 正在回复 only once reply text streams.
+  const streamingStatus = streaming?.toolSteps?.some(
+    (step) => step.status === 'running' || step.status === 'awaiting_approval',
+  )
+    ? '工作中'
+    : streaming?.text
       ? '正在回复'
-      : '正在思考';
+      : streaming?.toolSteps?.length || streaming?.approvals?.length
+        ? '工作中'
+        : '正在思考';
   const renderStreamingBody = () => (
     <>
       {streaming?.reasoning ? (

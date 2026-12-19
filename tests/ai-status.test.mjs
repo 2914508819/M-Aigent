@@ -190,11 +190,20 @@ test('AI 状态派生：流水线工序带目标（执行/测试/修复/回复�
   }), 'full');
   assert.equal(fixing.label, '修复 App.tsx 问题');
   assert.equal(fixing.detail, '工序：测试功能 → 修复 App.tsx 问题');
-  // Stale running step must not cover streaming reply text.
-  const replying = deriveAiStatus(true, streaming({
+  // A running tool is working, not replying, even if text streamed
+  // before the tool call (3.1.7).
+  const working = deriveAiStatus(true, streaming({
     text: '改好了',
     timeline: [{ kind: 'tool', callId: 'c1' }, { kind: 'text', text: '改好了' }],
     toolSteps: [step('c1', 'shell_exec', 'command=npm test', 'running')],
+  }), 'full');
+  assert.equal(working.kind, 'tool');
+  assert.equal(working.label, '测试功能');
+  // Reply text with no tool running is 正在回复.
+  const replying = deriveAiStatus(true, streaming({
+    text: '改好了',
+    timeline: [{ kind: 'tool', callId: 'c1' }, { kind: 'text', text: '改好了' }],
+    toolSteps: [step('c1', 'shell_exec', 'command=npm test', 'succeeded')],
   }), 'full');
   assert.equal(replying.kind, 'replying');
   assert.equal(replying.label, '正在回复');
@@ -217,11 +226,14 @@ test('子代理监视器排序：运行中在前（先派的先），其后最�
   assert.deepEqual(orderMonitorItems([]), []);
 });
 
-test('3.1.6: 二级顶栏可展开 + saved 事件清发送中', async () => {
+test('3.1.7: 二级顶栏点本身展开收起（无按钮）+ 工具调用写工作中', async () => {
   const { readFile } = await import('node:fs/promises');
   const app = await readFile(new URL('../apps/web/src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /chat-subbar-toggle/);
+  assert.doesNotMatch(app, /chat-subbar-toggle|chat-subbar-chevron/);
+  assert.match(app, /className="chat-subbar"[\s\S]*?onClick=\{\(\) => setSubbarExpanded/);
   assert.match(app, /chat-subbar-panel/);
+  const chat = await readFile(new URL('../apps/web/src/pages/Chat.tsx', import.meta.url), 'utf8');
+  assert.match(chat, /'工作中'/);
   const runtime = await readFile(
     new URL('../apps/web/src/conversation-runtime.ts', import.meta.url),
     'utf8',

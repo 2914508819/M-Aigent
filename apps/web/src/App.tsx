@@ -1339,45 +1339,47 @@ export function App() {
                 right end is the subagent monitor ring — spinning
                 while a subagent works, plain ring when none, click
                 for the subagent conversation items. No timer. */}
+            {/* No expand/collapse button: tapping the bar itself
+                toggles the tool-activity panel below it. */}
             <div
               className="chat-subbar"
-              aria-label="AI 当前状态"
+              aria-label="AI 当前状态，点击展开或收起活动详情"
+              aria-expanded={subbarExpanded}
               data-ai-status={aiStatus.kind}
-              role="status"
+              role="button"
+              tabIndex={0}
+              onClick={() => setSubbarExpanded((value) => !value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  setSubbarExpanded((value) => !value);
+                }
+              }}
             >
               <span
                 className={`chat-subbar-status-dot chat-subbar-status-${aiStatus.kind}`}
                 aria-hidden="true"
               />
-              <button
-                type="button"
-                className="chat-subbar-toggle"
-                aria-expanded={subbarExpanded}
-                aria-label="展开 AI 当前活动详情"
-                onClick={() => setSubbarExpanded((value) => !value)}
-              >
-                <span className="chat-subbar-status-label">{aiStatus.label}</span>
-                {aiStatus.detail && (
-                  <span className="chat-subbar-status-detail" title={aiStatus.detail}>
-                    {aiStatus.detail}
-                  </span>
-                )}
-                <span className="chat-subbar-chevron" aria-hidden="true">
-                  {subbarExpanded ? '▴' : '▾'}
+              <span className="chat-subbar-status-label">{aiStatus.label}</span>
+              {aiStatus.detail && (
+                <span className="chat-subbar-status-detail" title={aiStatus.detail}>
+                  {aiStatus.detail}
                 </span>
-              </button>
-              <SubagentMonitor
-                onOpenConversation={(projectId, conversationId) => {
-                  void chats.refresh().then(() => {
-                    update((current) => ({
-                      ...current,
-                      activeProjectId: projectId,
-                      activeConversationId: conversationId,
-                    }));
-                    navigate('chat');
-                  });
-                }}
-              />
+              )}
+              <span onClick={(event) => event.stopPropagation()}>
+                <SubagentMonitor
+                  onOpenConversation={(projectId, conversationId) => {
+                    void chats.refresh().then(() => {
+                      update((current) => ({
+                        ...current,
+                        activeProjectId: projectId,
+                        activeConversationId: conversationId,
+                      }));
+                      navigate('chat');
+                    });
+                  }}
+                />
+              </span>
             </div>
             {subbarExpanded && (
               <div className="chat-subbar-panel" aria-label="AI 活动详情">
@@ -1396,7 +1398,9 @@ export function App() {
                     <>
                       {steps.length === 0 && (
                         <div className="chat-subbar-panel-empty">
-                          {chatSending ? '暂无工具调用，正在思考或回复。' : '当前空闲，没有正在跑的活动。'}
+                          {chatSending
+                            ? '暂无工具调用，正在思考或回复。'
+                            : '当前空闲，没有正在跑的活动。'}
                         </div>
                       )}
                       {steps.map((step) => (
@@ -1404,7 +1408,8 @@ export function App() {
                           <div className="chat-subbar-step-head">
                             <span>{pipelineStage(step)}</span>
                             <span className="chat-subbar-step-meta">
-                              {toolDisplayName(step.name)} · {statusText[step.status] ?? step.status}
+                              {toolDisplayName(step.name)} ·{' '}
+                              {statusText[step.status] ?? step.status}
                               {step.durationMs != null
                                 ? ` · ${(step.durationMs / 1000).toFixed(1)}s`
                                 : ''}

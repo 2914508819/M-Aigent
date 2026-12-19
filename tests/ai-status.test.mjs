@@ -216,3 +216,17 @@ test('子代理监视器排序：运行中在前（先派的先），其后最�
   );
   assert.deepEqual(orderMonitorItems([]), []);
 });
+
+test('3.1.6: 二级顶栏可展开 + saved 事件清发送中', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const app = await readFile(new URL('../apps/web/src/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /chat-subbar-toggle/);
+  assert.match(app, /chat-subbar-panel/);
+  const runtime = await readFile(
+    new URL('../apps/web/src/conversation-runtime.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(runtime, /event === 'saved'/);
+  const chats = await readFile(new URL('../apps/web/src/useConversations.ts', import.meta.url), 'utf8');
+  assert.match(chats, /apply\(\[saved\]\)/);
+});

@@ -49,7 +49,8 @@ import {
 import type { Conversation, Page, PermissionMode, Project, StatusTab } from './domain/types';
 import { ChatPage } from './pages/Chat';
 import { LinkOpenDialog } from './link-open';
-import { deriveAiStatus } from './ai-status';
+import { deriveAiStatus, pipelineStage } from './ai-status';
+import { toolDisplayName } from './tool-names';
 import { SubagentMonitor } from './subagent-monitor';
 import { StatusPage } from './pages/Status';
 import { ToolsPage } from './pages/Tools';
@@ -327,6 +328,7 @@ export function App() {
   // turn timer any more (2.9.5) — the right end of the bar is the
   // subagent monitor ring.
   const [chatPermissionMode, setChatPermissionMode] = useState<PermissionMode | null>(null);
+  const [subbarExpanded, setSubbarExpanded] = useState(false);
   const aiStatus = deriveAiStatus(
     chatSending,
     chats.streaming[activeConversation.id],
@@ -1347,12 +1349,23 @@ export function App() {
                 className={`chat-subbar-status-dot chat-subbar-status-${aiStatus.kind}`}
                 aria-hidden="true"
               />
-              <span className="chat-subbar-status-label">{aiStatus.label}</span>
-              {aiStatus.detail && (
-                <span className="chat-subbar-status-detail" title={aiStatus.detail}>
-                  {aiStatus.detail}
+              <button
+                type="button"
+                className="chat-subbar-toggle"
+                aria-expanded={subbarExpanded}
+                aria-label="展开 AI 当前活动详情"
+                onClick={() => setSubbarExpanded((value) => !value)}
+              >
+                <span className="chat-subbar-status-label">{aiStatus.label}</span>
+                {aiStatus.detail && (
+                  <span className="chat-subbar-status-detail" title={aiStatus.detail}>
+                    {aiStatus.detail}
+                  </span>
+                )}
+                <span className="chat-subbar-chevron" aria-hidden="true">
+                  {subbarExpanded ? '▴' : '▾'}
                 </span>
-              )}
+              </button>
               <SubagentMonitor
                 onOpenConversation={(projectId, conversationId) => {
                   void chats.refresh().then(() => {
@@ -1366,6 +1379,60 @@ export function App() {
                 }}
               />
             </div>
+            {subbarExpanded && (
+              <div className="chat-subbar-panel" aria-label="AI 活动详情">
+                {(() => {
+                  const live = chats.streaming[activeConversation.id];
+                  const steps = [...(live?.toolSteps ?? [])].reverse().slice(0, 12);
+                  const statusText: Record<string, string> = {
+                    running: '运行中',
+                    awaiting_approval: '等待授权',
+                    succeeded: '已完成',
+                    failed: '失败',
+                    denied: '已拒绝',
+                    timeout: '超时',
+                  };
+                  return (
+                    <>
+                      {steps.length === 0 && (
+                        <div className="chat-subbar-panel-empty">
+                          {chatSending ? '暂无工具调用，正在思考或回复。' : '当前空闲，没有正在跑的活动。'}
+                        </div>
+                      )}
+                      {steps.map((step) => (
+                        <div key={step.callId} className="chat-subbar-step">
+                          <div className="chat-subbar-step-head">
+                            <span>{pipelineStage(step)}</span>
+                            <span className="chat-subbar-step-meta">
+                              {toolDisplayName(step.name)} · {statusText[step.status] ?? step.status}
+                              {step.durationMs != null
+                                ? ` · ${(step.durationMs / 1000).toFixed(1)}s`
+                                : ''}
+                            </span>
+                          </div>
+                          {step.argumentsSummary && (
+                            <div className="chat-subbar-step-body">{step.argumentsSummary}</div>
+                          )}
+                          {step.summary && (
+                            <div className="chat-subbar-step-body chat-subbar-step-result">
+                              {step.summary}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                      {live?.reasoning && (
+                        <div className="chat-subbar-step">
+                          <div className="chat-subbar-step-head">
+                            <span>思考摘录</span>
+                          </div>
+                          <div className="chat-subbar-step-body">{live.reasoning.slice(-600)}</div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
           </>
         )}
         {serverVersion && isNewerVersion(serverVersion, BUNDLED_VERSION) && (

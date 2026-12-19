@@ -29,7 +29,7 @@ import kotlin.math.abs
  * 后台任务悬浮条 (3.1.4, 目标清单第 4 条, first version).
  *
  * A small edge capsule shown over other apps while background work
- * runs, DSHA-style. Data source: this host polls the local Node
+ * runs. Data source: this host polls the local Node
  * service's lightweight GET /api/background-tasks every 2s — but
  * only while the bar could actually show (switch on, overlay
  * permission granted, service desired, app backgrounded), so an

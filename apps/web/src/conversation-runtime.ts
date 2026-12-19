@@ -536,6 +536,7 @@ export interface ToolResultEvent {
   summary: string;
 }
 export interface StreamHandlers {
+  onSaved?: (conversation: ServerConversation) => void;
   onDelta?: (text: string) => void;
   onReasoning?: (text: string) => void;
   onToolCall?: (event: ToolCallEvent) => void;
@@ -713,7 +714,8 @@ async function streamReply(
       } catch {
         return;
       }
-      if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
+      if (event === 'saved') { if (parsed.conversation) handlers.onSaved?.(parsed.conversation); }
+      else if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
       else if (event === 'reasoning') handlers.onReasoning?.(parsed.text ?? '');
       else if (event === 'tool_call') handlers.onToolCall?.(parsed as ToolCallEvent);
       else if (event === 'approval_request')

@@ -794,7 +794,7 @@ export function useConversations({
   // same queue as barriers, preserving [approval] text [approval]
   // order. Callers await smoother.finish() before applying the final
   // conversation so the finished message does not jump in.
-  const streamHandlers = useCallback((conversationId: string, signal: AbortSignal) => {
+  const streamHandlers = useCallback((conversationId: string, signal: AbortSignal, onSaved?: (conversation: ServerConversation) => void) => {
     const smoother = new StreamSmoother((kind, text) => {
       if (!alive.current) return;
       setStreaming((current) => {
@@ -814,6 +814,7 @@ export function useConversations({
     });
     const handlers: StreamHandlers = {
       signal,
+      onSaved,
       onDelta: (text) => smoother.pushText('text', text),
       onReasoning: (text) => smoother.pushText('reasoning', text),
       onToolCall: (event) =>
@@ -1096,7 +1097,14 @@ export function useConversations({
           apply([observed]);
           return;
         }
-        const stream = streamHandlers(pending.conversationId, controller.signal);
+        // Server persists the user message before generating and
+        // sends it back as the first 'saved' SSE event: apply it
+        // immediately so the bubble stops showing 发送中… while the
+        // AI is already working. The outbox entry stays (inflight)
+        // as the working signal until the stream settles.
+        const stream = streamHandlers(pending.conversationId, controller.signal, (saved) =>
+          apply([saved]),
+        );
         let result;
         try {
           result = await appendMessageStream(

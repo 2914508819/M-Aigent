@@ -7,34 +7,45 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 
 /**
- * 任务进度上岛 (3.1.8): Android 16 Live Updates (promoted ongoing
- * notification) — the standard channel HyperOS maps onto the
- * 超级岛 surface. No Xiaomi-private API, no vendor bypass: manifest
- * POST_PROMOTED_NOTIFICATIONS + ongoing + request-promotion extra +
- * a qualifying style (BigText). Systems without promotion (older
- * Android, promotion denied by user/OEM) just show a quiet ongoing
- * progress notification, updated in place under one stable id and
- * cancelled the moment nothing runs — the 3.0.4 task-end and 3.1.0
- * reply-done notifications remain the completion signal.
+ * 任务状态上岛 (3.1.8 Live Updates 通道, 3.1.9 状态样式).
  *
- * Fed by FloatingBar's existing /api/background-tasks poll (2s);
- * shown only while the app is backgrounded, like the capsule.
- * Compiled against API 34, so API 36 surface (setShortCriticalText,
- * setRequestPromotedOngoing, canPostPromotedNotifications) goes
- * through reflection / the documented extra key.
+ * The island shows STATUS only — 工作中 / 已回复 / 看屏幕 / 提问 /
+ * 虚拟屏 — never task content or counts (user, 2026-12-19: content
+ * belongs on the floating bar). Style follows the collapsed-icon-
+ * capsule + expanded icon-and-text shape: our own sparkle glyph as
+ * the small icon, the app icon as the large icon, the status word
+ * as title and as the status-bar/island chip text, one short
+ * status line under it. Transport stays the Android 16 Live
+ * Updates promoted-ongoing standard channel HyperOS maps onto
+ * 超级岛 — no vendor-private protocol, no whitelist bypass;
+ * systems without promotion show a quiet ongoing notification.
+ *
+ * Fed by FloatingBar's /api/background-tasks poll (2s); shown only
+ * while backgrounded. 已回复 is posted briefly by the poll when
+ * work drains to zero, then cancelled. Compiled against API 34,
+ * so API 36 surface goes through reflection / the documented
+ * extra key.
  */
 object LiveIsland {
     private const val CHANNEL_ID = "maigent_live_island"
     private const val NOTIFICATION_ID = 99_001
-    // Notification.EXTRA_REQUEST_PROMOTED_ONGOING (API 36.1); the
-    // string key is the documented pre-36.1 way to request it.
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
-    @Volatile private var shownLabel: String? = null
+    @Volatile private var shownSignature: String? = null
+
+    private fun subtitle(status: String): String = when (status) {
+        "提问" -> "等你回答，点开处理"
+        "看屏幕" -> "正在看屏幕"
+        "虚拟屏" -> "虚拟屏操作中"
+        "已回复" -> "回复好了，点开看"
+        else -> "正在干活，点开看内容"
+    }
 
     /** Whether the system will promote us; null below API 36. */
     fun promotionAllowed(context: Context): Boolean? {
@@ -48,8 +59,13 @@ object LiveIsland {
         }
     }
 
-    fun update(context: Context, total: Int, label: String?, detail: String?) {
-        if (total <= 0 || label.isNullOrEmpty() ||
+    /**
+     * Show [status] on the island. [ongoing] false = the brief
+     * 已回复 landing state (not promoted, auto-cancels on tap).
+     * Null status cancels.
+     */
+    fun update(context: Context, status: String?, ongoing: Boolean = true) {
+        if (status.isNullOrEmpty() ||
             !Prefs.liveIslandEnabled(context) || TaskNotification.inForeground
         ) {
             cancel(context)
@@ -59,23 +75,19 @@ object LiveIsland {
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
-        // Same text as last poll: leave the island untouched instead
-        // of re-notifying every 2 seconds.
-        val signature = "$label|${detail.orEmpty()}"
-        if (signature == shownLabel) return
+        val signature = "$status|$ongoing"
+        if (signature == shownSignature) return
         try {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 26) {
                 manager.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
-                        "任务进度上岛",
+                        "任务状态上岛",
                         NotificationManager.IMPORTANCE_DEFAULT,
-                    ).apply { description = "后台任务进行中时在超级岛/状态栏显示进度" },
+                    ).apply { description = "后台任务状态在超级岛/状态栏显示" },
                 )
             }
-            val text = detail?.takeIf { it.isNotEmpty() }
-                ?.let { "正在跑：$it" } ?: "点开回 M-Aigent 看进度"
             val open = PendingIntent.getActivity(
                 context, NOTIFICATION_ID,
                 Intent(context, MainActivity::class.java).addFlags(
@@ -85,41 +97,54 @@ object LiveIsland {
                 ),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            val text = subtitle(status)
             val builder = Notification.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle(label)
+                .setSmallIcon(R.drawable.ic_island_status)
+                .setColor(Color.parseColor("#a18ae8"))
+                .setContentTitle(status)
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setContentIntent(open)
-                .setOngoing(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
-                .setCategory(Notification.CATEGORY_PROGRESS)
-                .setProgress(0, 0, true)
-                .addExtras(Bundle().apply {
+                .setCategory(
+                    if (status == "提问") Notification.CATEGORY_MESSAGE
+                    else Notification.CATEGORY_PROGRESS,
+                )
+            try {
+                BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+                    ?.let { builder.setLargeIcon(it) }
+            } catch (_: Exception) { /* glyph alone still reads fine */ }
+            if (ongoing && status != "提问") builder.setProgress(0, 0, true)
+            if (ongoing) {
+                builder.addExtras(Bundle().apply {
                     putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
                 })
-            // API 36+: status-bar/island chip text + explicit
-            // promotion request, when the platform has them.
-            try {
-                builder.javaClass
-                    .getMethod("setShortCriticalText", String::class.java)
-                    .invoke(builder, "${total}个")
-            } catch (_: Exception) { /* pre-36: extra above still rides */ }
-            try {
-                builder.javaClass
-                    .getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
-                    .invoke(builder, true)
-            } catch (_: Exception) { /* 36.0: extra key is the request */ }
+                try {
+                    builder.javaClass
+                        .getMethod("setShortCriticalText", String::class.java)
+                        .invoke(builder, status)
+                } catch (_: Exception) { /* pre-36: extra above still rides */ }
+                try {
+                    builder.javaClass
+                        .getMethod(
+                            "setRequestPromotedOngoing",
+                            Boolean::class.javaPrimitiveType,
+                        )
+                        .invoke(builder, true)
+                } catch (_: Exception) { /* 36.0: extra key is the request */ }
+            }
             manager.notify(NOTIFICATION_ID, builder.build())
-            shownLabel = signature
+            shownSignature = signature
         } catch (_: Exception) {
             // Never break the poll loop over an island update.
         }
     }
 
     fun cancel(context: Context) {
-        if (shownLabel == null) return
-        shownLabel = null
+        if (shownSignature == null) return
+        shownSignature = null
         try {
             context.getSystemService(NotificationManager::class.java)
                 .cancel(NOTIFICATION_ID)

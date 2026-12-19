@@ -6,11 +6,12 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { createApp } from '../apps/server/app.mjs';
 import { summarizeBackgroundTasks } from '../apps/server/background-tasks.mjs';
 
-// Floating bar (3.1.4): the Android host polls
-// GET /api/background-tasks while backgrounded and shows `label`
-// verbatim on the capsule. These tests pin the counting rule
-// (a running subagent's own generation entry must not double
-// count) and the capsule wording.
+// Floating bar + island (3.1.4/3.1.8, split 3.1.9): the host
+// polls GET /api/background-tasks while backgrounded. The bar
+// shows actual CONTENT (tool+target / reply tail / task), the
+// island shows STATUS only （工作中/看屏幕/提问/虚拟屏； 已回复
+// is host-side). Counting rule pinned: a running subagent's own
+// generation entry must not double count.
 
 test('悬浮条汇总：无任务时不显示（label 为 null）', () => {
   const summary = summarizeBackgroundTasks({});
@@ -21,6 +22,8 @@ test('悬浮条汇总：无任务时不显示（label 为 null）', () => {
     generationCount: 0,
     label: null,
     detail: null,
+    status: null,
+    content: null,
   });
 });
 
@@ -46,8 +49,11 @@ test('悬浮条汇总：子代理不重复计数，主对话生成单独计', ()
   assert.equal(both.subagentCount, 2);
   assert.equal(both.generationCount, 1);
   assert.equal(both.total, 3);
-  assert.equal(both.label, '后台任务 · 3 个（子代理 2）');
-  assert.equal(both.detail, '查资料');
+  // Content, not count: newest subagent task text.
+  assert.equal(both.content, '查资料');
+  assert.equal(both.label, '查资料');
+  assert.equal(both.detail, '另有 2 个任务');
+  assert.equal(both.status, '工作中');
 
   const childrenOnly = summarizeBackgroundTasks({
     subagents,
@@ -55,7 +61,8 @@ test('悬浮条汇总：子代理不重复计数，主对话生成单独计', ()
     activeGenerations: activeGenerations.slice(0, 2),
   });
   assert.equal(childrenOnly.total, 2);
-  assert.equal(childrenOnly.label, '子代理干活中 · 2 个');
+  assert.equal(childrenOnly.content, '查资料');
+  assert.equal(childrenOnly.status, '工作中');
 
   const replyOnly = summarizeBackgroundTasks({
     subagents: [{ status: 'completed', label: '旧任务' }],
@@ -63,8 +70,9 @@ test('悬浮条汇总：子代理不重复计数，主对话生成单独计', ()
     activeGenerations: [{ id: 'g3' }, { id: 'g4', scheduledTask: '晨报' }],
   });
   assert.equal(replyOnly.total, 2);
-  assert.equal(replyOnly.label, '回复生成中 · 2 个');
-  assert.equal(replyOnly.detail, null);
+  assert.equal(replyOnly.content, '定时任务：晨报');
+  assert.equal(replyOnly.detail, '另有 1 个任务');
+  assert.equal(replyOnly.status, '工作中');
 });
 
 test('悬浮条汇总：runningCount 缺失时按 running 记录数，脏输入不崩', () => {
@@ -74,7 +82,8 @@ test('悬浮条汇总：runningCount 缺失时按 running 记录数，脏输入�
   });
   assert.equal(summary.subagentCount, 1);
   assert.equal(summary.generationCount, 0);
-  assert.equal(summary.label, '子代理干活中 · 1 个');
+  assert.equal(summary.content, null);
+  assert.equal(summary.status, '工作中');
   assert.equal(summary.detail, null);
 });
 
@@ -116,6 +125,8 @@ test('GET /api/background-tasks：空闲时返回不运行，POST 拒绝', async
     generationCount: 0,
     label: null,
     detail: null,
+    status: null,
+    content: null,
   });
 
   const post = await fetch(`${url}/api/background-tasks`, {
@@ -124,4 +135,59 @@ test('GET /api/background-tasks：空闲时返回不运行，POST 拒绝', async
     body: '{}',
   });
   assert.equal(post.status, 405);
+});
+
+test('3.1.9: 悬浮条显示内容（工具目标/回复尾巴），岛只显示状态', () => {
+  const toolRun = {
+    live: {
+      text: '先看看',
+      approvals: [],
+      toolSteps: [
+        { name: 'shell_exec', argumentsSummary: 'command=npm test', status: 'running' },
+      ],
+    },
+  };
+  const working = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1', prompt: '修悬浮条' }],
+    liveRuns: [toolRun],
+  });
+  assert.equal(working.content, '执行 npm test');
+  assert.equal(working.status, '工作中');
+
+  const replying = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1', prompt: '修悬浮条' }],
+    liveRuns: [{ live: { text: '已经改好了，正在构建', approvals: [], toolSteps: [] } }],
+  });
+  assert.equal(replying.content, '已经改好了，正在构建');
+  assert.equal(replying.status, '工作中');
+
+  const promptOnly = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1', prompt: '把岛改成只显示状态' }],
+  });
+  assert.equal(promptOnly.content, '把岛改成只显示状态');
+
+  const screen = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1' }],
+    liveRuns: [{ live: { text: '', approvals: [], toolSteps: [
+      { name: 'host_screenshot', argumentsSummary: '', status: 'running' },
+    ] } }],
+  });
+  assert.equal(screen.status, '看屏幕');
+  assert.equal(screen.content, '截屏看手机');
+
+  const asking = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1' }],
+    liveRuns: [{ live: { text: '', approvals: [{ approvalId: 'a1' }], toolSteps: [
+      { name: 'host_screenshot', argumentsSummary: '', status: 'running' },
+    ] } }],
+  });
+  assert.equal(asking.status, '提问');
+
+  const vscreen = summarizeBackgroundTasks({
+    activeGenerations: [{ id: 'g1' }],
+    liveRuns: [{ live: { text: '', approvals: [], toolSteps: [
+      { name: 'host_vscreen_see', argumentsSummary: '', status: 'running' },
+    ] } }],
+  });
+  assert.equal(vscreen.status, '虚拟屏');
 });

@@ -43,10 +43,13 @@ import kotlin.math.abs
  * - switch off or no SYSTEM_ALERT_WINDOW grant: never shows;
  * - app in foreground (TaskNotification.inForeground, the same
  *   resumed-activity count the task notifications use): hidden;
- * - backgrounded with running tasks: shows the server label
- *   （子代理干活中 · N 个 / 回复生成中 · N 个 / 后台任务 · N 个…);
- * - the poll that first sees zero after running shows 任务完成 ✓
- *   for ~3s, then hides. The 3.1.0/3.0.4 system notifications are
+ * - backgrounded with running tasks: shows actual CONTENT from
+ *   the server (running tool + target, else reply tail, else the
+ *   task itself) — never a count/status (3.1.9; status words
+ *   belong on the island);
+ * - the poll that first sees zero after running flashes
+ *   ✓ + last content for ~3s and lands the island on 已回复
+ *   briefly, then both hide. The 3.1.0/3.0.4 system notifications are
  *   untouched; this is a quiet visual, no sound/vibration.
  *
  * Dragging moves the capsule (position persisted); a tap brings
@@ -74,6 +77,11 @@ object FloatingBar {
     // Poll-thread state.
     @Volatile private var wasRunning = false
     @Volatile private var completedUntil = 0L
+    @Volatile private var lastContent: String? = null
+    // Island 已回复 landing: separate from the capsule flash so it
+    // works even when the floating bar itself is switched off.
+    @Volatile private var islandWasRunning = false
+    @Volatile private var islandRepliedUntil = 0L
 
     /** Idempotent; called from HostService.onCreate. */
     @Synchronized
@@ -94,6 +102,8 @@ object FloatingBar {
         scheduler = null
         wasRunning = false
         completedUntil = 0L
+        islandWasRunning = false
+        islandRepliedUntil = 0L
         appContext?.let { LiveIsland.cancel(it) }
         main.post { hide() }
     }
@@ -127,6 +137,8 @@ object FloatingBar {
                 completedUntil = 0L
                 main.post { hide() }
                 if (!islandWanted) {
+                    islandWasRunning = false
+                    islandRepliedUntil = 0L
                     LiveIsland.cancel(context)
                     return
                 }
@@ -136,23 +148,40 @@ object FloatingBar {
                 // Node unreachable: hide quietly, retry next poll.
                 wasRunning = false
                 completedUntil = 0L
+                islandWasRunning = false
+                islandRepliedUntil = 0L
                 LiveIsland.cancel(context)
                 main.post { hide() }
                 return
             }
-            val (total, label, detail) = summary
-            LiveIsland.update(context, total, label, detail)
+            val (total, content, status) = summary
+            // Island: status word only. Work draining to zero
+            // lands on 已回复 for a few seconds, then down.
+            if (total > 0) {
+                islandWasRunning = true
+                islandRepliedUntil = 0L
+                LiveIsland.update(context, status ?: "工作中")
+            } else if (islandWasRunning) {
+                islandWasRunning = false
+                islandRepliedUntil =
+                    System.currentTimeMillis() + COMPLETED_FLASH_MS + 2_000L
+                LiveIsland.update(context, "已回复", ongoing = false)
+            } else if (System.currentTimeMillis() >= islandRepliedUntil) {
+                LiveIsland.cancel(context)
+            }
             if (!eligible) return
             when {
-                total > 0 && label != null -> {
+                total > 0 && content != null -> {
                     wasRunning = true
                     completedUntil = 0L
-                    main.post { show(label, completed = false) }
+                    lastContent = content
+                    main.post { show(content, completed = false) }
                 }
                 wasRunning -> {
                     wasRunning = false
                     completedUntil = System.currentTimeMillis() + COMPLETED_FLASH_MS
-                    main.post { show("任务完成 ✓", completed = true) }
+                    val done = lastContent?.let { "✓ $it" } ?: "任务完成 ✓"
+                    main.post { show(done, completed = true) }
                 }
                 System.currentTimeMillis() < completedUntil -> Unit // keep flashing
                 else -> main.post { hide() }
@@ -162,7 +191,7 @@ object FloatingBar {
         }
     }
 
-    /** (total, label, detail) from the local service, or null when unreachable/invalid. */
+    /** (total, content, status) from the local service, or null when unreachable/invalid. */
     private fun fetchSummary(context: Context): Triple<Int, String?, String?>? = try {
         val conn = URL("${Prefs.serviceUrl(context)}/api/background-tasks")
             .openConnection() as HttpURLConnection
@@ -176,8 +205,9 @@ object FloatingBar {
         if (total < 0) null
         else Triple(
             total,
-            json.optString("label").takeIf { it.isNotEmpty() && it != "null" },
-            json.optString("detail").takeIf { it.isNotEmpty() && it != "null" },
+            json.optString("content").takeIf { it.isNotEmpty() && it != "null" }
+                ?: json.optString("label").takeIf { it.isNotEmpty() && it != "null" },
+            json.optString("status").takeIf { it.isNotEmpty() && it != "null" },
         )
     } catch (_: Exception) {
         null
@@ -285,6 +315,8 @@ object FloatingBar {
             textSize = 13f
             setTextColor(Color.WHITE)
             maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = dp(context, 280)
             setPadding(dp(context, 6), 0, 0, 0)
         }
         val capsule = LinearLayout(context).apply {

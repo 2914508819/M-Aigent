@@ -719,12 +719,23 @@ export async function createApp(options = {}) {
       model: task.model ?? null,
       startedAt: new Date().toISOString(),
       scheduledTask: task.name,
+      prompt: String(task.prompt ?? '').slice(0, 200),
     });
+    const snapshot = createLiveSnapshot();
     const startedAt = Date.now();
     // No activeRuns entry here: scheduled runs have no live append
     // queue and must not be mistaken for an interactive run (browser
     // event routing, append endpoint) — progress is on the status
     // page via activeGenerations.
+    activeRuns.set(conversationId, {
+      queue: [],
+      pending: 0,
+      accepting: false,
+      live: snapshot.live,
+      generationId,
+      startedAt: new Date().toISOString(),
+      stop: () => false,
+    });
     runContexts.set(conversationId, {
       depth: 0,
       projectId: task.projectId,
@@ -746,9 +757,11 @@ export async function createApp(options = {}) {
         permissionMode: task.permissionMode,
         unattended: true,
         signal,
-        sendEvent: () => {},
-        onDelta: () => {},
-        onReasoning: () => {},
+        sendEvent: snapshot.event,
+        onDelta: snapshot.text,
+        onReasoning: (text) => {
+          snapshot.live.reasoning += text;
+        },
       });
       await chatStore.appendAssistantMessage(conversationId, {
         text: reply.content || '（模型没有返回文本）',
@@ -785,6 +798,7 @@ export async function createApp(options = {}) {
       throw error;
     } finally {
       activeGenerations.delete(generationId);
+      activeRuns.delete(conversationId);
       runContexts.delete(conversationId);
     }
   };
@@ -1487,7 +1501,19 @@ export async function createApp(options = {}) {
       conversationId,
       model: model ?? null,
       startedAt: new Date().toISOString(),
+      prompt: String(
+        [...(initialConversation?.messages ?? [])]
+          .reverse()
+          .find((message) => message?.role === 'user')?.text ?? '',
+      ).slice(0, 200),
     });
+    // Live snapshot mirrors the SSE stream so the floating bar /
+    // island poll can show actual content while backgrounded.
+    const snapshot = createLiveSnapshot();
+    const emitEvent = (event, data) => {
+      snapshot.event(event, data);
+      sendEvent(event, data);
+    };
     const controller = new AbortController();
     runContexts.set(conversationId, {
       depth: subagentManager?.isSubagentConversation(conversationId) ? 1 : 0,
@@ -1532,7 +1558,8 @@ export async function createApp(options = {}) {
       queue: [],
       pending: 0,
       accepting: true,
-      sendEvent,
+      sendEvent: emitEvent,
+      live: snapshot.live,
       generationId,
       startedAt: new Date(startedAt).toISOString(),
       stop: (reason = 'user_stop') => {
@@ -1584,7 +1611,7 @@ export async function createApp(options = {}) {
           toolsEnabled,
           permissionMode,
           signal: controller.signal,
-          sendEvent,
+          sendEvent: emitEvent,
           drainAppend,
           onAppendInjected: (appends) =>
             sendEvent('append_injected', {
@@ -1594,10 +1621,12 @@ export async function createApp(options = {}) {
           onDelta: (text) => {
             markFirstDelta();
             partial += text;
+            snapshot.text(text);
             sendEvent('delta', { text });
           },
           onReasoning: (text) => {
             markFirstDelta();
+            snapshot.live.reasoning += text;
             sendEvent('reasoning', { text });
           },
         });
@@ -2344,6 +2373,7 @@ export async function createApp(options = {}) {
               subagents: subagentManager ? subagentManager.list() : [],
               runningCount: subagentManager ? subagentManager.runningCount : 0,
               activeGenerations: activeGenerations.values(),
+              liveRuns: activeRuns.values(),
             }),
           );
         } else if (pathname === '/api/subagents') {

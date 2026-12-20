@@ -374,14 +374,17 @@ export function ToolStepsDetails({
   steps: DisplayToolStep[];
   live?: boolean;
 }) {
-  const [open, setOpen] = useState(live);
+  // Default collapsed even while live (3.2.3): the expanded step
+  // list flooded the chat page; the summary line + secondary bar
+  // carry the live state, tap to expand the steps.
+  const [open, setOpen] = useState(false);
   if (!steps.length) return null;
   const running = steps.some(
     (step) => step.status === 'running' || step.status === 'awaiting_approval',
   );
   const failed = steps.some((step) => ['failed', 'denied', 'timeout'].includes(step.status));
   return (
-    <div className="turn-process tool-steps" data-state={running ? 'running' : 'done'}>
+    <div className="turn-process tool-steps" data-state={running ? 'running' : 'done'} data-live={live || undefined}>
       <button
         type="button"
         className="tool-steps-summary"

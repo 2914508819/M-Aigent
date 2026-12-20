@@ -42,6 +42,7 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   host_vscreen_create: '创建虚拟屏',
   host_vscreen_launch: '虚拟屏启动应用',
   host_vscreen_see: '看虚拟屏',
+  host_vscreen_dump: '虚拟屏控件树',
   host_vscreen_tap: '虚拟屏点击',
   host_vscreen_swipe: '虚拟屏滑动',
   host_vscreen_type: '虚拟屏输入',

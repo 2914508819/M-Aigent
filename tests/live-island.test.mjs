@@ -49,3 +49,33 @@ test('3.1.9: 任务进度上岛走 Android 16 Live Updates 标准通道', async 
   const main = await read('android/app/src/main/java/com/maigent/host/MainActivity.kt');
   assert.match(main, /任务进度上岛/);
 });
+
+test('3.2.3: 应用内岛胶囊、展开不结束、降 churn、虚拟屏控件树、工步默认折叠', async () => {
+  const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
+  // In-app replica capsule + tap-expand small window.
+  assert.match(bar, /capsuleWanted/);
+  assert.match(bar, /showCapsule/);
+  assert.match(bar, /frameExpanded = !frameExpanded/);
+  // No window churn / island re-notify per frame.
+  assert.match(bar, /textChanged \|\| frameChanged/);
+  assert.match(bar, /vscreenFrameFetchedAt >= 4_000|nowMs - vscreenFrameFetchedAt >= 4_000/);
+  const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
+  // Forced vscreen island: tap-expand must not foreground the app.
+  assert.match(island, /if \(!force\) setContentIntent\(open\)/);
+  assert.match(island, /fun invalidate\(\)/);
+  assert.match(bar, /LiveIsland\.invalidate\(\)/);
+  const daemon = await read('android/app/src/main/java/com/maigent/host/VScreenDaemon.kt');
+  assert.match(daemon, /lastFrameCopyAt < 350/);
+  // Virtual-screen control tree via accessibility windows.
+  const a11y = await read(
+    'android/app/src/main/java/com/maigent/host/HostAccessibilityService.kt',
+  );
+  assert.match(a11y, /windows\.filter \{ it\.displayId == displayId \}/);
+  const engine = await read('android/app/src/main/java/com/maigent/host/VScreenEngine.kt');
+  assert.match(engine, /host\.vscreen\.dump/);
+  assert.match(engine, /VSCREEN_DUMP_FAILED/);
+  const caps = await read('android/app/src/main/java/com/maigent/host/Capabilities.kt');
+  assert.match(caps, /host\.vscreen\.dump/);
+  const chat = await read('apps/web/src/pages/Chat.tsx');
+  assert.doesNotMatch(chat, /useState\(live\)/);
+});

@@ -190,6 +190,8 @@ export function pipelineStage(step: StageStep, afterFailure = false): string {
       return '虚拟屏打开应用';
     case 'host_vscreen_see':
       return '看虚拟屏';
+    case 'host_vscreen_dump':
+      return '读虚拟屏控件';
     case 'host_vscreen_tap':
       return '点虚拟屏';
     case 'host_vscreen_swipe':

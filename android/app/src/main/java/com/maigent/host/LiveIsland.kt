@@ -158,7 +158,13 @@ object LiveIsland {
                         Notification.BigTextStyle().bigText(text)
                     },
                 )
-                .setContentIntent(open)
+                // Forced vscreen island (3.2.3): no content intent.
+                // Tapping to expand used to fire it, foregrounding
+                // the app; HyperOS then dropped the promoted island
+                // and the unchanged signature meant it never
+                // re-posted — "点击展开，岛直接结束". Expanding
+                // must only expand; the in-app capsule covers entry.
+                .apply { if (!force) setContentIntent(open) }
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
@@ -194,6 +200,16 @@ object LiveIsland {
         } catch (_: Exception) {
             // Never break the poll loop over an island update.
         }
+    }
+
+    /**
+     * Forget the shown signature so the next update re-posts even
+     * when nothing changed. HyperOS drops/hides the promoted
+     * island on foreground transitions and tap-expand; without
+     * this the dedupe above kept a dead island dead (3.2.3).
+     */
+    fun invalidate() {
+        shownSignature = null
     }
 
     fun cancel(context: Context) {

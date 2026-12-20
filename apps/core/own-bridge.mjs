@@ -156,6 +156,7 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     ['host.vscreen.create', 'host_vscreen_create', 'write', 'unknown', true, 45_000],
     ['host.vscreen.launch', 'host_vscreen_launch', 'write', 'unknown', true, 45_000],
     ['host.vscreen.see', 'host_vscreen_see', 'read', 'none', false, 30_000],
+    ['host.vscreen.dump', 'host_vscreen_dump', 'read', 'none', false, 30_000],
     ['host.vscreen.tap', 'host_vscreen_tap', 'write', 'unknown', true, 30_000],
     ['host.vscreen.swipe', 'host_vscreen_swipe', 'write', 'unknown', true, 30_000],
     ['host.vscreen.type', 'host_vscreen_type', 'write', 'unknown', true, 60_000],
@@ -724,6 +725,18 @@ const TOOL_SPECS = [
       '看虚拟屏当前画面（自有桥；截图会作为图片附在下一条消息，直接看图）：' +
       '图已缩放，图上坐标乘结果里的 imageToScreenScaleX/Y 换算为虚拟屏像素再 host_vscreen_tap/swipe。动作后重新 see 验证，不要沿用旧坐标。',
     inputSchema: noArgs,
+  },
+  {
+    tool: 'host_vscreen_dump',
+    description:
+      '读虚拟屏当前应用的控件树（自有桥，需无障碍已开启；Root 会自动拉活）：节点带 text/desc/bounds/clickable，' +
+      'bounds 为虚拟屏像素坐标，可直接取中心 host_vscreen_tap，比看图取点准。query 可按文字/id 过滤，maxNodes 默认 400。' +
+      '读不到（无障碍未开或该窗口不对无障碍可见）会如实报错，退回 host_vscreen_see 看图。',
+    inputSchema: {
+      type: 'object',
+      properties: { query: str(200), maxNodes: int(1, 2000) },
+      additionalProperties: false,
+    },
   },
   {
     tool: 'host_vscreen_tap',

@@ -314,17 +314,49 @@ class HostAccessibilityService : AccessibilityService() {
      *   (plus their useful ancestors as context), for targeted lookup
      *   instead of re-pulling the whole tree.
      */
+    /**
+     * Node tree for the main display (displayId < 0, active window)
+     * or for a virtual display (3.2.3 host_vscreen_dump): the
+     * interactive-windows list spans displays, so filter by
+     * displayId and take that display's focused/active app window.
+     * Bounds then are virtual-screen pixels, directly tappable via
+     * host_vscreen_tap. Null when no window on that display is
+     * visible to accessibility (caller reports honestly + see).
+     */
     fun dump(
         maxNodes: Int = 400,
         maxDepth: Int = 32,
         query: String? = null,
+        displayId: Int = -1,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
     ): JSONObject? {
-        val root = rootInActiveWindow ?: return null
+        val root = if (displayId < 0) {
+            rootInActiveWindow
+        } else {
+            val candidates = try {
+                windows.filter { it.displayId == displayId }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            candidates.sortedWith(
+                compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
+                    .thenByDescending { it.isActive }
+                    .thenByDescending {
+                        it.type ==
+                            android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+                    },
+            ).firstNotNullOfOrNull { it.root }
+        } ?: return null
         val cap = maxNodes.coerceIn(1, 2000)
         val rootBounds = Rect()
         root.getBoundsInScreen(rootBounds)
         val metrics = resources.displayMetrics
-        val screen = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val screen = if (displayId >= 0 && screenWidth > 0 && screenHeight > 0) {
+            Rect(0, 0, screenWidth, screenHeight)
+        } else {
+            Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        }
         var traversed = 0
         var output = 0
         var droppedZeroArea = 0
@@ -439,6 +471,7 @@ class HostAccessibilityService : AccessibilityService() {
         val tree = nodeJson(root, 0, true) ?: JSONObject()
         return JSONObject()
             .put("package", root.packageName?.toString() ?: "")
+            .put("displayId", displayId)
             .put("nodeCount", output)
             .put("outputNodes", output)
             .put("traversedNodes", traversed)
@@ -453,8 +486,13 @@ class HostAccessibilityService : AccessibilityService() {
                     .put("height", screen.height())
                     .put(
                         "coordinateSpace",
-                        "bounds 与 host_click/host_swipe 同为屏幕像素坐标；" +
-                            "截图可能被缩放，勿直接用截图像素取点。",
+                        if (displayId >= 0) {
+                            "bounds 为虚拟屏像素坐标，可直接 host_vscreen_tap 点中心；" +
+                                "与 host_vscreen_see 缩放图坐标不同，勿混用。"
+                        } else {
+                            "bounds 与 host_click/host_swipe 同为屏幕像素坐标；" +
+                                "截图可能被缩放，勿直接用截图像素取点。"
+                        },
                     ),
             )
             .apply { if (needle != null) put("query", query) }

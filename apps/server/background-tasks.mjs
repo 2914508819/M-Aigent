@@ -101,6 +101,8 @@ function toolContent(step) {
     }
     case 'host_vscreen_see':
       return '看虚拟屏画面';
+    case 'host_vscreen_dump':
+      return '读虚拟屏控件树';
     case 'host_vscreen_launch': {
       const pkg = argValue(summary, 'package') || argValue(summary, 'packageName');
       return pkg ? clipHead(`虚拟屏启动 ${pkg}`, 72) : '虚拟屏启动应用';
@@ -135,6 +137,7 @@ const SCREEN_TOOLS = new Set([
   // Looking at the virtual screen is still looking at a screen:
   // the eye glyph outranks the phone-clone glyph while it runs.
   'host_vscreen_see',
+  'host_vscreen_dump',
 ]);
 
 // A finished screen/vscreen step keeps its island state this long

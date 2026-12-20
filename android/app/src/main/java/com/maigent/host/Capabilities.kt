@@ -38,6 +38,7 @@ object Capabilities {
         Spec("host.vscreen.create", "创建虚拟屏", "Root daemon 创建后台虚拟屏，不打扰主屏（需 Root 授权）", false, needsRoot = true),
         Spec("host.vscreen.launch", "虚拟屏启动应用", "在虚拟屏里启动应用（需 Root 授权）", false, needsRoot = true),
         Spec("host.vscreen.see", "看虚拟屏", "截虚拟屏当前画面（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.dump", "虚拟屏控件树", "读虚拟屏当前应用控件树（需 Root+无障碍）", false, needsRoot = true),
         Spec("host.vscreen.tap", "虚拟屏点击", "点虚拟屏坐标（需 Root 授权）", false, needsRoot = true),
         Spec("host.vscreen.swipe", "虚拟屏滑动", "滑虚拟屏（需 Root 授权）", false, needsRoot = true),
         Spec("host.vscreen.type", "虚拟屏输入", "向虚拟屏输入文本（需 Root 授权）", false, needsRoot = true),

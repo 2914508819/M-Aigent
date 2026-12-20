@@ -311,12 +311,25 @@ object VScreenDaemon {
         }
     }
 
+    @Volatile private var lastFrameCopyAt = 0L
+
     private fun onFrame(imageReader: ImageReader) {
         val image: Image = try {
             imageReader.acquireLatestImage() ?: return
         } catch (_: Exception) {
             return
         }
+        // Throttle the full-frame bitmap copy (3.2.3): during
+        // vscreen animation this ran per frame on the daemon main
+        // thread and could jank/flash the main screen while the
+        // user typed. Drain and drop frames inside 350ms; see /
+        // island only ever need the latest still.
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastFrameCopyAt < 350) {
+            image.close()
+            return
+        }
+        lastFrameCopyAt = nowMs
         try {
             val plane = image.planes[0]
             val buffer = plane.buffer

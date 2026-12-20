@@ -178,7 +178,54 @@ object VScreenEngine {
         return result.output.trim().take(600)
     }
 
+    /**
+     * Virtual-screen control tree (3.2.3): until now the vscreen
+     * had screenshot vision only, no node recognition. The host
+     * accessibility service's interactive-windows list spans
+     * displays, so dump that display's window; bounds are
+     * vscreen pixels for host_vscreen_tap. Honest failure when
+     * accessibility is off or the window is not visible to it —
+     * the model falls back to host_vscreen_see.
+     */
+    private fun dumpTree(context: Context, args: JSONObject): JSONObject {
+        val state = displayState(context) ?: return fail(
+            "VSCREEN_NOT_CREATED",
+            "虚拟屏未创建：先 host_vscreen_create 并 launch 应用，再读控件树。",
+        )
+        if (HostAccessibilityService.instance == null)
+            Privilege.reviveAccessibility(context, waitMs = 4_000)
+        val service = HostAccessibilityService.instance ?: return fail(
+            "AUTHORIZATION_PENDING",
+            "虚拟屏控件树需要无障碍授权，当前未开启或未连接（已尝试 Root 拉活）；" +
+                "请用户在宿主「能力」页开启无障碍，或退回 host_vscreen_see 看图。",
+        )
+        val displayId = state.optInt("displayId", -1)
+        val dump = service.dump(
+            maxNodes = args.optInt("maxNodes", 400),
+            query = args.optString("query").takeIf { it.isNotBlank() },
+            displayId = displayId,
+            screenWidth = state.optInt("width"),
+            screenHeight = state.optInt("height"),
+        ) ?: return fail(
+            "VSCREEN_DUMP_FAILED",
+            "读不到虚拟屏（displayId=$displayId）控件树：该窗口可能不对无障碍可见；" +
+                "退回 host_vscreen_see 看图取点。",
+        )
+        return ok(
+            "虚拟屏控件树：${dump.optString("package")}，${dump.optInt("nodeCount")} 个节点" +
+                if (dump.optBoolean("truncated")) "（已截断）" else "",
+            dump,
+        )
+    }
+
     fun invoke(context: Context, capability: String, args: JSONObject): JSONObject {
+        if (capability == "host.vscreen.dump") {
+            if (!Privilege.rootGranted(context)) return fail(
+                "AUTHORIZATION_PENDING",
+                "虚拟屏需要 Root：先请用户在宿主「能力」页权限阶梯里点「请求 Root」。",
+            )
+            return dumpTree(context, args)
+        }
         val cmd = COMMANDS[capability]
             ?: return fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
         if (!Privilege.rootGranted(context)) return fail(

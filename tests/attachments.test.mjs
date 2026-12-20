@@ -73,7 +73,18 @@ test('附件存储：白名单、图片嗅探、文件名清洗', async (t) => {
   assert.equal(ref.name, '截图.png');
   assert.equal(ref.kind, 'image');
   assert.equal((await store.readImage('conv-1', ref)).mime, 'image/png');
-  await assert.rejects(store.save('conv-1', 'evil.exe', Buffer.from('MZ')), /不支持/);
+  // 3.2.1: any type uploads (picker is */*); unknown extensions are
+  // generic octet-stream files, .apk keeps its package mime, and
+  // both resolve back for download/preview.
+  const exe = await store.save('conv-1', 'tool.exe', Buffer.from('MZ'));
+  assert.equal(exe.kind, 'file');
+  assert.equal(exe.mime, 'application/octet-stream');
+  assert.equal((await store.resolve('conv-1', exe.id)).ref.name, 'tool.exe');
+  const apk = await store.save('conv-1', 'app.apk', Buffer.from('PK\x03\x04'));
+  assert.equal(apk.mime, 'application/vnd.android.package-archive');
+  assert.equal((await store.resolve('conv-1', apk.id)).ref.name, 'app.apk');
+  const md = await store.save('conv-1', '笔记.md', Buffer.from('# hi'));
+  assert.equal(md.mime, 'text/markdown');
   await assert.rejects(store.save('conv-1', 'fake.png', Buffer.from('not a png')), /不符/);
   await assert.rejects(store.save('../escape', 'a.png', PNG), /无效/);
 });

@@ -704,3 +704,86 @@ test('交还唤醒实时输出：generation 接口带 live 快照', async (t) =>
   }
   assert.ok(done, '唤醒回复最终落盘');
 });
+
+// 3.2.1: screenshot tool results must reach the model as a real
+// vision input, not base64 text in the tool output (truncated at
+// 48k, undecodable anyway — host_vscreen_see was blind).
+test('虚拟屏截图：图片注入下一轮，工具输出不带 base64', async () => {
+  const seen = [];
+  let round = 0;
+  const image = Buffer.alloc(3000, 7).toString('base64');
+  const result = await runAgentLoop({
+    modelGateway: {
+      chat: async (request) => {
+        seen.push(request.messages);
+        round += 1;
+        if (round === 1)
+          return {
+            model: 'fake/m',
+            content: '',
+            toolCalls: [{ id: 'c1', name: 'host_vscreen_see', arguments: '{}' }],
+          };
+        return { model: 'fake/m', content: '看到设置页了' };
+      },
+    },
+    capabilities: {
+      getToolSettings: async () => ({ permissionMode: 'full' }),
+      agentConfig: { maxSteps: null, approvalTimeoutMs: 1000 },
+      toolCatalog: async () => [
+        {
+          name: 'host_vscreen_see',
+          description: '看虚拟屏',
+          inputSchema: { type: 'object', properties: {} },
+          enabled: true,
+          risk: 'read',
+          requiresApproval: false,
+          reference: { kind: 'builtin', toolId: 'host_vscreen_see' },
+        },
+      ],
+      runtime: {
+        invoke: async () => ({
+          state: 'succeeded',
+          result: {
+            value: {
+              ok: true,
+              state: 'succeeded',
+              code: 'OK',
+              output: '虚拟屏画面 720x1280（截图已作为图片附给模型）',
+              value: {
+                format: 'jpeg',
+                encoding: 'base64',
+                width: 720,
+                height: 1280,
+                originalWidth: 1080,
+                originalHeight: 1920,
+                imageToScreenScaleX: 1.5,
+                imageToScreenScaleY: 1.5,
+                image,
+              },
+            },
+          },
+        }),
+        cancel: async () => {},
+      },
+      recordToolLog: async () => {},
+    },
+    approvals: new ApprovalRegistry(),
+    conversationId: 'conv-vscreen',
+    history: [{ role: 'user', content: '看虚拟屏' }],
+    permissionMode: 'full',
+    sendEvent: () => {},
+    onDelta: () => {},
+    onReasoning: () => {},
+  });
+  assert.equal(result.content, '看到设置页了');
+  const second = seen.at(-1);
+  const toolMessage = second.find((message) => message.role === 'tool');
+  assert.doesNotMatch(toolMessage.content, new RegExp(image.slice(0, 40)));
+  assert.match(toolMessage.content, /截图已作为图片附在下一条消息/);
+  const imageMessage = second.find((message) => message.images?.length);
+  assert.ok(imageMessage, '截图以 images 注入');
+  assert.equal(imageMessage.images[0].mime, 'image/jpeg');
+  assert.equal(imageMessage.images[0].dataBase64, image);
+  assert.match(imageMessage.content, /host_vscreen_see/);
+  assert.match(imageMessage.content, /1\.5/);
+});

@@ -616,7 +616,7 @@ const TOOL_SPECS = [
   {
     tool: 'host_screenshot',
     description:
-      '截取当前屏幕（自有桥，无障碍截屏 Android 11+；value.image 为 JPEG base64）。未开无障碍返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页开启。',
+      '截取当前屏幕（自有桥，无障碍截屏 Android 11+；截图会作为图片附在下一条消息，直接看图）。未开无障碍返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页开启。',
     inputSchema: noArgs,
   },
   {
@@ -721,8 +721,8 @@ const TOOL_SPECS = [
   {
     tool: 'host_vscreen_see',
     description:
-      '看虚拟屏当前画面（自有桥，value.image 为 JPEG base64）：坐标即虚拟屏像素，' +
-      'host_vscreen_tap/swipe 直接用图上坐标。动作后重新 see 验证，不要沿用旧坐标。',
+      '看虚拟屏当前画面（自有桥；截图会作为图片附在下一条消息，直接看图）：' +
+      '图已缩放，图上坐标乘结果里的 imageToScreenScaleX/Y 换算为虚拟屏像素再 host_vscreen_tap/swipe。动作后重新 see 验证，不要沿用旧坐标。',
     inputSchema: noArgs,
   },
   {
@@ -884,7 +884,7 @@ const TOOL_SPECS = [
   {
     tool: 'browser_screenshot',
     description:
-      '截内建浏览器当前页（自有桥，value.image 为 JPEG base64），看版式/验证码/图片内容时用。',
+      '截内建浏览器当前页（自有桥；截图会作为图片附在下一条消息，直接看图），看版式/验证码/图片内容时用。',
     inputSchema: noArgs,
   },
   {

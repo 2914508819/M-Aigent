@@ -74,7 +74,20 @@ export const ATTACHMENT_TYPES = new Map([
     '.ini',
   ].map((ext) => [ext, { mime: 'text/plain', kind: 'file', maxBytes: 10 * 1024 * 1024 }]),
   ['.svg', { mime: 'image/svg+xml', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
+  ['.apk', { mime: 'application/vnd.android.package-archive', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
 ]);
+
+// Uploads of any other type are stored as generic files (the picker
+// is */* — an extension whitelist greys out .md/.apk/code files in
+// Android's chooser). Served as octet-stream with nosniff, so an
+// unknown payload can never render/execute inline. Project-media
+// serving (resolveProjectMedia) stays whitelist-only: the model
+// linking a project path must not expose arbitrary files.
+export const GENERIC_ATTACHMENT_TYPE = {
+  mime: 'application/octet-stream',
+  kind: 'file',
+  maxBytes: 50 * 1024 * 1024,
+};
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const inside = (root, target) => target === root || target.startsWith(`${root}${path.sep}`);
@@ -137,13 +150,7 @@ export class AttachmentStore {
 
   async save(conversationId, rawName, buffer) {
     const name = sanitizeAttachmentName(rawName);
-    const type = attachmentTypeFor(name);
-    if (!type)
-      throw new AppError(
-        415,
-        'ATTACHMENT_TYPE_NOT_ALLOWED',
-        '不支持的附件类型。支持图片、视频、音频、PDF、文本与 zip。',
-      );
+    const type = attachmentTypeFor(name) ?? GENERIC_ATTACHMENT_TYPE;
     if (!buffer.length) throw new AppError(400, 'ATTACHMENT_EMPTY', '附件内容为空。');
     if (buffer.length > type.maxBytes)
       throw new AppError(
@@ -154,7 +161,10 @@ export class AttachmentStore {
     if (type.kind === 'image' && !sniffImage(buffer, type.mime))
       throw new AppError(415, 'ATTACHMENT_CONTENT_MISMATCH', '图片内容与扩展名不符。');
     const id = `att-${randomUUID()}`;
-    const ext = path.extname(name).toLowerCase();
+    // Only a clean extension goes into the stored file name; anything
+    // else (spaces, overlong) is dropped, the display name keeps it.
+    const rawExt = path.extname(name).toLowerCase();
+    const ext = /^\.[a-z0-9]{1,16}$/.test(rawExt) ? rawExt : '';
     const dir = this.#dir(conversationId);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFile(path.join(dir, `${id}${ext}`), buffer, { mode: 0o600 });
@@ -171,7 +181,14 @@ export class AttachmentStore {
       const meta = JSON.parse(
         await readFile(path.join(this.#dir(conversationId), `${id}.json`), 'utf8'),
       );
-      if (meta.id !== id || !ATTACHMENT_TYPES.has(meta.ext)) return null;
+      // Whitelist types plus generic uploads (clean ext or none,
+      // octet-stream / apk mime recorded at save time).
+      const generic =
+        (meta.ext === '' || /^\.[a-z0-9]{1,16}$/.test(meta.ext ?? '')) &&
+        [GENERIC_ATTACHMENT_TYPE.mime, 'application/vnd.android.package-archive'].includes(
+          meta.mime,
+        );
+      if (meta.id !== id || (!ATTACHMENT_TYPES.has(meta.ext) && !generic)) return null;
       return meta;
     } catch {
       return null;

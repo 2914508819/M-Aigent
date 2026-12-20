@@ -400,13 +400,33 @@ object VScreenDaemon {
         } catch (_: Exception) {
             null
         } ?: return fail("VSCREEN_NO_FRAME", "虚拟屏帧已失效，重试 host_vscreen_see。")
-        copy.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
-        val frameWidth = copy.width
-        val frameHeight = copy.height
+        // Scale to <=720 wide and step quality down to a byte budget:
+        // a full 1080x1920 JPEG base64 blew past the tool-output cap
+        // and the model never saw the frame (3.2.1). The server now
+        // injects value.image as a real vision input; keep it small
+        // enough to stay cheap. Coordinates scale back via
+        // imageToScreenScaleX/Y.
+        val maxWidth = 720
+        val scaled = if (copy.width > maxWidth) {
+            Bitmap.createScaledBitmap(
+                copy, maxWidth,
+                (copy.height * maxWidth / copy.width).coerceAtLeast(1), true,
+            )
+        } else copy
+        var quality = 70
+        while (true) {
+            bytes.reset()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, bytes)
+            if (bytes.size() <= 220 * 1024 || quality <= 35) break
+            quality -= 12
+        }
+        val frameWidth = scaled.width
+        val frameHeight = scaled.height
+        if (scaled !== copy) scaled.recycle()
         copy.recycle()
         return ok(
-            "虚拟屏画面 ${frameWidth}x$frameHeight（JPEG base64 在 value.image）；" +
-                "坐标即虚拟屏像素，tap/swipe 直接用图上坐标",
+            "虚拟屏画面 ${frameWidth}x$frameHeight（原屏 ${w}x$h，截图已作为图片附给模型）；" +
+                "图上坐标乘 imageToScreenScaleX/Y 换算为虚拟屏像素再 tap/swipe",
             JSONObject()
                 .put("format", "jpeg")
                 .put("encoding", "base64")
@@ -416,8 +436,14 @@ object VScreenDaemon {
                 .put("originalHeight", h)
                 .put("dpi", dpiNow)
                 .put("displayId", id)
-                .put("imageToScreenScaleX", 1.0)
-                .put("imageToScreenScaleY", 1.0)
+                .put(
+                    "imageToScreenScaleX",
+                    if (frameWidth > 0) w.toDouble() / frameWidth else 1.0,
+                )
+                .put(
+                    "imageToScreenScaleY",
+                    if (frameHeight > 0) h.toDouble() / frameHeight else 1.0,
+                )
                 .put("frameAgeMs", System.currentTimeMillis() - frameAt)
                 .put("image", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)),
         )

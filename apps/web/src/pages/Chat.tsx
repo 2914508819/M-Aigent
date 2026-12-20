@@ -2630,7 +2630,13 @@ export function ChatPage({
                   multiple
                   hidden
                   aria-label="附件选择"
-                  accept="audio/*,.pdf,.txt,.md,.json,.csv,.zip,.js,.mjs,.ts,.tsx,.jsx,.py,.html,.css,.java,.c,.cpp,.go,.rs,.sh,.yml,.yaml,.toml,.xml,.sql,.log"
+                  // */* on purpose: an extension list makes Android's
+                  // picker grey out everything whose extension has no
+                  // system MIME mapping (.md, .apk, code files...),
+                  // leaving only e.g. PDF selectable. The server
+                  // classifies by extension and stores unknown types
+                  // as generic files.
+                  accept="*/*"
                   onChange={(event) => {
                     void addFiles(event.target.files ?? []);
                     event.target.value = '';

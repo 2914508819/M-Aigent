@@ -773,7 +773,7 @@ object BrowserEngine {
         val shot = captureJpeg(context, 1080, 70)
             ?: return fail("SCREENSHOT_FAILED", "网页截图失败：超时或绘制失败")
         return ok(
-            "网页截图 ${shot.optInt("width")}x${shot.optInt("height")}（JPEG base64 在 value.image）",
+            "网页截图 ${shot.optInt("width")}x${shot.optInt("height")}（截图已作为图片附给模型）",
             shot,
         )
     }

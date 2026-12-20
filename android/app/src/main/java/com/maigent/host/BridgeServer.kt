@@ -300,7 +300,7 @@ class BridgeServer(private val context: Context) {
             }
             "host.ui.screenshot" -> when (val shot = service.screenshot()) {
                 is HostAccessibilityService.Shot.Ok -> ok(
-                    "截屏 ${shot.width}x${shot.height}（JPEG base64 在 value.image）；" +
+                    "截屏 ${shot.width}x${shot.height}（截图已作为图片附给模型）；" +
                         "原图 ${shot.originalWidth}x${shot.originalHeight}，" +
                         "截图坐标乘 imageToScreenScaleX/Y 换算为屏幕/bounds 坐标",
                     JSONObject()

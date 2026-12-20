@@ -337,6 +337,13 @@ export async function runAgentLoop({
   // batch; the caller starts the 3-minute takeover countdown and
   // wakes the model on handover or expiry.
   let browserAssist = null;
+  // Screenshot tool results (host_vscreen_see / host_ui_screenshot /
+  // browser_screenshot) carry a JPEG base64 in value.image. As tool
+  // output text that is useless — truncated at OUTPUT_MAX_CHARS and
+  // a model cannot decode base64 text into a picture. Extract it
+  // here and inject it after the tool batch as a real vision input
+  // (user message with images, same shape as photo attachments).
+  const pendingToolImages = [];
   const appendTextSegment = (text) => {
     const last = segments[segments.length - 1];
     if (last?.type === 'text') last.text += text;
@@ -400,6 +407,30 @@ export async function runAgentLoop({
         error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
       );
       const imagesSuspect = historyHasImages(messages) && !mediaFallback;
+      // Mid-loop screenshot images (3.2.1): a model without vision
+      // rejects the round after tools already ran, so the first-round
+      // fallback below (toolSteps === 0) never fires. Strip the
+      // images, note it in place, and retry this round with tools.
+      if (
+        imagesSuspect &&
+        toolSteps > 0 &&
+        !roundText.trim() &&
+        !signal?.aborted &&
+        [400, 403, 404, 422, 502].includes(upstreamStatus)
+      ) {
+        mediaFallback = true;
+        for (const message of messages) {
+          if (message.images?.length) {
+            delete message.images;
+            message.content =
+              `${message.content ?? ''}\n[图片已被上游拒绝（模型可能不支持视觉），已移除；` +
+              '请改用节点树/文本信息判断，不要声称看到了图]';
+          }
+        }
+        sendEvent('tools_fallback', { reason: '该模型可能不支持图片，已仅发送文本' });
+        reply = await invoke(true);
+        reply = { ...reply, mediaFallback };
+      } else {
       const toolsSuspect =
         (toolDefinitions.length > 0 || imagesSuspect) &&
         !toolsFallback &&
@@ -452,6 +483,7 @@ export async function runAgentLoop({
         throw wrapped;
       }
       reply = { ...reply, toolsFallback, mediaFallback };
+      }
     }
     if (!roundText && reply.content) roundDelta(reply.content);
     if (reply.model) replyModel = reply.model;
@@ -820,6 +852,39 @@ export async function runAgentLoop({
             message: card.message ?? '',
           };
       }
+      // Screenshot payload: pull the image out of the text output
+      // (see pendingToolImages) and leave a pointer in its place.
+      // Bounded + strict base64 so a hostile/buggy tool cannot push
+      // arbitrary megabytes into the vision channel.
+      if (
+        payload &&
+        typeof payload.image === 'string' &&
+        payload.image.length >= 100 &&
+        payload.image.length <= 2_800_000 &&
+        /^[A-Za-z0-9+/]+={0,2}$/.test(payload.image) &&
+        (payload.format === 'jpeg' || payload.format === 'png' || !payload.format)
+      ) {
+        pendingToolImages.push({
+          mime: payload.format === 'png' ? 'image/png' : 'image/jpeg',
+          dataBase64: payload.image,
+          tool: displayName,
+          width: payload.width,
+          height: payload.height,
+          originalWidth: payload.originalWidth,
+          originalHeight: payload.originalHeight,
+          scaleX: payload.imageToScreenScaleX,
+          scaleY: payload.imageToScreenScaleY,
+        });
+        const { image: _dropped, ...rest } = payload;
+        const stripped = envelope
+          ? { ...envelope, value: { ...rest, image: '[截图已作为图片附在下一条消息]' } }
+          : { ...rest, image: '[截图已作为图片附在下一条消息]' };
+        return finish(
+          'succeeded',
+          toolOutputText(stripped),
+          resultSummary(displayName, payload, 'succeeded'),
+        );
+      }
       // browser_push: the model only needs the human sentence.
       // The raw envelope carries internal codes, bridge state and
       // now a base64 thumbnail — all of which used to leak into
@@ -933,6 +998,25 @@ export async function runAgentLoop({
         })),
       });
       for (const call of calls) messages.push(await executeCall(call));
+      if (pendingToolImages.length) {
+        const shots = pendingToolImages.splice(0);
+        const notes = shots.map((shot) => {
+          const size =
+            shot.width && shot.height ? `图片 ${shot.width}x${shot.height}` : '截图';
+          const original =
+            shot.originalWidth && shot.originalHeight &&
+            (shot.originalWidth !== shot.width || shot.originalHeight !== shot.height)
+              ? `，原屏 ${shot.originalWidth}x${shot.originalHeight}，图上坐标乘 ` +
+                `${shot.scaleX ?? '?'} / ${shot.scaleY ?? '?'} 换算为屏幕坐标`
+              : '，坐标即屏幕像素';
+          return `[工具截图 ${shot.tool}：${size}${original}。直接看图判断，不要说看不到图]`;
+        });
+        messages.push({
+          role: 'user',
+          content: notes.join('\n'),
+          images: shots.map(({ mime, dataBase64 }) => ({ mime, dataBase64 })),
+        });
+      }
       if (browserAssist) {
         // Assist requested: stop working and hand the page to the
         // user. The caller runs the 3-minute takeover countdown;

@@ -1,7 +1,10 @@
 package com.maigent.host
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.LocalSocket
+import android.util.Base64
 import android.net.LocalSocketAddress
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -60,7 +63,12 @@ object VScreenEngine {
     }
 
     /** One request/response round trip; null when daemon unreachable. */
-    private fun send(context: Context, cmd: String, args: JSONObject): JSONObject? {
+    private fun send(
+        context: Context,
+        cmd: String,
+        args: JSONObject,
+        timeoutMs: Int = 30_000,
+    ): JSONObject? {
         val token = tokenFile(context).readText().trim()
         return try {
             LocalSocket().use { sock ->
@@ -69,7 +77,7 @@ object VScreenEngine {
                         VScreenDaemon.SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT,
                     ),
                 )
-                sock.soTimeout = 30_000
+                sock.soTimeout = timeoutMs
                 val request = JSONObject()
                     .put("token", token)
                     .put("cmd", cmd)
@@ -89,6 +97,43 @@ object VScreenEngine {
 
     fun daemonStatus(context: Context): JSONObject? =
         send(context, "status", JSONObject())
+
+    /**
+     * Island probe (3.2.2): the display state straight from the
+     * daemon, or null when no virtual display exists. This is the
+     * host's own ground truth for the forced island — it never
+     * passes through Node or the model, so nothing upstream can
+     * hide a live virtual screen. `probe` tells the daemon not to
+     * count this as activity: polling must not keep the display
+     * (or the daemon) alive past its idle exit.
+     */
+    fun displayState(context: Context): JSONObject? {
+        val value = send(
+            context, "status", JSONObject().put("probe", true), timeoutMs = 1_500,
+        )?.optJSONObject("value") ?: return null
+        return if (value.optBoolean("displayCreated")) value else null
+    }
+
+    /**
+     * Latest virtual-screen frame for the expanded island's small
+     * window, with a key that changes when the frame does. Null
+     * when the daemon has no frame yet. Probe semantics as above.
+     */
+    fun latestFrame(context: Context): Pair<Bitmap, String>? {
+        val value = send(
+            context, "see", JSONObject().put("probe", true), timeoutMs = 4_000,
+        )?.optJSONObject("value") ?: return null
+        val encoded = value.optString("image")
+        if (encoded.isEmpty()) return null
+        return try {
+            val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: return null
+            bitmap to "${bytes.size}:${bytes.contentHashCode()}"
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /** 能力页 status line; blocking socket probe, call off main thread. */
     fun statusLine(context: Context): String {

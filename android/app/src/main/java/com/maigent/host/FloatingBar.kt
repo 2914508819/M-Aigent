@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -82,6 +83,12 @@ object FloatingBar {
     // works even when the floating bar itself is switched off.
     @Volatile private var islandWasRunning = false
     @Volatile private var islandRepliedUntil = 0L
+    // Expanded-island small window (3.2.2): cached virtual-screen
+    // frame, refetched only when the daemon's frame timestamp
+    // moves, so a static screen costs no re-encode per poll.
+    @Volatile private var vscreenFrame: Bitmap? = null
+    @Volatile private var vscreenFrameKey: String? = null
+    @Volatile private var vscreenFrameAt = 0L
 
     /** Idempotent; called from HostService.onCreate. */
     @Synchronized
@@ -118,6 +125,13 @@ object FloatingBar {
     private fun tick() {
         val context = appContext ?: return
         try {
+            // Virtual-screen visibility (3.2.2) is probed straight
+            // from the daemon every tick, before any switch or
+            // foreground check: while the display exists the
+            // island is forced, so neither the 上岛 switch, nor
+            // being inside the app, nor Node being down can hide
+            // the AI's second screen from the user.
+            val vscreen = VScreenEngine.displayState(context)
             val eligible = Prefs.floatingBarEnabled(context) &&
                 Settings.canDrawOverlays(context) &&
                 Prefs.serviceDesired(context) &&
@@ -136,7 +150,7 @@ object FloatingBar {
                 wasRunning = false
                 completedUntil = 0L
                 main.post { hide() }
-                if (!islandWanted) {
+                if (!islandWanted && vscreen == null) {
                     islandWasRunning = false
                     islandRepliedUntil = 0L
                     LiveIsland.cancel(context)
@@ -144,8 +158,9 @@ object FloatingBar {
                 }
             }
             val summary = fetchSummary(context)
-            if (summary == null) {
-                // Node unreachable: hide quietly, retry next poll.
+            if (summary == null && vscreen == null) {
+                // Node unreachable and no virtual screen: hide
+                // quietly, retry next poll.
                 wasRunning = false
                 completedUntil = 0L
                 islandWasRunning = false
@@ -154,20 +169,59 @@ object FloatingBar {
                 main.post { hide() }
                 return
             }
-            val (total, content, status) = summary
-            // Island: status word only. Work draining to zero
-            // lands on 已回复 for a few seconds, then down.
-            if (total > 0) {
-                islandWasRunning = true
-                islandRepliedUntil = 0L
-                LiveIsland.update(context, status ?: "工作中")
-            } else if (islandWasRunning) {
+            val total = summary?.first ?: 0
+            val content = summary?.second
+            val status = summary?.third
+            if (vscreen != null) {
+                // Forced island. 提问 still outranks (the user is
+                // being asked something); an active screen look
+                // shows the eye; otherwise the phone-clone glyph
+                // for as long as the display exists — including
+                // between tool calls and after the task ends,
+                // until host_vscreen_close / idle exit.
                 islandWasRunning = false
-                islandRepliedUntil =
-                    System.currentTimeMillis() + COMPLETED_FLASH_MS + 2_000L
-                LiveIsland.update(context, "已回复", ongoing = false)
-            } else if (System.currentTimeMillis() >= islandRepliedUntil) {
-                LiveIsland.cancel(context)
+                islandRepliedUntil = 0L
+                val islandStatus = when (status) {
+                    "提问" -> "提问"
+                    "看屏幕" -> "看屏幕"
+                    else -> "虚拟屏"
+                }
+                val frameAt = vscreen.optLong("frameAt", 0L)
+                if (!TaskNotification.inForeground &&
+                    vscreen.optBoolean("frameReady") && frameAt != vscreenFrameAt
+                ) {
+                    VScreenEngine.latestFrame(context)?.let { (bitmap, key) ->
+                        vscreenFrame = bitmap
+                        vscreenFrameKey = key
+                        vscreenFrameAt = frameAt
+                    }
+                }
+                val pkg = vscreen.optString("lastLaunchedPackage")
+                val detail = if (pkg.isNotEmpty()) "虚拟屏 · $pkg"
+                    else "虚拟屏运行中，展开看画面"
+                LiveIsland.update(
+                    context, islandStatus, force = true,
+                    frame = vscreenFrame, frameKey = vscreenFrameKey,
+                    detail = detail,
+                )
+            } else {
+                vscreenFrame = null
+                vscreenFrameKey = null
+                vscreenFrameAt = 0L
+                // Island: status word only. Work draining to zero
+                // lands on 已回复 for a few seconds, then down.
+                if (total > 0) {
+                    islandWasRunning = true
+                    islandRepliedUntil = 0L
+                    LiveIsland.update(context, status ?: "工作中")
+                } else if (islandWasRunning) {
+                    islandWasRunning = false
+                    islandRepliedUntil =
+                        System.currentTimeMillis() + COMPLETED_FLASH_MS + 2_000L
+                    LiveIsland.update(context, "已回复", ongoing = false)
+                } else if (System.currentTimeMillis() >= islandRepliedUntil) {
+                    LiveIsland.cancel(context)
+                }
             }
             if (!eligible) return
             when {

@@ -1645,7 +1645,8 @@ class MainActivity : Activity() {
         liveIslandTexts.addView(label("任务进度上岛", 15f, textColor, bold = true))
         liveIslandTexts.addView(label(
             "后台任务进行中时上超级岛/状态栏显示进度（Android 16 Live Updates），" +
-                "任务结束自动下岛",
+                "任务结束自动下岛。虚拟屏运行期间强制上岛（分身图标，展开看画面），" +
+                "此开关关不掉",
             12f, secondary,
         ).apply { setPadding(0, dp(2), 0, 0) })
         liveIslandRow.addView(liveIslandTexts, LinearLayout.LayoutParams(0,
@@ -1654,7 +1655,15 @@ class MainActivity : Activity() {
         liveIslandSwitch.isChecked = Prefs.liveIslandEnabled(this)
         liveIslandSwitch.setOnCheckedChangeListener { _, checked ->
             Prefs.setLiveIslandEnabled(this, checked)
-            if (!checked) LiveIsland.cancel(this)
+            if (!checked) {
+                // Virtual-screen island is forced (3.2.2): only
+                // cancel when no display is alive; the poll
+                // re-posts it within 2s otherwise anyway.
+                Thread {
+                    if (VScreenEngine.displayState(this) == null)
+                        LiveIsland.cancel(this)
+                }.start()
+            }
             else toast("上岛已开启，切到其他应用时显示任务进度")
         }
         liveIslandRow.addView(liveIslandSwitch, LinearLayout.LayoutParams(

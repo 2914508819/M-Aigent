@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Build
@@ -31,6 +32,17 @@ import android.os.Bundle
  * work drains to zero, then cancelled. Compiled against API 34,
  * so API 36 surface goes through reflection / the documented
  * extra key.
+ *
+ * 3.2.2 — virtual-screen visibility is a security surface, not a
+ * preference (user: an upstream model injected through a relay
+ * must not get a hidden second screen). While the virtual
+ * display exists the island is FORCED: it ignores the 上岛
+ * switch and the foreground suppression, carries the phone-clone
+ * glyph, and its expanded state is a small window onto the
+ * virtual screen itself (BigPictureStyle with the latest frame,
+ * refreshed by the poll). 看屏幕 carries an eye glyph. The
+ * state comes from the host probing the vscreen daemon directly,
+ * never from anything the model can report or suppress.
  */
 object LiveIsland {
     private const val CHANNEL_ID = "maigent_live_island"
@@ -38,6 +50,20 @@ object LiveIsland {
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
     @Volatile private var shownSignature: String? = null
+
+    private fun iconFor(status: String): Int = when (status) {
+        "看屏幕" -> R.drawable.ic_island_eye
+        "虚拟屏" -> R.drawable.ic_island_vscreen
+        else -> R.drawable.ic_island_status
+    }
+
+    private fun colorFor(status: String): Int = Color.parseColor(
+        when (status) {
+            "看屏幕" -> "#ffb84d"
+            "虚拟屏" -> "#ff7a59"
+            else -> "#a18ae8"
+        },
+    )
 
     private fun subtitle(status: String): String = when (status) {
         "提问" -> "等你回答，点开处理"
@@ -63,10 +89,27 @@ object LiveIsland {
      * Show [status] on the island. [ongoing] false = the brief
      * 已回复 landing state (not promoted, auto-cancels on tap).
      * Null status cancels.
+     *
+     * [force] (virtual display alive): the 上岛 switch and the
+     * foreground suppression do not apply — the user must always
+     * see that the AI has a second screen. [frame] is the latest
+     * virtual-screen frame; expanding the island shows it as a
+     * small window. [frameKey] changes when the frame does, so an
+     * unchanged frame does not re-notify every poll. [detail]
+     * overrides the subtitle (e.g. the app on the virtual screen).
      */
-    fun update(context: Context, status: String?, ongoing: Boolean = true) {
+    fun update(
+        context: Context,
+        status: String?,
+        ongoing: Boolean = true,
+        force: Boolean = false,
+        frame: Bitmap? = null,
+        frameKey: String? = null,
+        detail: String? = null,
+    ) {
         if (status.isNullOrEmpty() ||
-            !Prefs.liveIslandEnabled(context) || TaskNotification.inForeground
+            (!force && (!Prefs.liveIslandEnabled(context) ||
+                TaskNotification.inForeground))
         ) {
             cancel(context)
             return
@@ -75,7 +118,7 @@ object LiveIsland {
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
-        val signature = "$status|$ongoing"
+        val signature = "$status|$ongoing|$force|${detail.orEmpty()}|${frameKey.orEmpty()}"
         if (signature == shownSignature) return
         try {
             val manager = context.getSystemService(NotificationManager::class.java)
@@ -97,13 +140,24 @@ object LiveIsland {
                 ),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val text = subtitle(status)
+            val text = detail ?: subtitle(status)
             val builder = Notification.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_island_status)
-                .setColor(Color.parseColor("#a18ae8"))
+                .setSmallIcon(iconFor(status))
+                .setColor(colorFor(status))
                 .setContentTitle(status)
                 .setContentText(text)
-                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setStyle(
+                    if (frame != null) {
+                        // Expanded island = small window onto the
+                        // virtual screen (3.2.2).
+                        Notification.BigPictureStyle()
+                            .bigPicture(frame)
+                            .setBigContentTitle(status)
+                            .setSummaryText(text)
+                    } else {
+                        Notification.BigTextStyle().bigText(text)
+                    },
+                )
                 .setContentIntent(open)
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)

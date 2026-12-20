@@ -626,6 +626,9 @@ export async function createApp(options = {}) {
           step.status = data.status;
           step.durationMs = data.durationMs;
           step.summary = data.summary;
+          // Island latch (3.2.2): background-tasks keeps a finished
+          // screen/vscreen step's island state for a few seconds.
+          step.endedAt = Date.now();
         } else {
           live.toolSteps.push({
             callId: data.callId,
@@ -635,6 +638,7 @@ export async function createApp(options = {}) {
             status: data.status,
             durationMs: data.durationMs,
             summary: data.summary,
+            endedAt: Date.now(),
           });
           live.timeline.push({ kind: 'tool', callId: data.callId });
         }

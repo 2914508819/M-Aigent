@@ -183,11 +183,58 @@ test('3.1.9: 悬浮条显示内容（工具目标/回复尾巴），岛只显示
   });
   assert.equal(asking.status, '提问');
 
+  // 3.2.2: vscreen_see is 看屏幕 (eye); other vscreen ops are
+  // 虚拟屏 (phone-clone) — covered in the latch test below.
   const vscreen = summarizeBackgroundTasks({
     activeGenerations: [{ id: 'g1' }],
     liveRuns: [{ live: { text: '', approvals: [], toolSteps: [
-      { name: 'host_vscreen_see', argumentsSummary: '', status: 'running' },
+      { name: 'host_vscreen_tap', argumentsSummary: '', status: 'running' },
     ] } }],
   });
   assert.equal(vscreen.status, '虚拟屏');
+});
+
+test('岛状态 3.2.2：vscreen_see 是看屏幕，结束的截屏步闩锁几秒', () => {
+  const now = 1_000_000;
+  const run = (steps) => [{ live: { toolSteps: steps, approvals: [], text: '' } }];
+  const base = { subagents: [], runningCount: 0, activeGenerations: [{ id: 'g' }], now };
+  // Running vscreen_see: eye outranks clone.
+  assert.equal(
+    summarizeBackgroundTasks({
+      ...base,
+      liveRuns: run([{ name: 'host_vscreen_see', status: 'running' }]),
+    }).status,
+    '看屏幕',
+  );
+  // Running vscreen op: clone.
+  assert.equal(
+    summarizeBackgroundTasks({
+      ...base,
+      liveRuns: run([{ name: 'host_vscreen_tap', status: 'running' }]),
+    }).status,
+    '虚拟屏',
+  );
+  // Screenshot finished 3s ago (inside latch): eye still shows,
+  // even though another tool is running now.
+  assert.equal(
+    summarizeBackgroundTasks({
+      ...base,
+      liveRuns: run([
+        { name: 'host_screenshot', status: 'succeeded', endedAt: now - 3_000 },
+        { name: 'shell_exec', status: 'running' },
+      ]),
+    }).status,
+    '看屏幕',
+  );
+  // Latch expired: back to plain working.
+  assert.equal(
+    summarizeBackgroundTasks({
+      ...base,
+      liveRuns: run([
+        { name: 'host_screenshot', status: 'succeeded', endedAt: now - 30_000 },
+        { name: 'shell_exec', status: 'running' },
+      ]),
+    }).status,
+    '工作中',
+  );
 });

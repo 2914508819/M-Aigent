@@ -165,7 +165,13 @@ object VScreenDaemon {
                 val response = if (request.optString("token") != token) {
                     fail("UNAUTHORIZED", "虚拟屏 daemon token 不匹配。")
                 } else {
-                    lastActivityAt = System.currentTimeMillis()
+                    // Host island probes (3.2.2) must not count as
+                    // activity: the 2s visibility poll would keep
+                    // the display alive forever and defeat the
+                    // idle exit. Only real tool commands refresh.
+                    if (request.optJSONObject("args")?.optBoolean("probe", false) != true) {
+                        lastActivityAt = System.currentTimeMillis()
+                    }
                     dispatch(
                         request.optString("cmd"),
                         request.optJSONObject("args") ?: JSONObject(),
@@ -230,6 +236,7 @@ object VScreenDaemon {
             .put("flags", flagsUsed)
             .put("lastLaunchedPackage", lastLaunchedPackage)
             .put("frameReady", latestFrame != null)
+            .put("frameAt", frameAt)
     }
 
     private fun statusText(): String = synchronized(lock) {

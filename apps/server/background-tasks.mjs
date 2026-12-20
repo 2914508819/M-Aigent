@@ -13,6 +13,12 @@
 // - island: STATUS only — one of 工作中 / 已回复 / 看屏幕 /
 //   提问 / 虚拟屏 (已回复 is host-side, shown briefly when work
 //   drains to zero; here status is null when nothing runs).
+//   3.2.2: 看屏幕 (eye glyph) covers host_vscreen_see too, and
+//   screen/vscreen steps latch for a few seconds after ending —
+//   a screenshot tool often finishes inside one 2s host poll, and
+//   the user must still see that the AI looked. The virtual
+//   display's own existence is probed host-side from the daemon
+//   and forces the island there; this status only refines it.
 //
 // Counting rule unchanged: a running subagent also occupies an
 // activeGenerations entry (tagged `subagent`), so generations
@@ -93,6 +99,12 @@ function toolContent(step) {
       const task = argValue(summary, 'task');
       return task ? clipHead(`派子代理：${task}`, 72) : '派子代理干活';
     }
+    case 'host_vscreen_see':
+      return '看虚拟屏画面';
+    case 'host_vscreen_launch': {
+      const pkg = argValue(summary, 'package') || argValue(summary, 'packageName');
+      return pkg ? clipHead(`虚拟屏启动 ${pkg}`, 72) : '虚拟屏启动应用';
+    }
     case 'host_screenshot':
       return '截屏看手机';
     case 'host_ui_dump':
@@ -120,10 +132,18 @@ const SCREEN_TOOLS = new Set([
   'browser_screenshot',
   'host.ui.screenshot',
   'host.ui.dump',
+  // Looking at the virtual screen is still looking at a screen:
+  // the eye glyph outranks the phone-clone glyph while it runs.
+  'host_vscreen_see',
 ]);
 
-/** Island status from live runs; priority 提问 > 虚拟屏 > 看屏幕 > 工作中. */
-function deriveStatus(liveRuns, total) {
+// A finished screen/vscreen step keeps its island state this long
+// (3.2.2): the host polls every 2s and a screenshot can start and
+// end inside one interval — unlatched, the eye would never show.
+const ISLAND_LATCH_MS = 6_000;
+
+/** Island status from live runs; priority 提问 > 看屏幕 > 虚拟屏 > 工作中. */
+function deriveStatus(liveRuns, total, now = Date.now()) {
   if (total <= 0) return null;
   let screen = false;
   let vscreen = false;
@@ -135,14 +155,17 @@ function deriveStatus(liveRuns, total) {
       if (step?.status === 'awaiting_approval' || step?.name === 'host_ask')
         if (step?.status === 'running' || step?.status === 'awaiting_approval')
           return '提问';
-      if (step?.status !== 'running') continue;
-      if (typeof step.name === 'string' && step.name.includes('vscreen')) vscreen = true;
-      else if (SCREEN_TOOLS.has(step.name) || step.name?.startsWith('host.ui.'))
+      const active =
+        step?.status === 'running' ||
+        (Number.isFinite(step?.endedAt) && now - step.endedAt < ISLAND_LATCH_MS);
+      if (!active || typeof step.name !== 'string') continue;
+      if (SCREEN_TOOLS.has(step.name) || step.name.startsWith('host.ui.'))
         screen = true;
+      else if (step.name.includes('vscreen')) vscreen = true;
     }
   }
-  if (vscreen) return '虚拟屏';
   if (screen) return '看屏幕';
+  if (vscreen) return '虚拟屏';
   return '工作中';
 }
 
@@ -189,6 +212,7 @@ export function summarizeBackgroundTasks({
   runningCount,
   activeGenerations = [],
   liveRuns = [],
+  now,
 } = {}) {
   const records = Array.isArray(subagents) ? subagents : [];
   const liveSubagents = records.filter((item) => item?.status === 'running');
@@ -211,7 +235,7 @@ export function summarizeBackgroundTasks({
     generationCount,
     label: content,
     detail: total > 1 ? `另有 ${total - 1} 个任务` : null,
-    status: deriveStatus(runs, total),
+    status: deriveStatus(runs, total, now),
     content,
   };
 }

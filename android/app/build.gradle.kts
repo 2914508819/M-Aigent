@@ -9,8 +9,8 @@ android {
         applicationId = "com.maigent.host"
         minSdk = 26
         targetSdk = 34
-        versionCode = 325
-        versionName = "3.2.5"
+        versionCode = 326
+        versionName = "3.2.6"
         // Runtime components are downloaded on first launch (arm64).
         ndk { abiFilters += "arm64-v8a" }
     }

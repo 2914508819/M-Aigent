@@ -143,7 +143,11 @@ const SCREEN_TOOLS = new Set([
 // A finished screen/vscreen step keeps its island state this long
 // (3.2.2): the host polls every 2s and a screenshot can start and
 // end inside one interval — unlatched, the eye would never show.
-const ISLAND_LATCH_MS = 6_000;
+// 3.2.6: 6s -> 12s. In a see/tap loop the eye flipped back to
+// 虚拟屏 between looks, re-posting (flashing) the island every
+// few seconds over the main screen; a longer latch keeps the
+// eye up through the loop and the island still.
+const ISLAND_LATCH_MS = 12_000;
 
 /** Island status from live runs; priority 提问 > 看屏幕 > 虚拟屏 > 工作中. */
 function deriveStatus(liveRuns, total, now = Date.now()) {

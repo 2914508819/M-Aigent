@@ -2,7 +2,6 @@ package com.maigent.host
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -43,16 +42,15 @@ import kotlin.math.abs
  * never Node/model reporting). A failed poll hides the bar
  * instead of leaving a stale capsule up.
  *
- * Flicker discipline (3.2.4): while the virtual screen ran,
- * M-Aigent itself flashed the main screen and interrupted
- * typing — the churn was ours, not the display's: an overlay
- * window updated every poll, a frame bitmap swapped into it,
- * an infinite breathing animation redrawing the overlay
- * surface, and island re-notifies with a fresh BigPicture
- * every 4s. All removed or capped: no overlay in foreground,
- * no animator, window layout only on text change, island
- * frame re-notify at most every 8s and only when the frame
- * actually changed, island updates never auto-expand.
+ * Flicker discipline (3.2.4, tightened 3.2.6): while the
+ * virtual screen ran, M-Aigent itself flashed the main screen
+ * and interrupted typing — the churn was ours. 3.2.6 removes
+ * the rest: no frame is fetched for the island at all (the
+ * preview page fetches its own, only while open), island
+ * re-posts are throttled + silent in LiveIsland, the bar
+ * capsule is fixed-width so a text change never relayouts the
+ * overlay window, and bar content updates are capped (the
+ * reply tail otherwise changed the text every 2s poll).
  *
  * Dragging moves the capsule (position persisted); a tap brings
  * MainActivity forward. All window operations run on the main
@@ -61,7 +59,7 @@ import kotlin.math.abs
 object FloatingBar {
     private const val POLL_SECONDS = 2L
     private const val COMPLETED_FLASH_MS = 3_000L
-    private const val FRAME_REFETCH_MS = 8_000L
+    private const val BAR_UPDATE_MS = 4_000L
 
     private val main = Handler(Looper.getMainLooper())
     private var scheduler: ScheduledExecutorService? = null
@@ -73,7 +71,7 @@ object FloatingBar {
     private var dot: TextView? = null
     private var text: TextView? = null
     private var params: WindowManager.LayoutParams? = null
-    private var shownText: String? = null
+    @Volatile private var shownText: String? = null
     private var shownCompleted = false
     @Volatile private var wasForeground = false
 
@@ -85,14 +83,9 @@ object FloatingBar {
     // works even when the floating bar itself is switched off.
     @Volatile private var islandWasRunning = false
     @Volatile private var islandRepliedUntil = 0L
-    // Expanded-island small window: cached virtual-screen frame,
-    // refetched only when the daemon's frame timestamp moves and
-    // at most every FRAME_REFETCH_MS, so a live screen does not
-    // re-notify the island (flash) every poll.
-    @Volatile private var vscreenFrame: Bitmap? = null
-    @Volatile private var vscreenFrameKey: String? = null
-    @Volatile private var vscreenFrameAt = 0L
-    @Volatile private var vscreenFrameFetchedAt = 0L
+    // Bar content cap (3.2.6): last time the capsule text was
+    // actually swapped; streaming reply tails change every poll.
+    @Volatile private var barShownAt = 0L
     // Sticky forced-island state (3.2.5): one failed daemon
     // probe (busy encoding a frame, socket hiccup) used to
     // downgrade the forced vscreen island to an ordinary
@@ -207,32 +200,13 @@ object FloatingBar {
                     "看屏幕" -> "看屏幕"
                     else -> "虚拟屏"
                 }
-                val frameAt = vscreen.optLong("frameAt", 0L)
-                val nowMs = System.currentTimeMillis()
-                if (vscreen.optBoolean("frameReady") && frameAt != vscreenFrameAt &&
-                    (vscreenFrame == null ||
-                        nowMs - vscreenFrameFetchedAt >= FRAME_REFETCH_MS)
-                ) {
-                    vscreenFrameFetchedAt = nowMs
-                    VScreenEngine.latestFrame(context)?.let { (bitmap, key) ->
-                        vscreenFrame = bitmap
-                        vscreenFrameKey = key
-                        vscreenFrameAt = frameAt
-                    }
-                }
                 val pkg = vscreen.optString("lastLaunchedPackage")
-                val detail = if (pkg.isNotEmpty()) "虚拟屏 · $pkg"
-                    else "虚拟屏运行中，展开看画面"
+                val detail = if (pkg.isNotEmpty()) "虚拟屏 · $pkg · 点岛看画面"
+                    else "虚拟屏运行中，点岛看画面"
                 LiveIsland.update(
-                    context, islandStatus, force = true,
-                    frame = vscreenFrame, frameKey = vscreenFrameKey,
-                    detail = detail,
+                    context, islandStatus, force = true, detail = detail,
                 )
             } else {
-                vscreenFrame = null
-                vscreenFrameKey = null
-                vscreenFrameAt = 0L
-                vscreenFrameFetchedAt = 0L
                 // Island: status word only, foreground included.
                 // Work draining to zero lands on 已回复 briefly.
                 if (total > 0) {
@@ -254,7 +228,16 @@ object FloatingBar {
                     wasRunning = true
                     completedUntil = 0L
                     lastContent = content
-                    main.post { show(content, completed = false) }
+                    // Cap text swaps (3.2.6): first show is
+                    // immediate, later content at most every
+                    // BAR_UPDATE_MS; the next poll retries.
+                    val nowMs = System.currentTimeMillis()
+                    if (shownText != content && (shownText == null ||
+                        nowMs - barShownAt >= BAR_UPDATE_MS)
+                    ) {
+                        barShownAt = nowMs
+                        main.post { show(content, completed = false) }
+                    }
                 }
                 wasRunning -> {
                     wasRunning = false
@@ -326,8 +309,10 @@ object FloatingBar {
             )
             val wm = windowManager ?: return
             val layout = params ?: return
+            // Fixed-width capsule (3.2.6): a text change only
+            // redraws the view, never relayouts the overlay
+            // window over the user's typing.
             if (view.parent == null) wm.addView(view, layout)
-            else wm.updateViewLayout(view, layout)
         } catch (_: Throwable) {
             dropWindow()
         }
@@ -361,7 +346,7 @@ object FloatingBar {
         val startX = if (savedX >= 0) savedX else metrics.widthPixels - dp(context, 210)
         val startY = if (savedY >= 0) savedY else dp(context, 120)
         params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            minOf(dp(context, 300), metrics.widthPixels - dp(context, 32)),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -383,7 +368,6 @@ object FloatingBar {
             setTextColor(Color.WHITE)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            maxWidth = dp(context, 280)
             setPadding(dp(context, 6), 0, 0, 0)
         }
         val capsule = LinearLayout(context).apply {

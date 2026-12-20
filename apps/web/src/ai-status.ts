@@ -182,6 +182,24 @@ export function pipelineStage(step: StageStep, afterFailure = false): string {
       return '打开应用';
     case 'host_root':
       return 'Root 执行命令';
+    case 'host_vscreen_status':
+      return '查虚拟屏';
+    case 'host_vscreen_create':
+      return '创建虚拟屏';
+    case 'host_vscreen_launch':
+      return '虚拟屏打开应用';
+    case 'host_vscreen_see':
+      return '看虚拟屏';
+    case 'host_vscreen_tap':
+      return '点虚拟屏';
+    case 'host_vscreen_swipe':
+      return '滑虚拟屏';
+    case 'host_vscreen_type':
+      return '虚拟屏输入';
+    case 'host_vscreen_key':
+      return '虚拟屏按键';
+    case 'host_vscreen_close':
+      return '关闭虚拟屏';
     case 'host_apps':
       return '列应用';
     case 'host_device':

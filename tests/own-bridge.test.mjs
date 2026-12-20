@@ -243,6 +243,35 @@ test('自有桥宿主协议：回环限定、token 只走 header、未接入如�
   assert.equal(rootTool.risk, 'execute');
   assert.equal(rootTool.requiresApproval, true);
   assert.deepEqual(rootTool.inputSchema.required, ['command']);
+  // Virtual screen (3.2.0): root-daemon tools, status/see reads,
+  // actions approval-gated writes, close idempotent.
+  const vscreenExpect = {
+    host_vscreen_status: ['host.vscreen.status', 'read', false],
+    host_vscreen_create: ['host.vscreen.create', 'write', true],
+    host_vscreen_launch: ['host.vscreen.launch', 'write', true],
+    host_vscreen_see: ['host.vscreen.see', 'read', false],
+    host_vscreen_tap: ['host.vscreen.tap', 'write', true],
+    host_vscreen_swipe: ['host.vscreen.swipe', 'write', true],
+    host_vscreen_type: ['host.vscreen.type', 'write', true],
+    host_vscreen_key: ['host.vscreen.key', 'write', true],
+    host_vscreen_close: ['host.vscreen.close', 'write', true],
+  };
+  for (const [name, [capability, risk, approval]] of Object.entries(vscreenExpect)) {
+    const def = definitions.find((entry) => entry.name === name);
+    assert.ok(def, name);
+    assert.equal(def.group, 'bridge');
+    assert.equal(def.capability, capability);
+    assert.equal(def.risk, risk);
+    assert.equal(def.requiresApproval, approval);
+  }
+  assert.deepEqual(
+    definitions.find((entry) => entry.name === 'host_vscreen_launch').inputSchema.required,
+    ['package'],
+  );
+  assert.deepEqual(
+    definitions.find((entry) => entry.name === 'host_vscreen_tap').inputSchema.required,
+    ['x', 'y'],
+  );
   const location = definitions.find((entry) => entry.name === 'host_location');
   assert.equal(location.risk, 'read');
   assert.equal(location.requiresApproval, true);
@@ -341,7 +370,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '3.1.5');
+  assert.equal(status.device.version, '3.2.0');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

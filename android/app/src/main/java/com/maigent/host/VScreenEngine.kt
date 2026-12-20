@@ -1,0 +1,171 @@
+package com.maigent.host
+
+import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.UUID
+
+/**
+ * Host-side virtual-screen client (3.2.0). The screen itself lives
+ * in VScreenDaemon, a root process launched on demand through the
+ * resident su channel (Privilege.rootExec, 3.1.5) — no Shizuku,
+ * no wireless debugging, no KernelSU module. This object probes
+ * the daemon over its abstract local socket, revives it when dead
+ * (same 拉活 pattern as the root shell), and forwards commands.
+ * Failures are reported honestly with the daemon log tail so a
+ * HyperOS/SELinux refusal is visible in the tool result.
+ */
+object VScreenEngine {
+    private const val LOG_PATH = "/data/local/tmp/maigent-vscreen.log"
+    private val COMMANDS = mapOf(
+        "host.vscreen.status" to "status",
+        "host.vscreen.create" to "create",
+        "host.vscreen.launch" to "launch",
+        "host.vscreen.see" to "see",
+        "host.vscreen.tap" to "tap",
+        "host.vscreen.swipe" to "swipe",
+        "host.vscreen.type" to "type",
+        "host.vscreen.key" to "key",
+        "host.vscreen.close" to "close",
+    )
+
+    private fun ok(output: String, value: Any? = null): JSONObject {
+        val obj = JSONObject().put("ok", true).put("state", "succeeded")
+            .put("code", "OK").put("output", output)
+        if (value != null) obj.put("value", value)
+        return obj
+    }
+
+    private fun fail(code: String, output: String): JSONObject =
+        JSONObject().put("ok", false).put("state", "failed")
+            .put("code", code).put("output", output)
+
+    /** Persistent per-install token; the daemon reads it from a file. */
+    private fun tokenFile(context: Context): File {
+        val prefs = context.getSharedPreferences("maigent_host", Context.MODE_PRIVATE)
+        var token = prefs.getString("vscreen_token", "") ?: ""
+        if (token.isEmpty()) {
+            token = UUID.randomUUID().toString()
+            prefs.edit().putString("vscreen_token", token).apply()
+        }
+        val file = File(context.filesDir, "vscreen.token")
+        if (!file.exists() || file.readText().trim() != token) {
+            file.writeText(token)
+        }
+        return file
+    }
+
+    /** One request/response round trip; null when daemon unreachable. */
+    private fun send(context: Context, cmd: String, args: JSONObject): JSONObject? {
+        val token = tokenFile(context).readText().trim()
+        return try {
+            LocalSocket().use { sock ->
+                sock.connect(
+                    LocalSocketAddress(
+                        VScreenDaemon.SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT,
+                    ),
+                )
+                sock.soTimeout = 30_000
+                val request = JSONObject()
+                    .put("token", token)
+                    .put("cmd", cmd)
+                    .put("args", args)
+                val out = sock.outputStream
+                out.write((request.toString() + "\n").toByteArray(Charsets.UTF_8))
+                out.flush()
+                val line = BufferedReader(
+                    InputStreamReader(sock.inputStream, Charsets.UTF_8),
+                ).readLine() ?: return null
+                JSONObject(line)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun daemonStatus(context: Context): JSONObject? =
+        send(context, "status", JSONObject())
+
+    /** 能力页 status line; blocking socket probe, call off main thread. */
+    fun statusLine(context: Context): String {
+        if (!Privilege.rootGranted(context))
+            return "虚拟屏：需 Root 授权（能力页请求 Root 后，AI 用 host_vscreen_create 创建）"
+        val status = daemonStatus(context)
+            ?: return "虚拟屏：未创建（daemon 未运行，AI 调用时自动拉活）"
+        val value = status.optJSONObject("value")
+        return if (value?.optBoolean("displayCreated") == true) {
+            "虚拟屏：运行中 displayId=${value.optInt("displayId")} " +
+                "${value.optInt("width")}x${value.optInt("height")}" +
+                value.optString("lastLaunchedPackage")
+                    .takeIf { it.isNotEmpty() }?.let { " · $it" }.orEmpty()
+        } else {
+            "虚拟屏：daemon 运行中，屏未创建"
+        }
+    }
+
+    private fun shellQuote(path: String): String? =
+        if (path.contains('\'')) null else "'$path'"
+
+    /** Probe, and revive the daemon via root when it is dead. */
+    private fun ensureDaemon(context: Context): JSONObject? {
+        daemonStatus(context)?.let { return it }
+        if (!Privilege.rootGranted(context)) return null
+        val apk = shellQuote(context.applicationInfo.sourceDir) ?: return null
+        val tokenPath = shellQuote(tokenFile(context).absolutePath) ?: return null
+        val command = "CLASSPATH=$apk nohup app_process /system/bin " +
+            "com.maigent.host.VScreenDaemon $tokenPath >$LOG_PATH 2>&1 & echo started"
+        Privilege.rootExec(context, command, 15_000)
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            daemonStatus(context)?.let { return it }
+            Thread.sleep(250)
+        }
+        return null
+    }
+
+    private fun daemonLogTail(context: Context): String {
+        if (!Privilege.rootGranted(context)) return ""
+        val result = Privilege.rootExec(context, "tail -n 20 $LOG_PATH 2>/dev/null", 10_000)
+        return result.output.trim().take(600)
+    }
+
+    fun invoke(context: Context, capability: String, args: JSONObject): JSONObject {
+        val cmd = COMMANDS[capability]
+            ?: return fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
+        if (!Privilege.rootGranted(context)) return fail(
+            "AUTHORIZATION_PENDING",
+            "虚拟屏需要 Root：先请用户在宿主「能力」页权限阶梯里点「请求 Root」；" +
+                "不要重试，也不要改走 Shizuku/无线调试。",
+        )
+        // status/close never launch the daemon just to answer.
+        if (cmd == "status") {
+            return daemonStatus(context) ?: ok(
+                "虚拟屏 daemon 未运行，虚拟屏未创建（host_vscreen_create 会自动拉活）",
+                JSONObject().put("daemonRunning", false).put("displayCreated", false),
+            )
+        }
+        if (cmd == "close" && daemonStatus(context) == null) {
+            return ok(
+                "虚拟屏本来就没开（daemon 未运行）",
+                JSONObject().put("daemonRunning", false).put("displayCreated", false),
+            )
+        }
+        if (ensureDaemon(context) == null) {
+            val log = daemonLogTail(context)
+            return fail(
+                "VSCREEN_DAEMON_FAILED",
+                "虚拟屏 daemon 拉活失败（app_process root 进程未起来，可能是系统/SELinux 拦截）" +
+                    if (log.isNotEmpty()) "。daemon 日志：$log" else "，且无日志输出。",
+            )
+        }
+        return send(context, cmd, args) ?: fail(
+            "VSCREEN_DAEMON_FAILED",
+            "虚拟屏 daemon 调用中断（可能刚崩溃）：重试一次会自动重新拉活；" +
+                "日志在 $LOG_PATH。",
+        )
+    }
+}

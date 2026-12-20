@@ -34,6 +34,15 @@ object Capabilities {
         Spec("host.ui.swipe", "滑动", "模拟滑动手势（需无障碍授权）", false, true),
         Spec("host.app.launch", "启动应用", "按包名打开指定应用", false),
         Spec("host.root.exec", "Root 命令", "以 Root 身份执行 shell 命令（常驻 su 通道自动拉活，需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.status", "虚拟屏状态", "查虚拟屏 daemon/屏/最近启动应用（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.create", "创建虚拟屏", "Root daemon 创建后台虚拟屏，不打扰主屏（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.launch", "虚拟屏启动应用", "在虚拟屏里启动应用（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.see", "看虚拟屏", "截虚拟屏当前画面（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.tap", "虚拟屏点击", "点虚拟屏坐标（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.swipe", "虚拟屏滑动", "滑虚拟屏（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.type", "虚拟屏输入", "向虚拟屏输入文本（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.key", "虚拟屏按键", "虚拟屏系统按键（需 Root 授权）", false, needsRoot = true),
+        Spec("host.vscreen.close", "关闭虚拟屏", "释放虚拟屏并退出 daemon（需 Root 授权）", false, needsRoot = true),
         Spec("host.browser.open", "打开网页", "内建浏览器打开公开网址", false),
         Spec("host.browser.read", "读取网页", "读内建浏览器当前页正文与元素", false),
         Spec("host.browser.click", "点击网页", "点内建浏览器页面元素", false),
@@ -52,4 +61,5 @@ object Capabilities {
     val accessibility = all.filter { it.needsAccessibility }.map { it.id }
     val root = all.filter { it.needsRoot }.map { it.id }
     val browser = all.filter { it.id.startsWith("host.browser.") }.map { it.id }
+    val vscreen = all.filter { it.id.startsWith("host.vscreen.") }.map { it.id }
 }

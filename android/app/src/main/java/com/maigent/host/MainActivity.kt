@@ -1175,6 +1175,8 @@ class MainActivity : Activity() {
         val tierText = label("", 13f, purple, bold = true)
             .apply { setPadding(0, dp(6), 0, 0) }
         card.addView(tierText)
+        val vscreenText = label("", 12f, secondary).apply { setPadding(0, dp(6), 0, 0) }
+        card.addView(vscreenText)
         val rungViews = mutableMapOf<Privilege.Tier, TextView>()
         for (rung in Privilege.rungs(this)) {
             val row = LinearLayout(this)
@@ -1239,6 +1241,10 @@ class MainActivity : Activity() {
             val tier = Privilege.currentTier(this)
             tierText.text = "当前档位：${tier.title}" +
                 if (tier == Privilege.Tier.NONE) "（先开无障碍，host.ui.* 才能用）" else ""
+            io.execute {
+                val line = VScreenEngine.statusLine(this)
+                runOnUiThread { vscreenText.text = line }
+            }
             for (rung in Privilege.rungs(this)) {
                 rungViews[rung.tier]?.apply {
                     text = (if (rung.granted) "已授权 · " else "") + rung.status
@@ -1281,6 +1287,7 @@ class MainActivity : Activity() {
                 spec.title + when {
                     spec.pending -> "（待接入）"
                     spec.needsAccessibility -> "（无障碍）"
+                    spec.needsRoot -> "（Root）"
                     else -> ""
                 },
                 15f, textColor, bold = true,

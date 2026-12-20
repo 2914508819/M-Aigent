@@ -148,6 +148,22 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     requiresApproval: true,
     timeoutMs: 135_000,
   },
+  // Virtual screen (3.2.0): root daemon in the host APK creates a
+  // background virtual display; status/see are reads, the rest
+  // act on the virtual screen only (main screen untouched).
+  ...[
+    ['host.vscreen.status', 'host_vscreen_status', 'read', 'none', false, 20_000],
+    ['host.vscreen.create', 'host_vscreen_create', 'write', 'unknown', true, 45_000],
+    ['host.vscreen.launch', 'host_vscreen_launch', 'write', 'unknown', true, 45_000],
+    ['host.vscreen.see', 'host_vscreen_see', 'read', 'none', false, 30_000],
+    ['host.vscreen.tap', 'host_vscreen_tap', 'write', 'unknown', true, 30_000],
+    ['host.vscreen.swipe', 'host_vscreen_swipe', 'write', 'unknown', true, 30_000],
+    ['host.vscreen.type', 'host_vscreen_type', 'write', 'unknown', true, 60_000],
+    ['host.vscreen.key', 'host_vscreen_key', 'write', 'unknown', true, 30_000],
+    ['host.vscreen.close', 'host_vscreen_close', 'write', 'idempotent', true, 30_000],
+  ].map(([capability, tool, risk, sideEffects, requiresApproval, timeoutMs]) => ({
+    capability, tool, risk, sideEffects, requiresApproval, timeoutMs,
+  })),
   {
     capability: 'host.clipboard.read',
     tool: 'host_clipboard_read',
@@ -668,6 +684,101 @@ const TOOL_SPECS = [
       required: ['command'],
       additionalProperties: false,
     },
+  },
+  {
+    tool: 'host_vscreen_status',
+    description:
+      '查虚拟屏状态（自有桥）：daemon 是否运行、虚拟屏是否已创建、displayId/尺寸、最近启动的应用。' +
+      '虚拟屏是 Root daemon 建的后台副屏，应用在里面跑不打扰主屏；未 Root 授权返回 AUTHORIZATION_PENDING。',
+    inputSchema: noArgs,
+  },
+  {
+    tool: 'host_vscreen_create',
+    description:
+      '创建虚拟屏（自有桥，Root daemon 自动拉活）：默认 1080x1920@420dpi，可传 width/height/dpi。' +
+      '已存在同尺寸直接复用；创建后用 host_vscreen_launch 启动应用、host_vscreen_see 看画面。' +
+      '失败时 output 带各档 flags 被拒原因和 daemon 日志，如实告诉用户，不要假装成功。',
+    approvalPrompt: '创建后台虚拟屏',
+    inputSchema: {
+      type: 'object',
+      properties: { width: int(320, 2160), height: int(320, 3840), dpi: int(120, 640) },
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_launch',
+    description:
+      '在虚拟屏里启动应用（自有桥）：package 为包名，activity 可选（.MainActivity 或全名）。' +
+      '先 host_vscreen_create 建屏；启动后 host_vscreen_see 验证画面，不要凭启动成功就断定应用已就绪。',
+    approvalPrompt: '在虚拟屏启动应用 {package}',
+    inputSchema: {
+      type: 'object',
+      properties: { package: str(256), activity: str(512) },
+      required: ['package'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_see',
+    description:
+      '看虚拟屏当前画面（自有桥，value.image 为 JPEG base64）：坐标即虚拟屏像素，' +
+      'host_vscreen_tap/swipe 直接用图上坐标。动作后重新 see 验证，不要沿用旧坐标。',
+    inputSchema: noArgs,
+  },
+  {
+    tool: 'host_vscreen_tap',
+    description: '点击虚拟屏坐标（自有桥），坐标来自最近一次 host_vscreen_see。',
+    approvalPrompt: '点击虚拟屏 {x},{y}',
+    inputSchema: {
+      type: 'object',
+      properties: { x: int(0, 100000), y: int(0, 100000) },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_swipe',
+    description: '滑动虚拟屏（自有桥），坐标来自最近一次 host_vscreen_see。',
+    approvalPrompt: '滑动虚拟屏',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x1: int(0, 100000), y1: int(0, 100000),
+        x2: int(0, 100000), y2: int(0, 100000), ms: int(50, 3000),
+      },
+      required: ['x1', 'y1', 'x2', 'y2'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_type',
+    description:
+      '向虚拟屏当前输入框输入文本（自有桥）：ASCII 走按键注入，中文等走剪贴板粘贴（会覆盖用户剪贴板，结果里会注明）。先点中输入框再输入。',
+    approvalPrompt: '向虚拟屏输入文本',
+    inputSchema: {
+      type: 'object',
+      properties: { text: str(4000) },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_key',
+    description:
+      '虚拟屏系统按键（自有桥）：back / home / recents / enter / delete / tab / escape / space / menu / search。',
+    approvalPrompt: '虚拟屏按 {name} 键',
+    inputSchema: {
+      type: 'object',
+      properties: { name: str(64) },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    tool: 'host_vscreen_close',
+    description: '关闭虚拟屏并退出 daemon（自有桥）：用完就关，释放后台副屏。没开时调用也是成功。',
+    approvalPrompt: '关闭虚拟屏',
+    inputSchema: noArgs,
   },
   {
     tool: 'host_launch',

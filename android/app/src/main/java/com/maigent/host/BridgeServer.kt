@@ -220,6 +220,7 @@ class BridgeServer(private val context: Context) {
             "host.clipboard.write" -> clipboardWrite(args)
             "host.app.launch" -> appLaunch(args)
             "host.root.exec" -> rootExec(args)
+            in Capabilities.vscreen -> VScreenEngine.invoke(context, capability, args)
             in Capabilities.browser -> BrowserEngine.invoke(context, capability, args)
             in Capabilities.accessibility -> ui(capability, args)
             in pendingAuthorization -> fail(

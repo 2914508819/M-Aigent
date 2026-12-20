@@ -1,0 +1,557 @@
+package com.maigent.host
+
+import android.app.ActivityOptions
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.util.Base64
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
+import kotlin.system.exitProcess
+
+/**
+ * Virtual-screen daemon (3.2.0): runs as a root process launched by
+ * the host through the resident su channel:
+ *   CLASSPATH=<host apk> app_process /system/bin \
+ *       com.maigent.host.VScreenDaemon <token-file>
+ *
+ * Why a root process at all: a normal app's createVirtualDisplay
+ * can only host its own content — launching third-party apps onto
+ * it is refused and input cannot be injected. As uid=0 this
+ * process can create a public virtual display, launch apps onto
+ * it, read frames from an ImageReader surface and inject input
+ * (`input -d <displayId>`). The host app stays a thin client
+ * (VScreenEngine) over an abstract-namespace local socket guarded
+ * by a token only the host knows; nothing listens on the network.
+ *
+ * The ADB/Shizuku rung cannot substitute: in this codebase it is
+ * detection-only (Privilege.rungs reports granted=false always,
+ * no Shizuku API library is linked), and even bound, shell uid
+ * would still need a privileged process exactly like this one —
+ * root already supersedes it (3.1.5).
+ */
+object VScreenDaemon {
+    const val SOCKET_NAME = "maigent.vscreen"
+    private const val IDLE_EXIT_MS = 30 * 60 * 1000L
+
+    // DisplayManager VIRTUAL_DISPLAY_FLAG_* values; several are
+    // hidden constants, so literals with names. Tried richest
+    // first, falling back to plain PUBLIC; the flags that actually
+    // worked are reported in status so a HyperOS refusal is
+    // diagnosable from the tool result alone.
+    private const val FLAG_PUBLIC = 1 shl 0
+    private const val FLAG_SECURE = 1 shl 2
+    private const val FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 shl 5
+    private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
+    private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+    private const val FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
+    private const val FLAG_TRUSTED = 1 shl 10
+    private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
+    private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
+
+    private val FLAG_ATTEMPTS = listOf(
+        FLAG_PUBLIC or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or
+            FLAG_ALWAYS_UNLOCKED or FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD or
+            FLAG_SUPPORTS_TOUCH or FLAG_DESTROY_CONTENT_ON_REMOVAL or
+            FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or FLAG_SECURE,
+        FLAG_PUBLIC or FLAG_OWN_DISPLAY_GROUP or FLAG_SUPPORTS_TOUCH or
+            FLAG_DESTROY_CONTENT_ON_REMOVAL,
+        FLAG_PUBLIC or FLAG_SUPPORTS_TOUCH,
+        FLAG_PUBLIC,
+    )
+
+    private lateinit var token: String
+    private lateinit var context: Context
+    private val lock = Any()
+    @Volatile private var lastActivityAt = System.currentTimeMillis()
+
+    private var display: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var displayId = -1
+    private var width = 0
+    private var height = 0
+    private var dpi = 0
+    private var flagsUsed = 0
+    private var lastLaunchedPackage = ""
+    @Volatile private var latestFrame: Bitmap? = null
+    @Volatile private var frameAt = 0L
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val tokenFile = args.getOrNull(0)
+        token = try {
+            File(tokenFile ?: "").readText().trim()
+        } catch (e: Exception) {
+            System.err.println("vscreen daemon: cannot read token file: ${e.message}")
+            exitProcess(2)
+        }
+        if (token.isEmpty()) {
+            System.err.println("vscreen daemon: empty token")
+            exitProcess(2)
+        }
+        Looper.prepareMainLooper()
+        context = systemContext() ?: run {
+            System.err.println("vscreen daemon: no system context")
+            exitProcess(3)
+        }
+        val server = try {
+            LocalServerSocket(SOCKET_NAME)
+        } catch (e: Exception) {
+            // Abstract socket already bound: another daemon instance
+            // owns it (single-instance rule); exit quietly.
+            System.err.println("vscreen daemon: socket bind failed: ${e.message}")
+            exitProcess(4)
+        }
+        Thread({ serve(server) }, "vscreen-server").apply { isDaemon = true }.start()
+        Thread({
+            while (true) {
+                Thread.sleep(60_000)
+                if (System.currentTimeMillis() - lastActivityAt > IDLE_EXIT_MS) {
+                    synchronized(lock) { releaseLocked() }
+                    exitProcess(0)
+                }
+            }
+        }, "vscreen-idle").apply { isDaemon = true }.start()
+        println("vscreen daemon ready pid=${Process.myPid()} uid=${Process.myUid()}")
+        Looper.loop()
+    }
+
+    private fun systemContext(): Context? = try {
+        val activityThread = Class.forName("android.app.ActivityThread")
+        val thread = activityThread.getMethod("systemMain").invoke(null)
+        activityThread.getMethod("getSystemContext").invoke(thread) as Context
+    } catch (e: Exception) {
+        System.err.println("vscreen daemon: systemMain failed: $e")
+        null
+    }
+
+    private fun serve(server: LocalServerSocket) {
+        while (true) {
+            val client = try {
+                server.accept()
+            } catch (_: Exception) {
+                return
+            }
+            Thread { handle(client) }.apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun handle(client: LocalSocket) {
+        client.use { sock ->
+            try {
+                sock.soTimeout = 30_000
+                val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.UTF_8))
+                val line = reader.readLine() ?: return
+                val request = JSONObject(line)
+                val response = if (request.optString("token") != token) {
+                    fail("UNAUTHORIZED", "虚拟屏 daemon token 不匹配。")
+                } else {
+                    lastActivityAt = System.currentTimeMillis()
+                    dispatch(
+                        request.optString("cmd"),
+                        request.optJSONObject("args") ?: JSONObject(),
+                    )
+                }
+                val out = sock.outputStream
+                out.write((response.toString() + "\n").toByteArray(Charsets.UTF_8))
+                out.flush()
+                if (request.optString("cmd") == "close" && response.optBoolean("ok")) {
+                    Thread {
+                        Thread.sleep(200)
+                        exitProcess(0)
+                    }.apply { isDaemon = true }.start()
+                }
+            } catch (e: Exception) {
+                System.err.println("vscreen daemon: handle failed: $e")
+            }
+        }
+    }
+
+    private fun ok(output: String, value: Any? = null): JSONObject {
+        val obj = JSONObject().put("ok", true).put("state", "succeeded")
+            .put("code", "OK").put("output", output)
+        if (value != null) obj.put("value", value)
+        return obj
+    }
+
+    private fun fail(code: String, output: String): JSONObject =
+        JSONObject().put("ok", false).put("state", "failed")
+            .put("code", code).put("output", output)
+
+    private fun dispatch(cmd: String, args: JSONObject): JSONObject = try {
+        when (cmd) {
+            "status" -> ok(statusText(), statusValue())
+            "create" -> create(args)
+            "launch" -> launch(args)
+            "see" -> see()
+            "tap" -> tap(args)
+            "swipe" -> swipe(args)
+            "type" -> type(args)
+            "key" -> key(args)
+            "close" -> {
+                synchronized(lock) { releaseLocked() }
+                ok("虚拟屏已关闭，daemon 退出", statusValue())
+            }
+            else -> fail("INVALID_ARGUMENT", "未知虚拟屏命令 $cmd。")
+        }
+    } catch (e: Exception) {
+        fail("VSCREEN_FAILED", "虚拟屏命令 $cmd 失败：${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    private fun statusValue(): JSONObject = synchronized(lock) {
+        JSONObject()
+            .put("daemonRunning", true)
+            .put("pid", Process.myPid())
+            .put("uid", Process.myUid())
+            .put("displayCreated", display != null)
+            .put("displayId", displayId)
+            .put("width", width)
+            .put("height", height)
+            .put("dpi", dpi)
+            .put("flags", flagsUsed)
+            .put("lastLaunchedPackage", lastLaunchedPackage)
+            .put("frameReady", latestFrame != null)
+    }
+
+    private fun statusText(): String = synchronized(lock) {
+        if (display == null) "虚拟屏 daemon 运行中，虚拟屏未创建"
+        else "虚拟屏运行中：displayId=$displayId ${width}x$height@$dpi" +
+            if (lastLaunchedPackage.isNotEmpty()) "，最近启动 $lastLaunchedPackage" else ""
+    }
+
+    private fun releaseLocked() {
+        try { display?.release() } catch (_: Exception) {}
+        try { reader?.close() } catch (_: Exception) {}
+        display = null
+        reader = null
+        displayId = -1
+        width = 0
+        height = 0
+        dpi = 0
+        flagsUsed = 0
+        lastLaunchedPackage = ""
+        latestFrame?.recycle()
+        latestFrame = null
+        frameAt = 0
+    }
+
+    private fun create(args: JSONObject): JSONObject {
+        val wantWidth = args.optInt("width", 1080).coerceIn(320, 2160)
+        val wantHeight = args.optInt("height", 1920).coerceIn(320, 3840)
+        val wantDpi = args.optInt("dpi", 420).coerceIn(120, 640)
+        synchronized(lock) {
+            if (display != null && width == wantWidth && height == wantHeight && dpi == wantDpi) {
+                return ok("虚拟屏已存在：displayId=$displayId ${width}x$height@$dpi", statusValue())
+            }
+            releaseLocked()
+            val manager = context.getSystemService(DisplayManager::class.java)
+                ?: return fail("VSCREEN_FAILED", "拿不到 DisplayManager。")
+            val errors = mutableListOf<String>()
+            for (flags in FLAG_ATTEMPTS) {
+                val imageReader = ImageReader.newInstance(
+                    wantWidth, wantHeight, PixelFormat.RGBA_8888, 2,
+                )
+                imageReader.setOnImageAvailableListener(
+                    { r -> onFrame(r) }, Handler(Looper.getMainLooper()),
+                )
+                try {
+                    val created = manager.createVirtualDisplay(
+                        "M-Aigent 虚拟屏", wantWidth, wantHeight, wantDpi,
+                        imageReader.surface, flags,
+                        object : VirtualDisplay.Callback() {},
+                        Handler(Looper.getMainLooper()),
+                    ) ?: throw IllegalStateException("createVirtualDisplay 返回 null")
+                    display = created
+                    reader = imageReader
+                    displayId = created.display.displayId
+                    width = wantWidth
+                    height = wantHeight
+                    dpi = wantDpi
+                    flagsUsed = flags
+                    return ok(
+                        "虚拟屏已创建：displayId=$displayId ${width}x$height@$dpi（flags=$flags）",
+                        statusValue(),
+                    )
+                } catch (e: Exception) {
+                    errors += "flags=$flags: ${e.javaClass.simpleName}: ${e.message}"
+                    try { imageReader.close() } catch (_: Exception) {}
+                }
+            }
+            return fail(
+                "VSCREEN_CREATE_FAILED",
+                "创建虚拟屏失败（uid=${Process.myUid()}），各档 flags 均被拒：" +
+                    errors.joinToString("；"),
+            )
+        }
+    }
+
+    private fun onFrame(imageReader: ImageReader) {
+        val image: Image = try {
+            imageReader.acquireLatestImage() ?: return
+        } catch (_: Exception) {
+            return
+        }
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val paddedWidth = rowStride / pixelStride
+            val bitmap = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+            buffer.rewind()
+            bitmap.copyPixelsFromBuffer(buffer)
+            val cropped = if (paddedWidth == image.width) bitmap
+            else Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height)
+                .also { bitmap.recycle() }
+            val old = latestFrame
+            latestFrame = cropped
+            frameAt = System.currentTimeMillis()
+            if (old !== cropped) old?.recycle()
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun requireDisplay(): String? = synchronized(lock) {
+        if (display == null) "虚拟屏未创建：先 host_vscreen_create。" else null
+    }
+
+    private fun launch(args: JSONObject): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        val pkg = args.optString("package")
+        if (pkg.isEmpty()) return fail("INVALID_ARGUMENT", "launch 需要 package。")
+        val activity = args.optString("activity")
+        val component: ComponentName = if (activity.isNotEmpty()) {
+            ComponentName(pkg, if (activity.startsWith(".")) pkg + activity else activity)
+        } else {
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+                ?: return fail("APP_NOT_FOUND", "找不到可启动的应用 $pkg，先 host_apps 核对包名。")
+            intent.component
+                ?: return fail("APP_NOT_FOUND", "应用 $pkg 没有启动 Activity。")
+        }
+        val id = synchronized(lock) { displayId }
+        // Primary: `am start --display` as root — the same route
+        // shell tooling uses, no hidden-API surface.
+        val am = runShell(
+            listOf("am", "start", "--display", id.toString(), "-n", component.flattenToString()),
+            15_000,
+        )
+        val amFailed = am.exitCode != 0 || am.output.contains("Error") ||
+            am.output.contains("Exception")
+        if (!amFailed) {
+            synchronized(lock) { lastLaunchedPackage = pkg }
+            return ok("已在虚拟屏启动 $pkg（displayId=$id）", statusValue())
+        }
+        // Fallback: system-context startActivity with launch display.
+        return try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .setComponent(component)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(id)
+            context.startActivity(intent, options.toBundle())
+            synchronized(lock) { lastLaunchedPackage = pkg }
+            ok("已在虚拟屏启动 $pkg（displayId=$id，am 失败后走 startActivity）", statusValue())
+        } catch (e: Exception) {
+            fail(
+                "LAUNCH_FAILED",
+                "虚拟屏启动 $pkg 失败：am: ${am.output.take(200)}；" +
+                    "startActivity: ${e.javaClass.simpleName}: ${e.message}",
+            )
+        }
+    }
+
+    private fun see(): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        val deadline = System.currentTimeMillis() + 3_000
+        while (latestFrame == null && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100)
+        }
+        val frame = latestFrame ?: return fail(
+            "VSCREEN_NO_FRAME",
+            "虚拟屏还没有帧（刚创建或应用未绘制）：稍等再 host_vscreen_see，" +
+                "或先 host_vscreen_launch 启动应用。",
+        )
+        val (w, h, dpiNow, id) = synchronized(lock) { listOf(width, height, dpi, displayId) }
+        val bytes = ByteArrayOutputStream()
+        // Copy under no lock: onFrame may recycle the previous
+        // bitmap, so encode a private copy.
+        val copy = try {
+            frame.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (_: Exception) {
+            null
+        } ?: return fail("VSCREEN_NO_FRAME", "虚拟屏帧已失效，重试 host_vscreen_see。")
+        copy.compress(Bitmap.CompressFormat.JPEG, 70, bytes)
+        val frameWidth = copy.width
+        val frameHeight = copy.height
+        copy.recycle()
+        return ok(
+            "虚拟屏画面 ${frameWidth}x$frameHeight（JPEG base64 在 value.image）；" +
+                "坐标即虚拟屏像素，tap/swipe 直接用图上坐标",
+            JSONObject()
+                .put("format", "jpeg")
+                .put("encoding", "base64")
+                .put("width", frameWidth)
+                .put("height", frameHeight)
+                .put("originalWidth", w)
+                .put("originalHeight", h)
+                .put("dpi", dpiNow)
+                .put("displayId", id)
+                .put("imageToScreenScaleX", 1.0)
+                .put("imageToScreenScaleY", 1.0)
+                .put("frameAgeMs", System.currentTimeMillis() - frameAt)
+                .put("image", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)),
+        )
+    }
+
+    private data class ShellResult(val exitCode: Int, val output: String)
+
+    private fun runShell(command: List<String>, timeoutMs: Long): ShellResult = try {
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = StringBuilder()
+        val readerThread = Thread {
+            try {
+                process.inputStream.bufferedReader().forEachLine { line ->
+                    if (output.length < 8192) output.append(line).append('\n')
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+        if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+            process.destroyForcibly()
+            ShellResult(-1, "命令超时：${command.joinToString(" ")}")
+        } else {
+            readerThread.join(1_000)
+            ShellResult(process.exitValue(), output.toString().trim())
+        }
+    } catch (e: Exception) {
+        ShellResult(-1, "${e.javaClass.simpleName}: ${e.message}")
+    }
+
+    private fun input(args: List<String>, what: String): JSONObject {
+        val id = synchronized(lock) { displayId }
+        val result = runShell(listOf("input", "-d", id.toString()) + args, 15_000)
+        return if (result.exitCode == 0) {
+            ok("虚拟屏已$what（displayId=$id）", statusValue())
+        } else {
+            fail(
+                "VSCREEN_INPUT_FAILED",
+                "虚拟屏$what 失败（input -d $id 退出码 ${result.exitCode}）：${result.output.take(300)}",
+            )
+        }
+    }
+
+    private fun tap(args: JSONObject): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        if (!args.has("x") || !args.has("y"))
+            return fail("INVALID_ARGUMENT", "tap 需要 x+y 坐标（来自最近一次 host_vscreen_see）。")
+        val x = args.optInt("x")
+        val y = args.optInt("y")
+        return input(listOf("tap", x.toString(), y.toString()), "点击 ($x,$y)")
+    }
+
+    private fun swipe(args: JSONObject): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        if (!args.has("x1") || !args.has("y1") || !args.has("x2") || !args.has("y2"))
+            return fail("INVALID_ARGUMENT", "swipe 需要 x1/y1/x2/y2。")
+        val ms = args.optLong("ms", 300).coerceIn(50, 3_000)
+        return input(
+            listOf(
+                "swipe",
+                args.optInt("x1").toString(), args.optInt("y1").toString(),
+                args.optInt("x2").toString(), args.optInt("y2").toString(),
+                ms.toString(),
+            ),
+            "滑动",
+        )
+    }
+
+    private fun type(args: JSONObject): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        val text = args.optString("text")
+        if (text.isEmpty()) return fail("INVALID_ARGUMENT", "type 需要 text。")
+        val id = synchronized(lock) { displayId }
+        // KeyCharacterMap covers ASCII; anything else (Chinese
+        // etc.) goes through the clipboard + paste key, which
+        // overwrites the user's clipboard — say so in the result.
+        val events = try {
+            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+                .getEvents(text.toCharArray())
+        } catch (_: Exception) {
+            null
+        }
+        if (events != null && events.isNotEmpty()) {
+            for (event in events) {
+                if (event.action != KeyEvent.ACTION_DOWN) continue
+                val result = runShell(
+                    listOf("input", "-d", id.toString(), "keyevent", event.keyCode.toString()),
+                    10_000,
+                )
+                if (result.exitCode != 0) {
+                    return fail(
+                        "VSCREEN_INPUT_FAILED",
+                        "虚拟屏输入失败（keycode=${event.keyCode}）：${result.output.take(200)}",
+                    )
+                }
+            }
+            return ok("虚拟屏已输入文本（${text.length} 字）", statusValue())
+        }
+        return try {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                ?: return fail("VSCREEN_INPUT_FAILED", "拿不到剪贴板服务。")
+            clipboard.setPrimaryClip(ClipData.newPlainText("M-Aigent 虚拟屏", text))
+            val paste = runShell(
+                listOf("input", "-d", id.toString(), "keyevent", KeyEvent.KEYCODE_PASTE.toString()),
+                10_000,
+            )
+            if (paste.exitCode == 0) {
+                ok("虚拟屏已粘贴输入文本（${text.length} 字，剪贴板已被覆盖）", statusValue())
+            } else {
+                fail("VSCREEN_INPUT_FAILED", "虚拟屏粘贴失败：${paste.output.take(200)}")
+            }
+        } catch (e: Exception) {
+            fail("VSCREEN_INPUT_FAILED", "虚拟屏输入失败：${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun key(args: JSONObject): JSONObject {
+        requireDisplay()?.let { return fail("VSCREEN_NOT_CREATED", it) }
+        val name = args.optString("name").lowercase()
+        val code = when (name) {
+            "back" -> KeyEvent.KEYCODE_BACK
+            "home" -> KeyEvent.KEYCODE_HOME
+            "recents", "app_switch" -> KeyEvent.KEYCODE_APP_SWITCH
+            "enter" -> KeyEvent.KEYCODE_ENTER
+            "delete", "backspace" -> KeyEvent.KEYCODE_DEL
+            "tab" -> KeyEvent.KEYCODE_TAB
+            "escape", "esc" -> KeyEvent.KEYCODE_ESCAPE
+            "space" -> KeyEvent.KEYCODE_SPACE
+            "menu" -> KeyEvent.KEYCODE_MENU
+            "search" -> KeyEvent.KEYCODE_SEARCH
+            else -> return fail(
+                "INVALID_ARGUMENT",
+                "key name 不支持「$name」：back/home/recents/enter/delete/tab/escape/space/menu/search。",
+            )
+        }
+        return input(listOf("keyevent", code.toString()), "按 $name 键")
+    }
+}

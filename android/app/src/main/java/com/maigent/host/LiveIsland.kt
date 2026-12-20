@@ -50,6 +50,30 @@ import org.json.JSONObject
  * permission/whitelist on some builds; without it the same
  * notification still rides Live Updates as before.
  *
+ * 3.2.5 — why the island still did not expand / show in the
+ * foreground (user device, 3.2.4): two faults were OURS.
+ * (1) BigPictureStyle is not a promotable Live Updates style
+ * (Standard/BigText/Call/Progress/Metric only), so attaching
+ * the vscreen frame as BigPicture silently demoted the whole
+ * notification; HyperOS then rendered its own promoted
+ * template (progress bar, no frame) and a tap fired the
+ * content intent into the app. The frame now rides only the
+ * focus payload (miui.focus.pics + baseInfo picInfo, the
+ * pull-down small window), the notification style stays
+ * BigText, and ongoing island states carry NO content intent
+ * at all — tap/pull-down expands, never jumps into M-Aigent.
+ * (2) One failed daemon probe downgraded the forced vscreen
+ * island to an ordinary status post (subtitle text, content
+ * intent, no frame); FloatingBar now keeps the forced state
+ * sticky across transient probe failures. The remaining
+ * foreground limit is the SYSTEM's: HyperOS does not render
+ * the promoted/focus island while the publishing app itself
+ * is foreground (same publisher-foreground suppression other
+ * OEM capsules document), and focus rendering is whitelist
+ * gated — without a hook/whitelist no notification payload
+ * can force the real island over our own foreground. That is
+ * stated, not papered over with an overlay replica.
+ *
  * 3.2.2 — virtual-screen visibility is a security surface, not a
  * preference (user: an upstream model injected through a relay
  * must not get a hidden second screen). While the virtual
@@ -98,7 +122,7 @@ object LiveIsland {
      * islandFirstFloat/enableFloat stay false so posting or
      * updating never auto-expands over the user (3.2.4 flicker).
      */
-    private fun focusParam(status: String, text: String): String {
+    private fun focusParam(status: String, text: String, hasFrame: Boolean): String {
         val picInfo = JSONObject().put("type", 1).put("pic", "miui.focus.pic_status")
         val island = JSONObject()
             .put("islandProperty", 1)
@@ -134,10 +158,22 @@ object LiveIsland {
                 .put("aodTitle", status)
                 .put("aodPic", "miui.focus.pic_status")
                 .put("param_island", island)
+                .put("picInfo", picInfo)
+                .put("islandTimeout", 720)
                 .put(
                     "baseInfo",
                     JSONObject().put("type", 2).put("title", status)
-                        .put("content", text),
+                        .put("content", text)
+                        .put("subContent", "下拉展开看虚拟屏画面")
+                        .put("showDivider", true)
+                        .put(
+                            "picInfo",
+                            JSONObject().put("type", 1).put(
+                                "pic",
+                                if (hasFrame) "miui.focus.pic_vscreen"
+                                else "miui.focus.pic_status",
+                            ),
+                        ),
                 ),
         ).toString()
     }
@@ -215,25 +251,20 @@ object LiveIsland {
                 .setColor(colorFor(status))
                 .setContentTitle(status)
                 .setContentText(text)
-                .setStyle(
-                    if (frame != null) {
-                        // Expanded island = small window onto the
-                        // virtual screen (3.2.2).
-                        Notification.BigPictureStyle()
-                            .bigPicture(frame)
-                            .setBigContentTitle(status)
-                            .setSummaryText(text)
-                    } else {
-                        Notification.BigTextStyle().bigText(text)
-                    },
-                )
-                // Forced vscreen island (3.2.3): no content intent.
-                // Tapping to expand used to fire it, foregrounding
-                // the app; HyperOS then dropped the promoted island
-                // and the unchanged signature meant it never
-                // re-posted — "点击展开，岛直接结束". Expanding
-                // must only expand, dropping to the vscreen frame.
-                .apply { if (!force) setContentIntent(open) }
+                // BigText only (3.2.5): BigPictureStyle is not
+                // promotable, attaching the frame that way
+                // demoted the island to a system template with
+                // no frame. The frame rides the focus payload
+                // below; expanded/pull-down shows it there.
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                // No content intent while ongoing (3.2.5, was
+                // force-only in 3.2.3): tap/pull-down must
+                // EXPAND the island to the vscreen small
+                // window, never jump into M-Aigent. One
+                // downgraded ordinary post reintroduced the
+                // intent and the tap jumped (user, 3.2.4).
+                // Only the brief 已回复 landing opens the app.
+                .apply { if (!ongoing) setContentIntent(open) }
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
@@ -245,7 +276,6 @@ object LiveIsland {
                 BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
                     ?.let { builder.setLargeIcon(it) }
             } catch (_: Exception) { /* glyph alone still reads fine */ }
-            if (ongoing && status != "提问") builder.setProgress(0, 0, true)
             if (ongoing) {
                 builder.addExtras(Bundle().apply {
                     putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
@@ -282,10 +312,16 @@ object LiveIsland {
                 }
                 builder.addExtras(Bundle().apply {
                     putBundle("miui.focus.pics", pics)
+                    // Actions ride both the bundle and extras
+                    // top level (reference protocol shape); the
+                    // expand action is a no-op broadcast target
+                    // so pull-down stays a system expand, not
+                    // an app launch.
+                    putBundle("miui.focus.actions", Bundle())
                 })
                 val notification = builder.build()
                 notification.extras.putString(
-                    "miui.focus.param", focusParam(status, text),
+                    "miui.focus.param", focusParam(status, text, frame != null),
                 )
                 manager.notify(NOTIFICATION_ID, notification)
             } catch (_: Exception) {

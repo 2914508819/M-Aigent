@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.LocalSocket
 import android.util.Base64
 import android.net.LocalSocketAddress
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -200,22 +201,116 @@ object VScreenEngine {
                 "请用户在宿主「能力」页开启无障碍，或退回 host_vscreen_see 看图。",
         )
         val displayId = state.optInt("displayId", -1)
+        // Accessibility windows do not span to this root-owned
+        // virtual display on HyperOS (device: displayId=9 dump
+        // failed twice while see/tap worked) — the window simply
+        // is not in getWindows(). Fall back to root
+        // `uiautomator dump --display`, which reads that
+        // display's hierarchy directly (3.2.5).
         val dump = service.dump(
             maxNodes = args.optInt("maxNodes", 400),
             query = args.optString("query").takeIf { it.isNotBlank() },
             displayId = displayId,
             screenWidth = state.optInt("width"),
             screenHeight = state.optInt("height"),
-        ) ?: return fail(
+        ) ?: uiautomatorDump(context, displayId, state, args) ?: return fail(
             "VSCREEN_DUMP_FAILED",
-            "读不到虚拟屏（displayId=$displayId）控件树：该窗口可能不对无障碍可见；" +
-                "退回 host_vscreen_see 看图取点。",
+            "读不到虚拟屏（displayId=$displayId）控件树：无障碍窗口列表不含该虚拟屏，" +
+                "root uiautomator dump 也未读到；退回 host_vscreen_see 看图取点。",
         )
         return ok(
             "虚拟屏控件树：${dump.optString("package")}，${dump.optInt("nodeCount")} 个节点" +
                 if (dump.optBoolean("truncated")) "（已截断）" else "",
             dump,
         )
+    }
+
+
+    /**
+     * Root uiautomator fallback for the vscreen control tree
+     * (3.2.5). Parses the hierarchy XML into the same node shape
+     * the accessibility dump returns (bounds = vscreen pixels,
+     * directly tappable). Null when uiautomator itself fails —
+     * caller reports honestly, never fabricates a tree.
+     */
+    private fun uiautomatorDump(
+        context: Context,
+        displayId: Int,
+        state: JSONObject,
+        args: JSONObject,
+    ): JSONObject? {
+        if (displayId < 0) return null
+        val path = "/data/local/tmp/maigent-vscreen-dump.xml"
+        val result = Privilege.rootExec(
+            context,
+            "uiautomator dump --display $displayId $path >/dev/null 2>&1; cat $path",
+            20_000,
+        )
+        val xml = result.output
+        if (!xml.contains("<node")) return null
+        val cap = args.optInt("maxNodes", 400).coerceIn(1, 2000)
+        val query = args.optString("query").takeIf { it.isNotBlank() }?.lowercase()
+        val nodes = JSONArray()
+        var pkg = ""
+        var truncated = false
+        val nodeRe = Regex("<node\\s+([^>]*?)/?>")
+        val attrRe = Regex("(\\w[\\w-]*)\\s*=\\s*\"([^\"]*)\"")
+        val boundsRe = Regex("\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]")
+        for (match in nodeRe.findAll(xml)) {
+            val attrs = attrRe.findAll(match.groupValues[1])
+                .associate { it.groupValues[1] to it.groupValues[2] }
+            val bounds = boundsRe.find(attrs["bounds"] ?: "") ?: continue
+            val (l, top, r, b) = bounds.destructured
+            if (r.toInt() <= l.toInt() || b.toInt() <= top.toInt()) continue
+            val text = attrs["text"]?.takeIf { it.isNotEmpty() }
+            val desc = attrs["content-desc"]?.takeIf { it.isNotEmpty() }
+            val id = attrs["resource-id"]?.takeIf { it.isNotEmpty() }
+            if (pkg.isEmpty()) pkg = attrs["package"] ?: ""
+            if (query != null &&
+                listOfNotNull(text, desc, id, attrs["class"])
+                    .none { it.lowercase().contains(query) }
+            ) continue
+            if (nodes.length() >= cap) { truncated = true; break }
+            val node = JSONObject()
+                .put("class", (attrs["class"] ?: "").substringAfterLast('.'))
+                .put("package", attrs["package"] ?: "")
+                .put(
+                    "bounds",
+                    JSONArray(listOf(l.toInt(), top.toInt(), r.toInt(), b.toInt())),
+                )
+                .put("clickable", attrs["clickable"] == "true")
+                .put("editable", attrs["class"]?.contains("EditText") == true)
+                .put("focused", attrs["focused"] == "true")
+                .put("enabled", attrs["enabled"] != "false")
+                .put("visible", true)
+            text?.let { node.put("text", it.take(300)) }
+            desc?.let { node.put("desc", it.take(300)) }
+            id?.let { node.put("id", it) }
+            nodes.put(node)
+        }
+        if (nodes.length() == 0) return null
+        return JSONObject()
+            .put("package", pkg)
+            .put("displayId", displayId)
+            .put("nodeCount", nodes.length())
+            .put("outputNodes", nodes.length())
+            .put("maxNodes", cap)
+            .put("truncated", truncated)
+            .put("source", "uiautomator-root")
+            .put(
+                "screen",
+                JSONObject()
+                    .put("width", state.optInt("width"))
+                    .put("height", state.optInt("height"))
+                    .put(
+                        "coordinateSpace",
+                        "bounds 为虚拟屏像素坐标，可直接 host_vscreen_tap 点中心；" +
+                            "与 host_vscreen_see 缩放图坐标不同，勿混用。",
+                    ),
+            )
+            .apply { if (query != null) put("query", args.optString("query")) }
+            .put("tree", JSONObject().put("class", "uiautomator")
+                .put("children", nodes))
     }
 
     fun invoke(context: Context, capability: String, args: JSONObject): JSONObject {

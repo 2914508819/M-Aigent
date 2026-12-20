@@ -93,6 +93,15 @@ object FloatingBar {
     @Volatile private var vscreenFrameKey: String? = null
     @Volatile private var vscreenFrameAt = 0L
     @Volatile private var vscreenFrameFetchedAt = 0L
+    // Sticky forced-island state (3.2.5): one failed daemon
+    // probe (busy encoding a frame, socket hiccup) used to
+    // downgrade the forced vscreen island to an ordinary
+    // status post — subtitle text, content intent, no frame —
+    // so the island the user tapped jumped into the app with
+    // nothing to expand. Keep the last known display state
+    // briefly while the server still reports vscreen work.
+    @Volatile private var lastVscreen: JSONObject? = null
+    @Volatile private var lastVscreenAt = 0L
 
     /** Idempotent; called from HostService.onCreate. */
     @Synchronized
@@ -142,7 +151,11 @@ object FloatingBar {
                 wasForeground = foreground
                 LiveIsland.invalidate()
             }
-            val vscreen = VScreenEngine.displayState(context)
+            val probedVscreen = VScreenEngine.displayState(context)
+            if (probedVscreen != null) {
+                lastVscreen = probedVscreen
+                lastVscreenAt = System.currentTimeMillis()
+            }
             // The bar itself: other apps only, content only.
             val barEligible = Prefs.floatingBarEnabled(context) &&
                 Settings.canDrawOverlays(context) &&
@@ -155,7 +168,7 @@ object FloatingBar {
                 wasRunning = false
                 completedUntil = 0L
                 main.post { hide() }
-                if (!islandWanted && vscreen == null) {
+                if (!islandWanted && probedVscreen == null) {
                     islandWasRunning = false
                     islandRepliedUntil = 0L
                     LiveIsland.cancel(context)
@@ -163,7 +176,7 @@ object FloatingBar {
                 }
             }
             val summary = fetchSummary(context)
-            if (summary == null && vscreen == null) {
+            if (summary == null && probedVscreen == null && lastVscreen == null) {
                 wasRunning = false
                 completedUntil = 0L
                 islandWasRunning = false
@@ -175,6 +188,13 @@ object FloatingBar {
             val total = summary?.first ?: 0
             val content = summary?.second
             val status = summary?.third
+            val vscreen = probedVscreen ?: lastVscreen?.takeIf {
+                System.currentTimeMillis() - lastVscreenAt < 20_000L &&
+                    (status == "虚拟屏" || status == "看屏幕")
+            }
+            if (total == 0 && status != "虚拟屏" && status != "看屏幕") {
+                lastVscreen = null
+            }
             if (vscreen != null) {
                 // Forced island. 提问 outranks; an active screen
                 // look shows the eye; otherwise the phone-clone
@@ -190,7 +210,8 @@ object FloatingBar {
                 val frameAt = vscreen.optLong("frameAt", 0L)
                 val nowMs = System.currentTimeMillis()
                 if (vscreen.optBoolean("frameReady") && frameAt != vscreenFrameAt &&
-                    nowMs - vscreenFrameFetchedAt >= FRAME_REFETCH_MS
+                    (vscreenFrame == null ||
+                        nowMs - vscreenFrameFetchedAt >= FRAME_REFETCH_MS)
                 ) {
                     vscreenFrameFetchedAt = nowMs
                     VScreenEngine.latestFrame(context)?.let { (bitmap, key) ->

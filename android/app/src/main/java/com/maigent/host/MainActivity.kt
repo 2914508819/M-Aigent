@@ -692,9 +692,15 @@ class MainActivity : Activity() {
     private fun fetchCloudVersion(force: Boolean = false) {
         if (cloudFetching) return
         if (Prefs.pullSourceType(this) == "server") return
+        // Cloud older than this APK (3.2.5: APK 3.2.4 vs cloud
+        // 3.2.3) is usually raw-CDN lag right after a push —
+        // recheck in 15s instead of sitting on the stale value
+        // for a minute, and the version card labels it below.
+        val cloudStale = cloudVersion != null &&
+            compareVersions(cloudVersion!!, Components.APP_VERSION) < 0
         if (!force && cloudCheckedAt > 0 &&
             SystemClock.elapsedRealtime() - cloudCheckedAt <
-            (if (cloudFetchFailed) 30_000L else 60_000L)
+            (if (cloudFetchFailed || cloudStale) 15_000L else 60_000L)
         ) return
         cloudFetching = true
         if (::sourceText.isInitialized) refreshHome()
@@ -772,7 +778,10 @@ class MainActivity : Activity() {
             append(
                 when {
                     Prefs.pullSourceType(this@MainActivity) == "server" -> "—（自有服务器源）"
-                    cloudVersion != null -> cloudVersion!!
+                    cloudVersion != null -> cloudVersion!! +
+                        if (compareVersions(cloudVersion!!, Components.APP_VERSION) < 0)
+                            "（较 APK ${Components.APP_VERSION} 旧，云端缓存延迟，稍后自动刷新；拉取构建可直接点）"
+                        else ""
                     cloudFetching -> "获取中…"
                     cloudFetchFailed -> "获取失败"
                     else -> "获取中…"

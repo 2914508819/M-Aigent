@@ -766,7 +766,7 @@ const TOOL_SPECS = [
   {
     tool: 'host_vscreen_type',
     description:
-      '向虚拟屏当前输入框输入文本（自有桥）：ASCII 走按键注入，中文等走剪贴板粘贴（会覆盖用户剪贴板，结果里会注明）。先点中输入框再输入。',
+      '向虚拟屏当前输入框输入文本（自有桥）：ASCII 走按键注入，中文等走剪贴板粘贴（用完恢复用户剪贴板）。先点中输入框再输入。',
     approvalPrompt: '向虚拟屏输入文本',
     inputSchema: {
       type: 'object',

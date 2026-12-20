@@ -18,8 +18,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Base64
+import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -92,6 +95,8 @@ object VScreenDaemon {
     private var dpi = 0
     private var flagsUsed = 0
     private var lastLaunchedPackage = ""
+    @Volatile private var imePolicy = "unset"
+    @Volatile private var lastInputRoute = ""
     @Volatile private var latestFrame: Bitmap? = null
     @Volatile private var frameAt = 0L
 
@@ -235,6 +240,8 @@ object VScreenDaemon {
             .put("dpi", dpi)
             .put("flags", flagsUsed)
             .put("lastLaunchedPackage", lastLaunchedPackage)
+            .put("imePolicy", imePolicy)
+            .put("lastInputRoute", lastInputRoute)
             .put("frameReady", latestFrame != null)
             .put("frameAt", frameAt)
     }
@@ -256,6 +263,7 @@ object VScreenDaemon {
         dpi = 0
         flagsUsed = 0
         lastLaunchedPackage = ""
+        imePolicy = "unset"
         latestFrame?.recycle()
         latestFrame = null
         frameAt = 0
@@ -294,6 +302,7 @@ object VScreenDaemon {
                     height = wantHeight
                     dpi = wantDpi
                     flagsUsed = flags
+                    applyImePolicyLocked()
                     return ok(
                         "虚拟屏已创建：displayId=$displayId ${width}x$height@$dpi（flags=$flags）",
                         statusValue(),
@@ -352,6 +361,129 @@ object VScreenDaemon {
         }
     }
 
+
+    /**
+     * Keep the IME off the virtual display (3.2.4). Without a
+     * display IME policy, tapping the vscreen moved input focus
+     * there and the user's main-screen IME committed its composing
+     * text into the vscreen app (calculator lines polluted with
+     * fragments like 「7+8悬浮窗你」/「0要我切」) while interrupting
+     * typing on the main screen. DISPLAY_IME_POLICY_HIDE (2) via
+     * shell cmd first, then InputMethodManager reflection; the
+     * outcome is reported in status, never assumed.
+     */
+    private fun applyImePolicyLocked() {
+        if (displayId < 0) return
+        val shell = runShell(
+            listOf("cmd", "input_method", "set-display-ime-policy",
+                displayId.toString(), "2"),
+            5_000,
+        )
+        if (shell.exitCode == 0 && !shell.output.contains("Unknown", true) &&
+            !shell.output.contains("Exception", true)
+        ) {
+            imePolicy = "hide(shell)"
+            return
+        }
+        imePolicy = try {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
+            imm.javaClass.getMethod(
+                "setDisplayImePolicy",
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            ).invoke(imm, displayId, 2)
+            "hide(reflection)"
+        } catch (e: Exception) {
+            "failed:${e.javaClass.simpleName}"
+        }
+    }
+
+    /**
+     * Inject an input event straight through InputManager with
+     * the vscreen displayId (3.2.4), instead of spawning the
+     * shell `input` process per tap — fewer moving parts, no
+     * shell focus side effects. Hidden API from a root system
+     * context; any refusal falls back to `input -d` in callers.
+     */
+    private fun injectEvent(event: android.view.InputEvent): Boolean = try {
+        val cls = Class.forName("android.hardware.input.InputManager")
+        val manager = cls.getMethod("getInstance").invoke(null)
+        val ok = cls.getMethod(
+            "injectInputEvent",
+            android.view.InputEvent::class.java,
+            Int::class.javaPrimitiveType,
+        ).invoke(manager, event, 0) as? Boolean // INJECT_INPUT_EVENT_MODE_ASYNC
+        ok == true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun setEventDisplay(event: android.view.InputEvent, id: Int) {
+        try {
+            event.javaClass.getMethod(
+                "setDisplayId", Int::class.javaPrimitiveType,
+            ).invoke(event, id)
+        } catch (_: Exception) { /* shell fallback covers refusal */ }
+    }
+
+    private fun injectTap(x: Int, y: Int): Boolean {
+        val id = synchronized(lock) { displayId }
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN,
+            x.toFloat(), y.toFloat(), 0)
+        val up = MotionEvent.obtain(now, now + 60, MotionEvent.ACTION_UP,
+            x.toFloat(), y.toFloat(), 0)
+        return try {
+            for (event in listOf(down, up)) {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                setEventDisplay(event, id)
+            }
+            injectEvent(down) && injectEvent(up)
+        } finally {
+            down.recycle(); up.recycle()
+        }
+    }
+
+    private fun injectSwipe(x1: Int, y1: Int, x2: Int, y2: Int, ms: Long): Boolean {
+        val id = synchronized(lock) { displayId }
+        val steps = 12
+        val start = SystemClock.uptimeMillis()
+        var okAll = true
+        for (i in 0..steps) {
+            val t = i.toFloat() / steps
+            val action = when (i) {
+                0 -> MotionEvent.ACTION_DOWN
+                steps -> MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val event = MotionEvent.obtain(
+                start, start + (ms * t).toLong(), action,
+                x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 0,
+            )
+            try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                setEventDisplay(event, id)
+                if (!injectEvent(event)) okAll = false
+            } finally {
+                event.recycle()
+            }
+            if (i in 1 until steps) Thread.sleep((ms / steps).coerceAtLeast(1))
+        }
+        return okAll
+    }
+
+    private fun injectKey(code: Int, metaState: Int = 0): Boolean {
+        val id = synchronized(lock) { displayId }
+        val now = SystemClock.uptimeMillis()
+        var okAll = true
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            val event = KeyEvent(now, now, action, code, 0, metaState)
+            event.source = InputDevice.SOURCE_KEYBOARD
+            setEventDisplay(event, id)
+            if (!injectEvent(event)) okAll = false
+        }
+        return okAll
+    }
+
     private fun requireDisplay(): String? = synchronized(lock) {
         if (display == null) "虚拟屏未创建：先 host_vscreen_create。" else null
     }
@@ -379,7 +511,7 @@ object VScreenDaemon {
         val amFailed = am.exitCode != 0 || am.output.contains("Error") ||
             am.output.contains("Exception")
         if (!amFailed) {
-            synchronized(lock) { lastLaunchedPackage = pkg }
+            synchronized(lock) { lastLaunchedPackage = pkg; applyImePolicyLocked() }
             return ok("已在虚拟屏启动 $pkg（displayId=$id）", statusValue())
         }
         // Fallback: system-context startActivity with launch display.
@@ -389,7 +521,7 @@ object VScreenDaemon {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(id)
             context.startActivity(intent, options.toBundle())
-            synchronized(lock) { lastLaunchedPackage = pkg }
+            synchronized(lock) { lastLaunchedPackage = pkg; applyImePolicyLocked() }
             ok("已在虚拟屏启动 $pkg（displayId=$id，am 失败后走 startActivity）", statusValue())
         } catch (e: Exception) {
             fail(
@@ -512,6 +644,11 @@ object VScreenDaemon {
             return fail("INVALID_ARGUMENT", "tap 需要 x+y 坐标（来自最近一次 host_vscreen_see）。")
         val x = args.optInt("x")
         val y = args.optInt("y")
+        if (injectTap(x, y)) {
+            lastInputRoute = "inject"
+            return ok("虚拟屏已点击 ($x,$y)", statusValue())
+        }
+        lastInputRoute = "shell-input"
         return input(listOf("tap", x.toString(), y.toString()), "点击 ($x,$y)")
     }
 
@@ -520,6 +657,12 @@ object VScreenDaemon {
         if (!args.has("x1") || !args.has("y1") || !args.has("x2") || !args.has("y2"))
             return fail("INVALID_ARGUMENT", "swipe 需要 x1/y1/x2/y2。")
         val ms = args.optLong("ms", 300).coerceIn(50, 3_000)
+        if (injectSwipe(args.optInt("x1"), args.optInt("y1"),
+                args.optInt("x2"), args.optInt("y2"), ms)) {
+            lastInputRoute = "inject"
+            return ok("虚拟屏已滑动", statusValue())
+        }
+        lastInputRoute = "shell-input"
         return input(
             listOf(
                 "swipe",
@@ -548,6 +691,13 @@ object VScreenDaemon {
         if (events != null && events.isNotEmpty()) {
             for (event in events) {
                 if (event.action != KeyEvent.ACTION_DOWN) continue
+                // Inject with metaState so shifted symbols land
+                // right; shell keyevent drops shift.
+                if (injectKey(event.keyCode, event.metaState)) {
+                    lastInputRoute = "inject"
+                    continue
+                }
+                lastInputRoute = "shell-input"
                 val result = runShell(
                     listOf("input", "-d", id.toString(), "keyevent", event.keyCode.toString()),
                     10_000,
@@ -564,15 +714,26 @@ object VScreenDaemon {
         return try {
             val clipboard = context.getSystemService(ClipboardManager::class.java)
                 ?: return fail("VSCREEN_INPUT_FAILED", "拿不到剪贴板服务。")
+            // Save and restore the user's clipboard (3.2.4):
+            // leaving our text behind let later pastes/commits
+            // carry fragments into whatever field had focus.
+            val previous = try { clipboard.primaryClip } catch (_: Exception) { null }
             clipboard.setPrimaryClip(ClipData.newPlainText("M-Aigent 虚拟屏", text))
-            val paste = runShell(
-                listOf("input", "-d", id.toString(), "keyevent", KeyEvent.KEYCODE_PASTE.toString()),
-                10_000,
-            )
-            if (paste.exitCode == 0) {
-                ok("虚拟屏已粘贴输入文本（${text.length} 字，剪贴板已被覆盖）", statusValue())
+            val pasted = injectKey(KeyEvent.KEYCODE_PASTE) ||
+                runShell(
+                    listOf("input", "-d", id.toString(), "keyevent",
+                        KeyEvent.KEYCODE_PASTE.toString()),
+                    10_000,
+                ).exitCode == 0
+            Thread.sleep(300)
+            try {
+                if (previous != null) clipboard.setPrimaryClip(previous)
+                else clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+            } catch (_: Exception) { /* restore is best-effort */ }
+            if (pasted) {
+                ok("虚拟屏已粘贴输入文本（${text.length} 字，剪贴板已恢复）", statusValue())
             } else {
-                fail("VSCREEN_INPUT_FAILED", "虚拟屏粘贴失败：${paste.output.take(200)}")
+                fail("VSCREEN_INPUT_FAILED", "虚拟屏粘贴失败")
             }
         } catch (e: Exception) {
             fail("VSCREEN_INPUT_FAILED", "虚拟屏输入失败：${e.javaClass.simpleName}: ${e.message}")
@@ -598,6 +759,11 @@ object VScreenDaemon {
                 "key name 不支持「$name」：back/home/recents/enter/delete/tab/escape/space/menu/search。",
             )
         }
+        if (injectKey(code)) {
+            lastInputRoute = "inject"
+            return ok("虚拟屏已按 $name 键", statusValue())
+        }
+        lastInputRoute = "shell-input"
         return input(listOf("keyevent", code.toString()), "按 $name 键")
     }
 }

@@ -339,14 +339,19 @@ class HostAccessibilityService : AccessibilityService() {
             } catch (_: Exception) {
                 emptyList()
             }
-            candidates.sortedWith(
-                compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
-                    .thenByDescending { it.isActive }
-                    .thenByDescending {
-                        it.type ==
-                            android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
-                    },
-            ).firstNotNullOfOrNull { it.root }
+            // Application window first (3.2.4): focused-first
+            // picked the IME window on the vscreen, so dump
+            // returned the keyboard instead of the app. IME and
+            // system windows are never the dump target.
+            candidates
+                .filter {
+                    it.type ==
+                        android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+                }
+                .sortedWith(
+                    compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
+                        .thenByDescending { it.isActive },
+                ).firstNotNullOfOrNull { it.root }
         } ?: return null
         val cap = maxNodes.coerceIn(1, 2000)
         val rootBounds = Rect()

@@ -1644,7 +1644,7 @@ class MainActivity : Activity() {
         liveIslandTexts.orientation = LinearLayout.VERTICAL
         liveIslandTexts.addView(label("任务进度上岛", 15f, textColor, bold = true))
         liveIslandTexts.addView(label(
-            "后台任务进行中时上超级岛/状态栏显示进度（Android 16 Live Updates），" +
+            "任务进行中时上超级岛显示状态，前台后台都显示；点岛展开。" +
                 "任务结束自动下岛。虚拟屏运行期间强制上岛（分身图标，展开看画面），" +
                 "此开关关不掉",
             12f, secondary,
@@ -1664,7 +1664,7 @@ class MainActivity : Activity() {
                         LiveIsland.cancel(this)
                 }.start()
             }
-            else toast("上岛已开启，切到其他应用时显示任务进度")
+            else toast("上岛已开启，前台后台都显示任务状态")
         }
         liveIslandRow.addView(liveIslandSwitch, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,

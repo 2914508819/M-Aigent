@@ -23,7 +23,7 @@ test('3.1.9: 任务进度上岛走 Android 16 Live Updates 标准通道', async 
   // Forced while the display exists: switch + foreground checks
   // are bypassed only under force, and the state is probed from
   // the daemon host-side, never via Node/model reporting.
-  assert.match(island, /!force && \(!Prefs\.liveIslandEnabled/);
+  assert.match(island, /!force && !Prefs\.liveIslandEnabled/);
   const engine = await read('android/app/src/main/java/com/maigent/host/VScreenEngine.kt');
   assert.match(engine, /fun displayState/);
   assert.match(engine, /fun latestFrame/);
@@ -31,7 +31,6 @@ test('3.1.9: 任务进度上岛走 Android 16 Live Updates 标准通道', async 
   const daemon = await read('android/app/src/main/java/com/maigent/host/VScreenDaemon.kt');
   assert.match(daemon, /optBoolean\("probe", false\) != true/);
   assert.match(island, /setShortCriticalText/);
-  assert.doesNotMatch(island, /miui\.focus|XMSF|RemoteViews/);
   const prefs = await read('android/app/src/main/java/com/maigent/host/Prefs.kt');
   assert.match(prefs, /live_island_enabled", true/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
@@ -50,19 +49,12 @@ test('3.1.9: 任务进度上岛走 Android 16 Live Updates 标准通道', async 
   assert.match(main, /任务进度上岛/);
 });
 
-test('3.2.3: 应用内岛胶囊、展开不结束、降 churn、虚拟屏控件树、工步默认折叠', async () => {
-  const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
-  // In-app replica capsule + tap-expand small window.
-  assert.match(bar, /capsuleWanted/);
-  assert.match(bar, /showCapsule/);
-  assert.match(bar, /frameExpanded = !frameExpanded/);
-  // No window churn / island re-notify per frame.
-  assert.match(bar, /textChanged \|\| frameChanged/);
-  assert.match(bar, /vscreenFrameFetchedAt >= 4_000|nowMs - vscreenFrameFetchedAt >= 4_000/);
+test('3.2.3: 展开不结束、虚拟屏控件树、工步默认折叠', async () => {
   const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
   // Forced vscreen island: tap-expand must not foreground the app.
   assert.match(island, /if \(!force\) setContentIntent\(open\)/);
   assert.match(island, /fun invalidate\(\)/);
+  const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   assert.match(bar, /LiveIsland\.invalidate\(\)/);
   const daemon = await read('android/app/src/main/java/com/maigent/host/VScreenDaemon.kt');
   assert.match(daemon, /lastFrameCopyAt < 350/);
@@ -78,4 +70,42 @@ test('3.2.3: 应用内岛胶囊、展开不结束、降 churn、虚拟屏控件�
   assert.match(caps, /host\.vscreen\.dump/);
   const chat = await read('apps/web/src/pages/Chat.tsx');
   assert.doesNotMatch(chat, /useState\(live\)/);
+});
+
+test('3.2.4: 岛前台显示不靠悬浮条、悬浮条不显示虚拟屏、屏闪 churn 掐掉', async () => {
+  const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
+  // No in-app capsule replica, no vscreen frame in the bar, no
+  // infinite breathing animation redrawing the overlay surface.
+  assert.doesNotMatch(bar, /capsuleWanted|showCapsule|frameExpanded|ObjectAnimator|ImageView/);
+  // Bar: other apps only. Island: foreground included.
+  assert.match(bar, /!foreground/);
+  assert.doesNotMatch(bar, /islandWanted =[^;]*!foreground/);
+  // Frame re-notify capped at 8s, only on frame change.
+  assert.match(bar, /FRAME_REFETCH_MS = 8_000L/);
+  assert.match(bar, /frameAt != vscreenFrameAt/);
+  const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
+  // Foreground never suppresses the island in our code.
+  assert.doesNotMatch(island, /TaskNotification\.inForeground/);
+  // Xiaomi focus protocol rides the same notification; updates
+  // never auto-expand over the user.
+  assert.match(island, /miui\.focus\.param/);
+  assert.match(island, /miui\.focus\.pics/);
+  assert.match(island, /"enableFloat", false/);
+  assert.match(island, /"islandFirstFloat", false/);
+  // Tap expands to the vscreen frame (BigPicture), status only.
+  assert.match(island, /BigPictureStyle/);
+});
+
+test('3.2.4: 虚拟屏禁 IME 防组字污染、注入优先、剪贴板恢复、dump 取应用窗口', async () => {
+  const daemon = await read('android/app/src/main/java/com/maigent/host/VScreenDaemon.kt');
+  assert.match(daemon, /set-display-ime-policy/);
+  assert.match(daemon, /setDisplayImePolicy/);
+  assert.match(daemon, /applyImePolicyLocked\(\)/);
+  assert.match(daemon, /injectInputEvent/);
+  assert.match(daemon, /剪贴板已恢复/);
+  const a11y = await read(
+    'android/app/src/main/java/com/maigent/host/HostAccessibilityService.kt',
+  );
+  assert.match(a11y, /TYPE_APPLICATION/);
+  assert.doesNotMatch(a11y, /compareByDescending<android\.view\.accessibility\.AccessibilityWindowInfo> \{ it\.isFocused \}\s*\.thenByDescending \{ it\.isActive \}\s*\.thenByDescending/);
 });

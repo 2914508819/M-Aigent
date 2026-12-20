@@ -1,7 +1,5 @@
 package com.maigent.host
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -16,7 +14,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
@@ -28,40 +25,43 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * 后台任务悬浮条 (3.1.4, 目标清单第 4 条, first version).
+ * 后台任务悬浮条 (3.1.4) + 任务状态上岛的轮询宿主.
  *
- * A small edge capsule shown over other apps while background work
- * runs. Data source: this host polls the local Node
- * service's lightweight GET /api/background-tasks every 2s — but
- * only while the bar could actually show (switch on, overlay
- * permission granted, service desired, app backgrounded), so an
- * idle/foreground app pays nothing. Polling beat a bridge push:
- * the bridge is request/response from Node and has no host-side
- * subscription channel, while the summary endpoint is a trivial
- * in-memory projection; a failed poll (Node down/restarting) just
- * hides the bar instead of leaving a stale capsule up.
+ * The floating bar is ONE surface with ONE payload: background
+ * task CONTENT (running tool + target, else reply tail, else
+ * the task itself) over OTHER apps, hidden in our own
+ * foreground. It never shows the virtual screen and never
+ * mirrors the island (user, 2026-12-21: "我要的是灵动岛可以在
+ * 前台显示，你给我搞成悬浮条；悬浮条显示虚拟屏干啥"). The
+ * 3.2.3 in-app overlay capsule replica is deleted — foreground
+ * status belongs on the real island (LiveIsland), which this
+ * poll now updates foreground or background.
  *
- * Show/hide contract:
- * - switch off or no SYSTEM_ALERT_WINDOW grant: never shows;
- * - app in foreground (TaskNotification.inForeground, the same
- *   resumed-activity count the task notifications use): hidden;
- * - backgrounded with running tasks: shows actual CONTENT from
- *   the server (running tool + target, else reply tail, else the
- *   task itself) — never a count/status (3.1.9; status words
- *   belong on the island);
- * - the poll that first sees zero after running flashes
- *   ✓ + last content for ~3s and lands the island on 已回复
- *   briefly, then both hide. The 3.1.0/3.0.4 system notifications are
- *   untouched; this is a quiet visual, no sound/vibration.
+ * Data source: poll the local Node service's lightweight
+ * GET /api/background-tasks every 2s, plus probe the vscreen
+ * daemon directly (host ground truth for the forced island,
+ * never Node/model reporting). A failed poll hides the bar
+ * instead of leaving a stale capsule up.
+ *
+ * Flicker discipline (3.2.4): while the virtual screen ran,
+ * M-Aigent itself flashed the main screen and interrupted
+ * typing — the churn was ours, not the display's: an overlay
+ * window updated every poll, a frame bitmap swapped into it,
+ * an infinite breathing animation redrawing the overlay
+ * surface, and island re-notifies with a fresh BigPicture
+ * every 4s. All removed or capped: no overlay in foreground,
+ * no animator, window layout only on text change, island
+ * frame re-notify at most every 8s and only when the frame
+ * actually changed, island updates never auto-expand.
  *
  * Dragging moves the capsule (position persisted); a tap brings
  * MainActivity forward. All window operations run on the main
- * thread and are exception-guarded: a revoked permission or a
- * dying service removes the window cleanly, never a zombie.
+ * thread and are exception-guarded.
  */
 object FloatingBar {
     private const val POLL_SECONDS = 2L
     private const val COMPLETED_FLASH_MS = 3_000L
+    private const val FRAME_REFETCH_MS = 8_000L
 
     private val main = Handler(Looper.getMainLooper())
     private var scheduler: ScheduledExecutorService? = null
@@ -72,34 +72,27 @@ object FloatingBar {
     private var root: LinearLayout? = null
     private var dot: TextView? = null
     private var text: TextView? = null
-    private var frameView: ImageView? = null
-    // In-app island capsule (3.2.3): HyperOS never shows the
-    // promoted island inside our own app, so the same status is
-    // mirrored as an overlay capsule while foregrounded; tapping
-    // it toggles the virtual-screen small window under it.
-    private var capsuleMode = false
-    private var frameExpanded = false
-    private var shownFrameKey: String? = null
-    @Volatile private var wasForeground = false
-    @Volatile private var vscreenFrameFetchedAt = 0L
     private var params: WindowManager.LayoutParams? = null
-    private var breathing: ObjectAnimator? = null
     private var shownText: String? = null
+    private var shownCompleted = false
+    @Volatile private var wasForeground = false
 
     // Poll-thread state.
     @Volatile private var wasRunning = false
     @Volatile private var completedUntil = 0L
     @Volatile private var lastContent: String? = null
-    // Island 已回复 landing: separate from the capsule flash so it
+    // Island 已回复 landing, separate from the bar flash so it
     // works even when the floating bar itself is switched off.
     @Volatile private var islandWasRunning = false
     @Volatile private var islandRepliedUntil = 0L
-    // Expanded-island small window (3.2.2): cached virtual-screen
-    // frame, refetched only when the daemon's frame timestamp
-    // moves, so a static screen costs no re-encode per poll.
+    // Expanded-island small window: cached virtual-screen frame,
+    // refetched only when the daemon's frame timestamp moves and
+    // at most every FRAME_REFETCH_MS, so a live screen does not
+    // re-notify the island (flash) every poll.
     @Volatile private var vscreenFrame: Bitmap? = null
     @Volatile private var vscreenFrameKey: String? = null
     @Volatile private var vscreenFrameAt = 0L
+    @Volatile private var vscreenFrameFetchedAt = 0L
 
     /** Idempotent; called from HostService.onCreate. */
     @Synchronized
@@ -136,47 +129,33 @@ object FloatingBar {
     private fun tick() {
         val context = appContext ?: return
         try {
-            // Virtual-screen visibility (3.2.2) is probed straight
-            // from the daemon every tick, before any switch or
-            // foreground check: while the display exists the
-            // island is forced, so neither the 上岛 switch, nor
-            // being inside the app, nor Node being down can hide
-            // the AI's second screen from the user.
+            // Virtual-screen visibility is probed straight from
+            // the daemon every tick, before any switch check:
+            // while the display exists the island is forced, so
+            // neither the 上岛 switch nor Node being down can
+            // hide the AI's second screen from the user.
             val foreground = TaskNotification.inForeground
             if (foreground != wasForeground) {
                 // HyperOS drops the promoted island across
-                // foreground transitions; force a re-post on the
-                // next update instead of deduping a dead island.
+                // foreground transitions; force one re-post
+                // instead of deduping a dead island.
                 wasForeground = foreground
                 LiveIsland.invalidate()
             }
             val vscreen = VScreenEngine.displayState(context)
-            val eligible = Prefs.floatingBarEnabled(context) &&
+            // The bar itself: other apps only, content only.
+            val barEligible = Prefs.floatingBarEnabled(context) &&
                 Settings.canDrawOverlays(context) &&
                 Prefs.serviceDesired(context) &&
                 !foreground
-            // 任务进度上岛 (3.1.8) rides this same poll but needs
-            // no overlay grant; either consumer keeps the poll alive.
+            // The island: foreground AND background (3.2.4).
             val islandWanted = Prefs.liveIslandEnabled(context) &&
-                Prefs.serviceDesired(context) &&
-                !foreground
-            // In-app island replica (3.2.3): the system island
-            // cannot show inside our own app, so while
-            // foregrounded the status rides the overlay capsule.
-            // A live virtual screen forces it like the island.
-            val capsuleWanted = foreground &&
-                Settings.canDrawOverlays(context) &&
-                Prefs.serviceDesired(context) &&
-                (vscreen != null || Prefs.liveIslandEnabled(context))
-            if (!eligible) {
-                // Foreground / switch off / permission revoked /
-                // service stopped: forget the running state, so
-                // returning to background starts clean (no phantom
-                // 任务完成 flash). The capsule may still show.
+                Prefs.serviceDesired(context)
+            if (!barEligible) {
                 wasRunning = false
                 completedUntil = 0L
-                if (!capsuleWanted) main.post { hide() }
-                if (!islandWanted && vscreen == null && !capsuleWanted) {
+                main.post { hide() }
+                if (!islandWanted && vscreen == null) {
                     islandWasRunning = false
                     islandRepliedUntil = 0L
                     LiveIsland.cancel(context)
@@ -185,8 +164,6 @@ object FloatingBar {
             }
             val summary = fetchSummary(context)
             if (summary == null && vscreen == null) {
-                // Node unreachable and no virtual screen: hide
-                // quietly, retry next poll.
                 wasRunning = false
                 completedUntil = 0L
                 islandWasRunning = false
@@ -199,12 +176,10 @@ object FloatingBar {
             val content = summary?.second
             val status = summary?.third
             if (vscreen != null) {
-                // Forced island. 提问 still outranks (the user is
-                // being asked something); an active screen look
-                // shows the eye; otherwise the phone-clone glyph
-                // for as long as the display exists — including
-                // between tool calls and after the task ends,
-                // until host_vscreen_close / idle exit.
+                // Forced island. 提问 outranks; an active screen
+                // look shows the eye; otherwise the phone-clone
+                // glyph until close / idle exit. Tap expands to
+                // the frame; nothing here touches the bar.
                 islandWasRunning = false
                 islandRepliedUntil = 0L
                 val islandStatus = when (status) {
@@ -213,12 +188,9 @@ object FloatingBar {
                     else -> "虚拟屏"
                 }
                 val frameAt = vscreen.optLong("frameAt", 0L)
-                // At most one frame fetch / island re-notify per
-                // 4s (3.2.3): per-frame BigPicture updates over
-                // other apps flashed and could interrupt typing.
                 val nowMs = System.currentTimeMillis()
                 if (vscreen.optBoolean("frameReady") && frameAt != vscreenFrameAt &&
-                    nowMs - vscreenFrameFetchedAt >= 4_000
+                    nowMs - vscreenFrameFetchedAt >= FRAME_REFETCH_MS
                 ) {
                     vscreenFrameFetchedAt = nowMs
                     VScreenEngine.latestFrame(context)?.let { (bitmap, key) ->
@@ -235,46 +207,27 @@ object FloatingBar {
                     frame = vscreenFrame, frameKey = vscreenFrameKey,
                     detail = detail,
                 )
-                if (capsuleWanted) {
-                    val glyph = if (islandStatus == "看屏幕") "◉" else "▣"
-                    val label = "$glyph $islandStatus · " +
-                        pkg.ifEmpty { "展开看画面" }
-                    val frame = vscreenFrame
-                    val key = vscreenFrameKey
-                    main.post { showCapsule(label, frame, key) }
-                }
             } else {
                 vscreenFrame = null
                 vscreenFrameKey = null
                 vscreenFrameAt = 0L
-                // Island: status word only. Work draining to zero
-                // lands on 已回复 for a few seconds, then down.
+                vscreenFrameFetchedAt = 0L
+                // Island: status word only, foreground included.
+                // Work draining to zero lands on 已回复 briefly.
                 if (total > 0) {
                     islandWasRunning = true
                     islandRepliedUntil = 0L
                     LiveIsland.update(context, status ?: "工作中")
-                    if (capsuleWanted) {
-                        val word = status ?: "工作中"
-                        val glyph = when (word) {
-                            "看屏幕" -> "◉"
-                            "提问" -> "✎"
-                            else -> "●"
-                        }
-                        main.post { showCapsule("$glyph $word", null, null) }
-                    }
                 } else if (islandWasRunning) {
                     islandWasRunning = false
                     islandRepliedUntil =
                         System.currentTimeMillis() + COMPLETED_FLASH_MS + 2_000L
                     LiveIsland.update(context, "已回复", ongoing = false)
-                    if (capsuleWanted)
-                        main.post { showCapsule("✓ 已回复", null, null) }
                 } else if (System.currentTimeMillis() >= islandRepliedUntil) {
                     LiveIsland.cancel(context)
-                    if (capsuleWanted) main.post { hide() }
                 }
             }
-            if (!eligible) return
+            if (!barEligible) return
             when {
                 total > 0 && content != null -> {
                     wasRunning = true
@@ -323,102 +276,44 @@ object FloatingBar {
     private fun dp(context: Context, v: Int) =
         (v * context.resources.displayMetrics.density).toInt()
 
-    /** In-app island capsule; tap toggles the vscreen small window. */
-    private fun showCapsule(label: String, frame: Bitmap?, frameKey: String?) {
-        capsuleMode = true
-        show(label, completed = false, allowForeground = true, frame = frame, frameKey = frameKey)
-    }
-
-    private fun show(
-        label: String,
-        completed: Boolean,
-        allowForeground: Boolean = false,
-        frame: Bitmap? = null,
-        frameKey: String? = null,
-    ) {
+    private fun show(label: String, completed: Boolean) {
         val context = appContext ?: return
         // Re-check on the main thread: permission may have been
         // revoked (or the app foregrounded) since the poll ran.
-        // The in-app capsule is the one foreground exception; it
-        // follows the island switch / forced vscreen, not the
-        // floating-bar switch.
+        // The bar never shows in our own foreground — that
+        // surface is the island's (3.2.4).
         if (!Settings.canDrawOverlays(context) ||
-            (!allowForeground &&
-                (!Prefs.floatingBarEnabled(context) || TaskNotification.inForeground))
+            !Prefs.floatingBarEnabled(context) ||
+            TaskNotification.inForeground
         ) {
             hide()
             return
         }
-        if (!allowForeground) {
-            capsuleMode = false
-            frameExpanded = false
-        }
+        // Nothing changed: touch no window at all (3.2.4 flicker).
+        if (root?.parent != null && shownText == label &&
+            shownCompleted == completed
+        ) return
         try {
             if (root == null) buildWindow(context)
             val view = root ?: return
-            val textChanged = shownText != label
-            if (textChanged) {
-                text?.text = label
-                shownText = label
-            }
-            // Small window under the capsule, only when expanded
-            // by tap and a frame exists.
-            val showFrame = capsuleMode && frameExpanded && frame != null
-            var frameChanged = false
-            frameView?.let { image ->
-                if (showFrame) {
-                    if (shownFrameKey != frameKey) {
-                        image.setImageBitmap(frame)
-                        shownFrameKey = frameKey
-                        frameChanged = true
-                    }
-                    if (image.visibility != View.VISIBLE) {
-                        image.visibility = View.VISIBLE
-                        frameChanged = true
-                    }
-                } else if (image.visibility != View.GONE) {
-                    image.visibility = View.GONE
-                    shownFrameKey = null
-                    frameChanged = true
-                }
-            }
+            text?.text = label
+            shownText = label
+            shownCompleted = completed
             dot?.setTextColor(
                 if (completed) Color.parseColor("#3d9970")
                 else Color.parseColor("#a18ae8"),
             )
-            if (completed) {
-                breathing?.cancel()
-                dot?.alpha = 1f
-            } else if (breathing?.isRunning != true) {
-                breathing = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0.3f).apply {
-                    duration = 700
-                    repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
-                    start()
-                }
-            }
             val wm = windowManager ?: return
             val layout = params ?: return
-            // No window churn when nothing changed (3.2.3):
-            // updateViewLayout every 2s over other apps could
-            // flash the main screen and interrupt typing.
             if (view.parent == null) wm.addView(view, layout)
-            else if (textChanged || frameChanged) wm.updateViewLayout(view, layout)
+            else wm.updateViewLayout(view, layout)
         } catch (_: Throwable) {
-            // addView can throw when the grant was just revoked;
-            // drop all window state so the next poll rebuilds clean.
             dropWindow()
         }
     }
 
     private fun hide() {
-        breathing?.cancel()
-        breathing = null
         shownText = null
-        capsuleMode = false
-        frameExpanded = false
-        shownFrameKey = null
-        frameView?.visibility = View.GONE
         val view = root ?: return
         try {
             if (view.parent != null) windowManager?.removeView(view)
@@ -432,7 +327,6 @@ object FloatingBar {
         root = null
         dot = null
         text = null
-        frameView = null
         params = null
         windowManager = null
     }
@@ -443,8 +337,6 @@ object FloatingBar {
         val metrics = context.resources.displayMetrics
         val savedX = Prefs.floatingBarX(context)
         val savedY = Prefs.floatingBarY(context)
-        // Default spot: right edge, a bit below the top — out of the
-        // way of most app content, easy to spot.
         val startX = if (savedX >= 0) savedX else metrics.widthPixels - dp(context, 210)
         val startY = if (savedY >= 0) savedY else dp(context, 120)
         params = WindowManager.LayoutParams(
@@ -473,21 +365,9 @@ object FloatingBar {
             maxWidth = dp(context, 280)
             setPadding(dp(context, 6), 0, 0, 0)
         }
-        val row = LinearLayout(context).apply {
+        val capsule = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(dotView)
-            addView(textView)
-        }
-        val image = ImageView(context).apply {
-            visibility = View.GONE
-            adjustViewBounds = true
-            maxWidth = dp(context, 240)
-            maxHeight = dp(context, 427)
-            setPadding(0, dp(context, 8), 0, 0)
-        }
-        val capsule = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = dp(context, 24).toFloat()
                 setColor(Color.argb(235, 32, 33, 39))
@@ -495,12 +375,11 @@ object FloatingBar {
             }
             setPadding(dp(context, 12), dp(context, 8), dp(context, 14), dp(context, 8))
             elevation = dp(context, 6).toFloat()
-            addView(row)
-            addView(image)
+            addView(dotView)
+            addView(textView)
         }
         dot = dotView
         text = textView
-        frameView = image
         root = capsule
         installTouch(context, capsule)
     }
@@ -545,30 +424,6 @@ object FloatingBar {
                 MotionEvent.ACTION_UP -> {
                     if (dragged) {
                         Prefs.setFloatingBarPosition(context, layout.x, layout.y)
-                    } else if (capsuleMode) {
-                        // In-app island: tap expands/collapses the
-                        // virtual-screen small window (next poll
-                        // render applies it within 2s; force a
-                        // relayout now via the frame view toggle).
-                        frameExpanded = !frameExpanded
-                        val image = frameView
-                        if (image != null) {
-                            image.visibility =
-                                if (frameExpanded && shownFrameKey != null ||
-                                    frameExpanded && vscreenFrame != null
-                                ) {
-                                    if (shownFrameKey == null) {
-                                        image.setImageBitmap(vscreenFrame)
-                                        shownFrameKey = vscreenFrameKey
-                                    }
-                                    View.VISIBLE
-                                } else View.GONE
-                            try {
-                                if (view.parent != null)
-                                    windowManager?.updateViewLayout(view, layout)
-                            } catch (_: Throwable) {
-                            }
-                        }
                     } else {
                         openApp(context)
                     }
@@ -581,9 +436,6 @@ object FloatingBar {
     }
 
     private fun openApp(context: Context) {
-        // Hide first so the capsule never sits over our own UI while
-        // the activity comes forward; the next poll also hides it
-        // via inForeground, this just avoids the flicker.
         hide()
         try {
             context.startActivity(

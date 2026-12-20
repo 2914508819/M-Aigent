@@ -10,8 +10,10 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import org.json.JSONObject
 
 /**
  * 任务状态上岛 (3.1.8 Live Updates 通道, 3.1.9 状态样式).
@@ -24,14 +26,29 @@ import android.os.Bundle
  * as title and as the status-bar/island chip text, one short
  * status line under it. Transport stays the Android 16 Live
  * Updates promoted-ongoing standard channel HyperOS maps onto
- * 超级岛 — no vendor-private protocol, no whitelist bypass;
- * systems without promotion show a quiet ongoing notification.
+ * 超级岛; systems without promotion show a quiet ongoing
+ * notification. (3.2.4 adds the focus protocol, see below.)
  *
- * Fed by FloatingBar's /api/background-tasks poll (2s); shown only
- * while backgrounded. 已回复 is posted briefly by the poll when
- * work drains to zero, then cancelled. Compiled against API 34,
- * so API 36 surface goes through reflection / the documented
- * extra key.
+ * Fed by FloatingBar's /api/background-tasks poll (2s). 已回复 is
+ * posted briefly by the poll when work drains to zero, then
+ * cancelled. Compiled against API 34, so API 36 surface goes
+ * through reflection / the documented extra key.
+ *
+ * 3.2.4 — the island must show in the FOREGROUND too (user:
+ * "我要的是灵动岛可以在前台显示，你给我搞成悬浮条"). The 3.2.3
+ * in-app overlay capsule replica is deleted; the floating bar
+ * never shows the virtual screen. Instead the notification now
+ * also carries Xiaomi's focus-notification protocol
+ * (miui.focus.param param_v2 + miui.focus.pics, the documented
+ * local-creation shape) alongside Live Updates, and nothing in
+ * our code suppresses it while foregrounded — HyperOS renders
+ * the real 超级岛, tap expands it, and the expanded state drops
+ * down to the virtual-screen frame (BigPicture). Updates never
+ * auto-expand (enableFloat/islandFirstFloat false): a re-post
+ * must not flash over the user or interrupt typing. Honest
+ * limit: focus-notification rendering is gated by HyperOS
+ * permission/whitelist on some builds; without it the same
+ * notification still rides Live Updates as before.
  *
  * 3.2.2 — virtual-screen visibility is a security surface, not a
  * preference (user: an upstream model injected through a relay
@@ -50,6 +67,7 @@ object LiveIsland {
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
     @Volatile private var shownSignature: String? = null
+    @Volatile private var sequence = 0L
 
     private fun iconFor(status: String): Int = when (status) {
         "看屏幕" -> R.drawable.ic_island_eye
@@ -73,6 +91,57 @@ object LiveIsland {
         else -> "正在干活，点开看内容"
     }
 
+    /**
+     * Xiaomi focus-notification / 超级岛 payload (param_v2), the
+     * documented local-creation shape: summary island = status
+     * glyph + status word, expanded = baseInfo title/content.
+     * islandFirstFloat/enableFloat stay false so posting or
+     * updating never auto-expands over the user (3.2.4 flicker).
+     */
+    private fun focusParam(status: String, text: String): String {
+        val picInfo = JSONObject().put("type", 1).put("pic", "miui.focus.pic_status")
+        val island = JSONObject()
+            .put("islandProperty", 1)
+            .put("highlightColor", "#A18AE8")
+            .put(
+                "bigIslandArea",
+                JSONObject()
+                    .put(
+                        "imageTextInfoLeft",
+                        JSONObject().put("type", 1).put("picInfo", picInfo)
+                            .put(
+                                "textInfo",
+                                JSONObject().put("title", status)
+                                    .put("content", text)
+                                    .put("useHighLight", false),
+                            ),
+                    )
+                    .put("picInfo", picInfo),
+            )
+            .put("smallIslandArea", JSONObject().put("picInfo", picInfo))
+        return JSONObject().put(
+            "param_v2",
+            JSONObject()
+                .put("protocol", 1)
+                .put("business", "agent_task")
+                .put("enableFloat", false)
+                .put("islandFirstFloat", false)
+                .put("updatable", true)
+                .put("orderId", "maigent-island")
+                .put("sequence", ++sequence)
+                .put("ticker", status)
+                .put("tickerPic", "miui.focus.pic_status")
+                .put("aodTitle", status)
+                .put("aodPic", "miui.focus.pic_status")
+                .put("param_island", island)
+                .put(
+                    "baseInfo",
+                    JSONObject().put("type", 2).put("title", status)
+                        .put("content", text),
+                ),
+        ).toString()
+    }
+
     /** Whether the system will promote us; null below API 36. */
     fun promotionAllowed(context: Context): Boolean? {
         if (Build.VERSION.SDK_INT < 36) return null
@@ -90,9 +159,10 @@ object LiveIsland {
      * 已回复 landing state (not promoted, auto-cancels on tap).
      * Null status cancels.
      *
-     * [force] (virtual display alive): the 上岛 switch and the
-     * foreground suppression do not apply — the user must always
-     * see that the AI has a second screen. [frame] is the latest
+     * [force] (virtual display alive): the 上岛 switch does not
+     * apply — the user must always see that the AI has a second
+     * screen. Foreground never suppresses the island (3.2.4).
+     * [frame] is the latest
      * virtual-screen frame; expanding the island shows it as a
      * small window. [frameKey] changes when the frame does, so an
      * unchanged frame does not re-notify every poll. [detail]
@@ -108,8 +178,7 @@ object LiveIsland {
         detail: String? = null,
     ) {
         if (status.isNullOrEmpty() ||
-            (!force && (!Prefs.liveIslandEnabled(context) ||
-                TaskNotification.inForeground))
+            (!force && !Prefs.liveIslandEnabled(context))
         ) {
             cancel(context)
             return
@@ -128,7 +197,7 @@ object LiveIsland {
                         CHANNEL_ID,
                         "任务状态上岛",
                         NotificationManager.IMPORTANCE_DEFAULT,
-                    ).apply { description = "后台任务状态在超级岛/状态栏显示" },
+                    ).apply { description = "任务状态在超级岛/状态栏显示，前台后台都显示" },
                 )
             }
             val open = PendingIntent.getActivity(
@@ -163,7 +232,7 @@ object LiveIsland {
                 // the app; HyperOS then dropped the promoted island
                 // and the unchanged signature meant it never
                 // re-posted — "点击展开，岛直接结束". Expanding
-                // must only expand; the in-app capsule covers entry.
+                // must only expand, dropping to the vscreen frame.
                 .apply { if (!force) setContentIntent(open) }
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)
@@ -195,7 +264,33 @@ object LiveIsland {
                         .invoke(builder, true)
                 } catch (_: Exception) { /* 36.0: extra key is the request */ }
             }
-            manager.notify(NOTIFICATION_ID, builder.build())
+            // Xiaomi 超级岛 local-creation protocol (3.2.4): the
+            // focus param + status glyph ride the same
+            // notification as Live Updates, so HyperOS can render
+            // the real island in the foreground too; tap expands,
+            // expanded drops to the BigPicture vscreen frame.
+            try {
+                val pics = Bundle().apply {
+                    putParcelable(
+                        "miui.focus.pic_status",
+                        Icon.createWithResource(context, iconFor(status)),
+                    )
+                    if (frame != null) putParcelable(
+                        "miui.focus.pic_vscreen",
+                        Icon.createWithBitmap(frame),
+                    )
+                }
+                builder.addExtras(Bundle().apply {
+                    putBundle("miui.focus.pics", pics)
+                })
+                val notification = builder.build()
+                notification.extras.putString(
+                    "miui.focus.param", focusParam(status, text),
+                )
+                manager.notify(NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+                manager.notify(NOTIFICATION_ID, builder.build())
+            }
             shownSignature = signature
         } catch (_: Exception) {
             // Never break the poll loop over an island update.

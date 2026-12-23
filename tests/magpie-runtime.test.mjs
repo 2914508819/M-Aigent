@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,7 @@ import {
   injectMagpieUiTweaks,
   isEmbeddedBlockedWrite,
 } from '../apps/server/magpie-runtime.mjs';
+import { HEADER_PRESETS_JS } from '../apps/server/header-presets.mjs';
 
 const fixtureScript = `#!/usr/bin/env node
 import http from 'node:http';
@@ -291,4 +292,14 @@ test('gatewayRequest abort destroys the Magpie connection (true cancel)', async 
   const usage = await runtime.gatewayRequest('/v1/magpie/usage?period=7d&tz=UTC');
   assert.ok(usage.calls >= 1, `gateway saw disconnect, calls=${usage.calls}`);
   assert.deepEqual(await runtime.gatewayRequest('/v1/models'), { object: 'list', data: [] });
+});
+
+test('3.2.8: 请求头预设内嵌副本与 vendor 原文件一致，含大牌子 Agent', async () => {
+  const vendor = await readFile(
+    new URL('../vendor/magpie/internal/gui/assets/headerpresets.js', import.meta.url),
+    'utf8',
+  ).catch(() => null);
+  if (vendor !== null) assert.equal(HEADER_PRESETS_JS, vendor);
+  for (const name of ['Claude Code', 'Cursor', 'Windsurf', 'Continue', 'Aider', 'Kiro', 'Zed'])
+    assert.match(HEADER_PRESETS_JS, new RegExp(`name: "${name}"`));
 });

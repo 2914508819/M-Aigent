@@ -7,6 +7,8 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import os from 'node:os';
 import { AppError } from './errors.mjs';
+import { CLIENT_USER_AGENT } from '../core/version.mjs';
+import { HEADER_PRESETS_JS } from './header-presets.mjs';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
@@ -1011,15 +1013,20 @@ export class EmbeddedMagpieRuntime {
     await this.ensureRunning();
     if (request.signal?.aborted) throw stopped();
     const run = this.#running();
+    // Identify as M-Aigent: magpie passes a client's User-Agent upstream
+    // for providers that allow it, and a provider's own custom headers
+    // (e.g. a header preset) still win there. Without this the gateway
+    // path carried no UA at all and relays read M-Aigent as a script.
+    const identified = { ...request, headers: { 'User-Agent': CLIENT_USER_AGENT } };
     try {
-      return await this.#requestRaw(run, run.gatewayPort, path, request);
+      return await this.#requestRaw(run, run.gatewayPort, path, identified);
     } catch (error) {
       // A user stop destroys the gateway connection (real cancel);
       // never "recover" by replaying the request on a fresh run.
       if (request.signal?.aborted) throw stopped();
       if (error?.code !== 'MAGPIE_UNAVAILABLE' || !(await this.#recover(run))) throw error;
       const fresh = this.#running();
-      return this.#requestRaw(fresh, fresh.gatewayPort, path, request);
+      return this.#requestRaw(fresh, fresh.gatewayPort, path, identified);
     }
   }
 
@@ -1042,6 +1049,17 @@ export class EmbeddedMagpieRuntime {
       response.end(
         JSON.stringify({ error: EMBEDDED_UPDATE_MESSAGE, code: 'MAGPIE_EMBEDDED_UPDATE_DISABLED' }),
       );
+      return;
+    }
+    // Serve M-Aigent's header-preset list instead of the Magpie
+    // component's embedded copy (see header-presets.mjs).
+    if (request.method === 'GET' && upstreamPath.split('?')[0].endsWith('/headerpresets.js')) {
+      request.resume?.();
+      response.writeHead(200, {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      response.end(HEADER_PRESETS_JS);
       return;
     }
     await this.ensureRunning();

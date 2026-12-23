@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { AppError } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
+import { CLIENT_USER_AGENT } from '../core/version.mjs';
 
 // Direct inference: Magpie manages providers/catalog/usage, but chat goes
 // straight to the provider. The gateway translation path is slow and, for
@@ -411,6 +412,8 @@ function directRequest(
     if (name.toLowerCase() === 'authorization' || name.toLowerCase() === 'content-type')
       delete headers[name];
   }
+  if (!Object.keys(headers).some((name) => name.toLowerCase() === 'user-agent'))
+    headers['User-Agent'] = CLIENT_USER_AGENT;
   headers.Authorization = `Bearer ${entry.key}`;
   const withTools = Array.isArray(tools) && tools.length > 0;
   const payload = useResponses

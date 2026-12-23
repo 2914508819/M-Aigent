@@ -18,3 +18,11 @@ function readVersion() {
 }
 
 export const APP_VERSION = readVersion();
+
+/**
+ * Default client identity on upstream model requests. Without it Node
+ * fetch sends a bare `node` User-Agent (direct path) or none at all
+ * (Magpie gateway path), and relays classify M-Aigent as a script.
+ * A provider's own custom headers still override it.
+ */
+export const CLIENT_USER_AGENT = `M-Aigent/${APP_VERSION}`;

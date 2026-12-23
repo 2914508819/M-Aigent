@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtemp, mkdir, rm, writeFile, readFile, stat } from 'node:fs/promises';
 import {
+  directChat,
   directChatStream,
   DirectProviderStore,
   usageOf,
@@ -244,4 +245,24 @@ test('usage 缓存字段解析：responses/chat 两种形状与无缓存', () =>
   // No cache data reported -> null, UI must not invent a hit rate.
   assert.equal(usageOf({ input_tokens: 3, output_tokens: 2, total_tokens: 5 }).cachedTokens, null);
   assert.equal(usageOf(null), null);
+});
+
+test('3.2.8: 直连默认带 M-Aigent 标识头，自定义 User-Agent 覆盖', async (t) => {
+  const seen = [];
+  const base = await upstream(t, (req, res) => {
+    seen.push(req.headers['user-agent']);
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ model: 'm1', output_text: '好' }));
+    });
+  });
+  await directChat(entry(base), 'm1', messages);
+  await directChat(
+    { ...entry(base), headers: { 'user-agent': 'claude-cli/2.1.332 (external, cli)' } },
+    'm1',
+    messages,
+  );
+  assert.equal(seen[0], 'M-Aigent/3.2.8');
+  assert.equal(seen[1], 'claude-cli/2.1.332 (external, cli)');
 });

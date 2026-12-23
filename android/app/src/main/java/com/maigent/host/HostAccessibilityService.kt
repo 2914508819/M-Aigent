@@ -314,14 +314,26 @@ class HostAccessibilityService : AccessibilityService() {
      *   (plus their useful ancestors as context), for targeted lookup
      *   instead of re-pulling the whole tree.
      */
+    /** Dump outcome; Err distinguishes *why* there is no tree. */
+    sealed class Dump {
+        data class Ok(val json: JSONObject) : Dump()
+        data class Err(val code: String, val message: String) : Dump()
+    }
+
     /**
      * Node tree for the main display (displayId < 0, active window)
-     * or for a virtual display (3.2.3 host_vscreen_dump): the
-     * interactive-windows list spans displays, so filter by
-     * displayId and take that display's focused/active app window.
-     * Bounds then are virtual-screen pixels, directly tappable via
-     * host_vscreen_tap. Null when no window on that display is
-     * visible to accessibility (caller reports honestly + see).
+     * or for a virtual display (3.2.3 host_vscreen_dump). Bounds
+     * then are virtual-screen pixels, directly tappable via
+     * host_vscreen_tap.
+     *
+     * 3.3.2 root-cause fix (device-measured): getWindows() only
+     * returns the *default* display's windows, so filtering it by
+     * a virtual displayId was always empty. Cross-display windows
+     * come from getWindowsOnAllDisplays() (API 30+, SparseArray
+     * keyed by displayId). Failures are distinguished: no window
+     * on that display at all vs windows present but none is an
+     * application window vs application window present but its
+     * root is null — the caller reports each honestly + see.
      */
     fun dump(
         maxNodes: Int = 400,
@@ -330,20 +342,41 @@ class HostAccessibilityService : AccessibilityService() {
         displayId: Int = -1,
         screenWidth: Int = 0,
         screenHeight: Int = 0,
-    ): JSONObject? {
+    ): Dump {
         val root = if (displayId < 0) {
-            rootInActiveWindow
+            rootInActiveWindow ?: return Dump.Err(
+                "DUMP_ROOT_NULL",
+                "主屏活动窗口的 root 为 null（锁屏、窗口切换中或内容不可见）；" +
+                    "稍后重试，或退回截图看图。",
+            )
         } else {
+            if (Build.VERSION.SDK_INT < 30) return Dump.Err(
+                "UNSUPPORTED",
+                "虚拟屏控件树需要 Android 11（API 30）以上的 " +
+                    "getWindowsOnAllDisplays，当前 API ${Build.VERSION.SDK_INT}；" +
+                    "退回 host_vscreen_see 看图取点。",
+            )
             val candidates = try {
-                windows.filter { it.displayId == displayId }
-            } catch (_: Exception) {
-                emptyList()
+                windowsOnAllDisplays.get(displayId) ?: emptyList()
+            } catch (e: Exception) {
+                return Dump.Err(
+                    "DUMP_FAILED",
+                    "getWindowsOnAllDisplays 读取失败（displayId=$displayId）：" +
+                        "${e.message}；退回 host_vscreen_see 看图取点。",
+                )
             }
+            if (candidates.isEmpty()) return Dump.Err(
+                "DUMP_NO_WINDOW",
+                "无障碍在虚拟屏（displayId=$displayId）上看不到任何窗口：" +
+                    "应用可能还没启动到该屏，或窗口尚未就绪；" +
+                    "先 host_vscreen_launch 并等画面出现，再读控件树，" +
+                    "或退回 host_vscreen_see 看图取点。",
+            )
             // Application window first (3.2.4): focused-first
             // picked the IME window on the vscreen, so dump
             // returned the keyboard instead of the app. IME and
             // system windows are never the dump target.
-            candidates
+            val appWindows = candidates
                 .filter {
                     it.type ==
                         android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
@@ -351,8 +384,20 @@ class HostAccessibilityService : AccessibilityService() {
                 .sortedWith(
                     compareByDescending<android.view.accessibility.AccessibilityWindowInfo> { it.isFocused }
                         .thenByDescending { it.isActive },
-                ).firstNotNullOfOrNull { it.root }
-        } ?: return null
+                )
+            if (appWindows.isEmpty()) return Dump.Err(
+                "DUMP_NO_APP_WINDOW",
+                "虚拟屏（displayId=$displayId）上有 ${candidates.size} 个窗口，" +
+                    "但没有应用窗口（只有输入法/系统窗口）；" +
+                    "先在虚拟屏启动应用再读控件树，或退回 host_vscreen_see。",
+            )
+            appWindows.firstNotNullOfOrNull { it.root } ?: return Dump.Err(
+                "DUMP_ROOT_NULL",
+                "虚拟屏（displayId=$displayId）应用窗口在，但 root 为 null" +
+                    "（窗口切换中或内容暂不可见）；稍后重试一次，" +
+                    "仍不行退回 host_vscreen_see 看图取点。",
+            )
+        }
         val cap = maxNodes.coerceIn(1, 2000)
         val rootBounds = Rect()
         root.getBoundsInScreen(rootBounds)
@@ -474,9 +519,13 @@ class HostAccessibilityService : AccessibilityService() {
         }
 
         val tree = nodeJson(root, 0, true) ?: JSONObject()
-        return JSONObject()
+        return Dump.Ok(JSONObject()
             .put("package", root.packageName?.toString() ?: "")
             .put("displayId", displayId)
+            .put(
+                "source",
+                if (displayId >= 0) "accessibility-all-displays" else "accessibility",
+            )
             .put("nodeCount", output)
             .put("outputNodes", output)
             .put("traversedNodes", traversed)
@@ -501,7 +550,7 @@ class HostAccessibilityService : AccessibilityService() {
                     ),
             )
             .apply { if (needle != null) put("query", query) }
-            .put("tree", tree)
+            .put("tree", tree))
     }
 
     companion object {

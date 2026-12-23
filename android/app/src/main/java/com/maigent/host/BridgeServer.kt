@@ -285,18 +285,18 @@ class BridgeServer(private val context: Context) {
                 "；不要重试，先请用户在宿主 App「能力」页权限阶梯里开启无障碍。",
         )
         return when (capability) {
-            "host.ui.dump" -> {
-                val dump = service.dump(
-                    maxNodes = args.optInt("maxNodes", 400),
-                    query = args.optString("query").takeIf { it.isNotBlank() },
+            "host.ui.dump" -> when (val result = service.dump(
+                maxNodes = args.optInt("maxNodes", 400),
+                query = args.optString("query").takeIf { it.isNotBlank() },
+            )) {
+                is HostAccessibilityService.Dump.Ok -> ok(
+                    "界面结构：${result.json.optString("package")}，" +
+                        "${result.json.optInt("nodeCount")} 个节点" +
+                        if (result.json.optBoolean("truncated")) "（已截断）" else "",
+                    result.json,
                 )
-                    ?: return fail("DUMP_FAILED", "读不到当前窗口节点树（锁屏或窗口不可见）。")
-                ok(
-                    "界面结构：${dump.optString("package")}，" +
-                        "${dump.optInt("nodeCount")} 个节点" +
-                        if (dump.optBoolean("truncated")) "（已截断）" else "",
-                    dump,
-                )
+                is HostAccessibilityService.Dump.Err ->
+                    fail(result.code, result.message)
             }
             "host.ui.screenshot" -> when (val shot = service.screenshot()) {
                 is HostAccessibilityService.Shot.Ok -> ok(

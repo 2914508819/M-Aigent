@@ -61,10 +61,10 @@ test('3.2.3: 展开不结束、虚拟屏控件树、工步默认折叠', async (
   const a11y = await read(
     'android/app/src/main/java/com/maigent/host/HostAccessibilityService.kt',
   );
-  assert.match(a11y, /windows\.filter \{ it\.displayId == displayId \}/);
+  assert.match(a11y, /windowsOnAllDisplays\.get\(displayId\)/); // 3.3.2 supersedes getWindows filter
   const engine = await read('android/app/src/main/java/com/maigent/host/VScreenEngine.kt');
   assert.match(engine, /host\.vscreen\.dump/);
-  assert.match(engine, /VSCREEN_DUMP_FAILED/);
+  assert.match(engine, /Dump\.Err/); // 3.3.2 distinguished codes
   const caps = await read('android/app/src/main/java/com/maigent/host/Capabilities.kt');
   assert.match(caps, /host\.vscreen\.dump/);
   const chat = await read('apps/web/src/pages/Chat.tsx');
@@ -123,15 +123,15 @@ test('3.2.5: 岛展开不跳 App、BigPicture 不降级、强制态粘性、dump
   assert.match(bar, /lastVscreen/);
   assert.match(bar, /20_000L/);
   const engine = await read('android/app/src/main/java/com/maigent/host/VScreenEngine.kt');
-  assert.match(engine, /uiautomator dump --display/);
-  assert.match(engine, /uiautomator-root/);
+  // 3.3.2 supersedes: fake uiautomator fallback deleted.
+  assert.doesNotMatch(engine, /uiautomatorDump|uiautomator-root/);
   const main = await read('android/app/src/main/java/com/maigent/host/MainActivity.kt');
   assert.match(main, /cloudStale/);
   assert.match(main, /云端缓存延迟/);
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.3.1');
+  assert.equal(pkg.version, '3.3.2');
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.3\.1"/);
+  assert.match(comps, /APP_VERSION = "3\.3\.2"/);
 });
 
 test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐源头', async () => {
@@ -155,7 +155,7 @@ test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐�
   assert.match(preview, /onPause/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /VScreenPreviewActivity/);
-  assert.match(manifest, /android:versionCode="331"/);
+  assert.match(manifest, /android:versionCode="332"/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   assert.doesNotMatch(bar, /updateViewLayout\(view, layout\)\s*\n\s*else/);
   assert.match(bar, /BAR_UPDATE_MS = 4_000L/);
@@ -181,4 +181,22 @@ test('3.2.7: 岛是通知——下拉展开小窗，不跳 App，模板对齐', 
   assert.doesNotMatch(island, /Notification\.BigPictureStyle/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   assert.match(bar, /frame = frame\?\.first, frameKey = frame\?\.second/);
+});
+
+test('3.3.2: 虚拟屏控件树跨屏 API、删假 uiautomator 兜底、root=null 区分报错', async () => {
+  const a11y = await read(
+    'android/app/src/main/java/com/maigent/host/HostAccessibilityService.kt',
+  );
+  // getWindows() is default-display only; cross-display is this.
+  assert.match(a11y, /windowsOnAllDisplays\.get\(displayId\)/);
+  assert.doesNotMatch(a11y, /windows\.filter \{ it\.displayId/);
+  assert.match(a11y, /SDK_INT < 30/);
+  for (const code of ['DUMP_NO_WINDOW', 'DUMP_NO_APP_WINDOW', 'DUMP_ROOT_NULL'])
+    assert.match(a11y, new RegExp(code));
+  assert.match(a11y, /accessibility-all-displays/);
+  const engine = await read('android/app/src/main/java/com/maigent/host/VScreenEngine.kt');
+  assert.doesNotMatch(engine, /uiautomatorDump|uiautomator-root|rootExec\([^)]*uiautomator/);
+  assert.match(engine, /Dump\.Err/);
+  const bridge = await read('android/app/src/main/java/com/maigent/host/BridgeServer.kt');
+  assert.match(bridge, /Dump\.Err/);
 });

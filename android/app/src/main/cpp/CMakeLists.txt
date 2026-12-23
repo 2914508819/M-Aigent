@@ -9,3 +9,9 @@ set_target_properties(node PROPERTIES IMPORTED_LOCATION
 
 add_library(nodebridge SHARED node_bridge.cpp)
 target_link_libraries(nodebridge node log dl)
+
+# libbunwrap.so is a tiny PIE executable (not a library): extracted
+# to nativeLibraryDir so Magpie's downloaded plugin Bun can be
+# re-exec'd through linker64 despite Android W^X (3.3.4).
+add_executable(bunwrap bun_wrap.c)
+set_target_properties(bunwrap PROPERTIES OUTPUT_NAME "libbunwrap" SUFFIX ".so")

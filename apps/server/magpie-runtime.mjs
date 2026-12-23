@@ -9,6 +9,7 @@ import os from 'node:os';
 import { AppError } from './errors.mjs';
 import { CLIENT_USER_AGENT } from '../core/version.mjs';
 import { HEADER_PRESETS_JS } from './header-presets.mjs';
+import { prepareMagpieBunEnv } from './magpie-bun.mjs';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 20_000;
@@ -761,7 +762,22 @@ export class EmbeddedMagpieRuntime {
       const tmp = await privateDirectory(path.join(data, 'tmp'));
       this.#assertCurrent(run);
       const webKey = randomBytes(24).toString('hex');
+      // Android W^X also blocks Magpie exec'ing its downloaded
+      // plugin Bun from the data dir ("bun add ... permission
+      // denied"). Route it through the APK's nativeLibraryDir
+      // wrapper (libbunwrap.so) which re-execs Bun via linker64;
+      // prepareMagpieBunEnv pre-downloads Bun when missing, since
+      // $MAGPIE_BUN set means Magpie skips its own download.
+      const bunEnv =
+        process.env.MAIGENT_MAGPIE_LINKER === '1' && process.env.MAIGENT_BUN_WRAPPER
+          ? await prepareMagpieBunEnv({
+              cacheDirectory: cache,
+              wrapperPath: process.env.MAIGENT_BUN_WRAPPER,
+            })
+          : {};
+      this.#assertCurrent(run);
       const env = {
+        ...bunEnv,
         PATH: process.env.PATH ?? '/usr/bin:/bin',
         HOME: data,
         USERPROFILE: data,

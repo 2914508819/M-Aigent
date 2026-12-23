@@ -112,6 +112,14 @@ class NodeService : Service() {
                 // Downloaded binaries cannot exec directly (Android W^X);
                 // the server spawns them through the system linker.
                 env("MAIGENT_MAGPIE_LINKER", "1")
+                // Same W^X wall hits Magpie's downloaded plugin Bun
+                // (bun add -> permission denied). libbunwrap.so is a
+                // tiny PIE executable extracted to nativeLibraryDir
+                // (the one exec-able place); the server points
+                // Magpie's $MAGPIE_BUN at it and it re-execs the real
+                // Bun through linker64.
+                val bunWrapper = File(applicationInfo.nativeLibraryDir, "libbunwrap.so")
+                if (bunWrapper.isFile) env("MAIGENT_BUN_WRAPPER", bunWrapper.absolutePath)
             }
             env("MAIGENT_EMBEDDED_ANDROID", "1")
             // Own bridge lives in this APK (BridgeServer :3190); without

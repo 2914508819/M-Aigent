@@ -92,6 +92,28 @@ try {
 }
 console.log(`libnodebridge.so ${mb(bridgeOut)}`);
 
+// 2b. Bun wrapper (3.3.4): tiny PIE executable shipped as
+// libbunwrap.so so it extracts to nativeLibraryDir; Magpie's
+// downloaded plugin Bun cannot exec from the data dir (W^X), the
+// wrapper re-execs it through /system/bin/linker64.
+const bunWrapOut = path.join(jniDir, 'libbunwrap.so');
+const bunWrapSrc = path.join(root, 'android/app/src/main/cpp/bun_wrap.c');
+try {
+  run(zig, ['cc', '-target', 'aarch64-linux-android.26', '-O2', '-fPIE', '-pie',
+    bunWrapSrc, '-o', bunWrapOut]);
+} catch {
+  const ndkClang = process.env.NDK_CLANG ||
+    (process.env.ANDROID_NDK_HOME
+      ? path.join(process.env.ANDROID_NDK_HOME,
+        'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang')
+      : null);
+  if (!ndkClang || !existsSync(ndkClang))
+    throw new Error('need zig (ZIG=) or NDK clang (NDK_CLANG=) to build bun wrapper');
+  run(ndkClang, ['-O2', '-fPIE', '-pie', '-Wl,-z,max-page-size=16384',
+    bunWrapSrc, '-o', bunWrapOut]);
+}
+console.log(`libbunwrap.so ${mb(bunWrapOut)}`);
+
 // 3. Magpie arm64 (static Go binary, shipped as libmagpie.so so Android
 //    lets the app exec it from nativeLibraryDir) ------------------------------
 const magpieOut = path.join(jniDir, 'libmagpie.so');

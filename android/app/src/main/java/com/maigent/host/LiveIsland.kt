@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.Icon
@@ -82,6 +83,33 @@ import org.json.JSONObject
  * page that really expands — instead of relying on HyperOS
  * pull-down, which never opened the frame on device.
  *
+ * 3.2.7 — 跳转方式复盘 (user: "灵动岛说白了就是实时通知，
+ * 归根结底就是通知，通知本身就有下拉打开小窗的功能。思考
+ * 跳转方式是否错误"). Yes, ours was wrong in three ways, and
+ * each one alone breaks the system expand gesture:
+ * (1) We set a contentIntent on the ongoing island, so a tap
+ *     fired our jump (preview page / app) instead of the
+ *     system expanding the notification — the exact "点进去就
+ *     跳转" seen on device. Ongoing states now carry NO
+ *     contentIntent: tap/pull-down is the system's expand.
+ *     Only 提问/已回复 (states that need the user inside the
+ *     app) keep a jump; the 看虚拟屏 action stays as fallback.
+ * (2) The expanded card had nothing to expand TO: 3.2.6 took
+ *     the frame out of the notification entirely. The frame is
+ *     back, but only in the focus payload (miui.focus.pic_frame
+ *     + baseInfo picInfo, the pull-down small window), never
+ *     BigPictureStyle (not promotable, 3.2.5). Frame-only
+ *     re-posts are capped at 8s so this does not re-add the
+ *     flicker churn 3.2.6 removed.
+ * (3) The payload diverged from Xiaomi's documented template:
+ *     channel was IMPORTANCE_DEFAULT (template: HIGH — a
+ *     default channel never floats/expands as an island),
+ *     islandFirstFloat was false (template default true: first
+ *     appearance is the expanded state), timeout used the
+ *     wrong key (islandTimeout), and miui.focus.actions was an
+ *     empty bundle. All aligned; enableFloat stays false so
+ *     UPDATES never auto-expand over the user's typing.
+ *
  * 3.2.2 — virtual-screen visibility is a security surface, not a
  * preference (user: an upstream model injected through a relay
  * must not get a hidden second screen). While the virtual
@@ -94,7 +122,8 @@ import org.json.JSONObject
  * never from anything the model can report or suppress.
  */
 object LiveIsland {
-    private const val CHANNEL_ID = "maigent_live_island"
+    private const val CHANNEL_ID = "maigent_live_island_v2"
+    private const val OLD_CHANNEL_ID = "maigent_live_island"
     private const val NOTIFICATION_ID = 99_001
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
@@ -109,6 +138,10 @@ object LiveIsland {
     // this long; the 2s poll retries, so a state that settles
     // still lands, just without the strobe.
     private const val MIN_REPOST_MS = 5_000L
+    // Frame-only re-posts (3.2.7): the expanded card's picture
+    // refreshes at most this often; status changes keep the
+    // 5s cap above and urgent states post immediately.
+    private const val MIN_FRAME_REPOST_MS = 8_000L
 
     private fun iconFor(status: String): Int = when (status) {
         "看屏幕" -> R.drawable.ic_island_eye
@@ -127,7 +160,7 @@ object LiveIsland {
     private fun subtitle(status: String): String = when (status) {
         "提问" -> "等你回答，点开处理"
         "看屏幕" -> "正在看屏幕"
-        "虚拟屏" -> "虚拟屏操作中，点岛看画面"
+        "虚拟屏" -> "虚拟屏操作中，下拉看画面"
         "已回复" -> "回复好了，点开看"
         else -> "正在干活，点开看内容"
     }
@@ -139,8 +172,17 @@ object LiveIsland {
      * islandFirstFloat/enableFloat stay false so posting or
      * updating never auto-expands over the user (3.2.4 flicker).
      */
-    private fun focusParam(status: String, text: String): String {
+    private fun focusParam(status: String, text: String, hasFrame: Boolean): String {
         val picInfo = JSONObject().put("type", 1).put("pic", "miui.focus.pic_status")
+        // Expanded card picture (3.2.7): the vscreen frame when
+        // we have one, else the status glyph. This is what the
+        // pull-down small window shows.
+        val cardPic = JSONObject().put("type", 1).put(
+            "pic", if (hasFrame) "miui.focus.pic_frame" else "miui.focus.pic_status",
+        )
+        val textInfo = JSONObject().put("title", status)
+            .put("content", text)
+            .put("useHighLight", false)
         val island = JSONObject()
             .put("islandProperty", 1)
             .put("highlightColor", "#A18AE8")
@@ -150,12 +192,10 @@ object LiveIsland {
                     .put(
                         "imageTextInfoLeft",
                         JSONObject().put("type", 1).put("picInfo", picInfo)
-                            .put(
-                                "textInfo",
-                                JSONObject().put("title", status)
-                                    .put("content", text)
-                                    .put("useHighLight", false),
-                            ),
+                            .put("textInfo", textInfo)
+                            // Template docs render this key both
+                            // ways; carry both, harmless either way.
+                            .put("miui.focus.paramtextInfo", textInfo),
                     )
                     .put("picInfo", picInfo),
             )
@@ -165,9 +205,12 @@ object LiveIsland {
             JSONObject()
                 .put("protocol", 1)
                 .put("business", "agent_task")
+                // Template defaults (3.2.7): first appearance
+                // floats expanded, updates do not re-expand.
                 .put("enableFloat", false)
-                .put("islandFirstFloat", false)
+                .put("islandFirstFloat", true)
                 .put("updatable", true)
+                .put("reopen", "reopen")
                 .put("orderId", "maigent-island")
                 .put("sequence", ++sequence)
                 .put("ticker", status)
@@ -175,15 +218,22 @@ object LiveIsland {
                 .put("aodTitle", status)
                 .put("aodPic", "miui.focus.pic_status")
                 .put("param_island", island)
-                .put("picInfo", picInfo)
-                .put("islandTimeout", 720)
+                .put("timeout", 720)
                 .put(
                     "baseInfo",
                     JSONObject().put("type", 2).put("title", status)
                         .put("content", text)
-                        .put("subContent", "点岛看虚拟屏画面")
+                        .put("subContent", "下拉看虚拟屏画面")
                         .put("showDivider", true)
-                        .put("picInfo", picInfo),
+                        .put("picInfo", cardPic),
+                )
+                .put(
+                    "hintInfo",
+                    JSONObject().put("type", 1).put("title", "看虚拟屏")
+                        .put(
+                            "actionInfo",
+                            JSONObject().put("action", "miui.focus.action_preview"),
+                        ),
                 ),
         ).toString()
     }
@@ -207,11 +257,13 @@ object LiveIsland {
      *
      * [force] (virtual display alive): the 上岛 switch does not
      * apply — the user must always see that the AI has a second
-     * screen. Tapping a forced island (or its 看虚拟屏 action)
-     * opens VScreenPreviewActivity, the small window (3.2.6
-     * 退步： HyperOS pull-down never expanded the frame).
+     * screen. Tap/pull-down expands the notification itself
+     * (3.2.7: no contentIntent on ongoing states — a jump
+     * intent is what broke the system expand gesture); the
+     * 看虚拟屏 action opens VScreenPreviewActivity as fallback.
      * [detail] overrides the subtitle (e.g. the app on the
-     * virtual screen). No frame rides the notification.
+     * virtual screen). [frame]/[frameKey]: latest vscreen frame
+     * for the expanded card, focus payload only.
      */
     fun update(
         context: Context,
@@ -219,6 +271,8 @@ object LiveIsland {
         ongoing: Boolean = true,
         force: Boolean = false,
         detail: String? = null,
+        frame: Bitmap? = null,
+        frameKey: String? = null,
     ) {
         if (status.isNullOrEmpty() ||
             (!force && !Prefs.liveIslandEnabled(context))
@@ -230,24 +284,37 @@ object LiveIsland {
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
-        val signature = "$status|$ongoing|$force|${detail.orEmpty()}"
+        val signature = "$status|$ongoing|$force|${detail.orEmpty()}|${frameKey.orEmpty()}"
         if (signature == shownSignature) return
         // Throttle non-urgent re-posts (3.2.6 flicker cap).
         // Urgent = first post, forced-state change, 提问/已回复.
         val urgent = shownSignature == null || force != lastForce ||
             status == "提问" || status == "已回复" || !ongoing
-        if (!urgent &&
-            System.currentTimeMillis() - lastPostedAt < MIN_REPOST_MS
-        ) return
+        val sincePost = System.currentTimeMillis() - lastPostedAt
+        if (!urgent && sincePost < MIN_REPOST_MS) return
+        // Frame-only change: same status/detail, new picture.
+        val frameOnly = !urgent && shownSignature != null &&
+            shownSignature!!.substringBeforeLast('|') ==
+            signature.substringBeforeLast('|')
+        if (frameOnly && sincePost < MIN_FRAME_REPOST_MS) return
         try {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (Build.VERSION.SDK_INT >= 26) {
+                // HIGH (3.2.7, template shape): the old DEFAULT
+                // channel never floats/expands as an island.
+                // Importance is immutable per channel, hence v2;
+                // drop the old one so settings show one entry.
+                manager.deleteNotificationChannel(OLD_CHANNEL_ID)
                 manager.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
                         "任务状态上岛",
-                        NotificationManager.IMPORTANCE_DEFAULT,
-                    ).apply { description = "任务状态在超级岛/状态栏显示，前台后台都显示" },
+                        NotificationManager.IMPORTANCE_HIGH,
+                    ).apply {
+                        description = "任务状态在超级岛/状态栏显示，下拉展开看内容"
+                        setSound(null, null)
+                        enableVibration(false)
+                    },
                 )
             }
             val open = PendingIntent.getActivity(
@@ -279,15 +346,20 @@ object LiveIsland {
                 // BigText only (3.2.5): BigPictureStyle is not
                 // promotable, attaching a frame that way
                 // demoted the island to a system template.
-                // 3.2.6: no frame rides the notification at
-                // all; the preview page fetches its own.
+                // 3.2.7: frame rides the focus payload only
+                // (expanded card), never the style.
                 .setStyle(Notification.BigTextStyle().bigText(text))
-                // Tap must DO something (3.2.6 退步： pull-down
-                // expand never worked on device, and no-intent
-                // made the island unclickable). Forced vscreen
-                // states open the small-window preview page;
-                // everything else opens the app.
-                .setContentIntent(if (force) preview else open)
+                // No jump intent on ongoing states (3.2.7):
+                // the island IS a notification — tap/pull-down
+                // must expand it (small window), and a
+                // contentIntent is exactly what hijacked that
+                // gesture into an app jump on device. Only
+                // 提问/已回复, which need the user in the app,
+                // keep the jump; 看虚拟屏 action is the
+                // explicit fallback into the preview page.
+                .apply {
+                    if (!ongoing || status == "提问") setContentIntent(open)
+                }
                 .apply {
                     if (force) addAction(
                         Notification.Action.Builder(
@@ -348,19 +420,31 @@ object LiveIsland {
                         "miui.focus.pic_status",
                         Icon.createWithResource(context, iconFor(status)),
                     )
+                    if (frame != null) putParcelable(
+                        "miui.focus.pic_frame",
+                        Icon.createWithBitmap(frame),
+                    )
+                }
+                val actions = Bundle().apply {
+                    putParcelable(
+                        "miui.focus.action_preview",
+                        Notification.Action.Builder(
+                            Icon.createWithResource(
+                                context, R.drawable.ic_island_vscreen,
+                            ),
+                            "看虚拟屏",
+                            preview,
+                        ).build(),
+                    )
                 }
                 builder.addExtras(Bundle().apply {
                     putBundle("miui.focus.pics", pics)
-                    // Actions ride both the bundle and extras
-                    // top level (reference protocol shape); the
-                    // expand action is a no-op broadcast target
-                    // so pull-down stays a system expand, not
-                    // an app launch.
-                    putBundle("miui.focus.actions", Bundle())
+                    putBundle("miui.focus.actions", actions)
                 })
                 val notification = builder.build()
                 notification.extras.putString(
-                    "miui.focus.param", focusParam(status, text),
+                    "miui.focus.param",
+                    focusParam(status, text, frame != null),
                 )
                 manager.notify(NOTIFICATION_ID, notification)
             } catch (_: Exception) {

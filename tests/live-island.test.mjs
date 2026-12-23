@@ -50,8 +50,8 @@ test('3.1.9: 任务进度上岛走 Android 16 Live Updates 标准通道', async 
 
 test('3.2.3: 展开不结束、虚拟屏控件树、工步默认折叠', async () => {
   const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
-  // 3.2.6退步: tap opens preview page (forced) or app, never dead.
-  assert.match(island, /setContentIntent\(if \(force\) preview else open\)/);
+  // 3.2.7 supersedes: ongoing island has no jump intent.
+  assert.match(island, /if \(!ongoing \|\| status == "提问"\) setContentIntent\(open\)/);
   assert.match(island, /fun invalidate\(\)/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   assert.match(bar, /LiveIsland\.invalidate\(\)/);
@@ -79,8 +79,8 @@ test('3.2.4: 岛前台显示不靠悬浮条、悬浮条不显示虚拟屏、屏�
   // Bar: other apps only. Island: foreground included.
   assert.match(bar, /!foreground/);
   assert.doesNotMatch(bar, /islandWanted =[^;]*!foreground/);
-  // 3.2.6: no frame fetched for the island at all.
-  assert.doesNotMatch(bar, /latestFrame|FRAME_REFETCH/);
+  // 3.2.7: frame fetched for the expanded card, re-post capped.
+  assert.match(bar, /VScreenEngine\.latestFrame\(context\)/);
   const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
   // Foreground never suppresses the island in our code.
   assert.doesNotMatch(island, /TaskNotification\.inForeground/);
@@ -89,9 +89,9 @@ test('3.2.4: 岛前台显示不靠悬浮条、悬浮条不显示虚拟屏、屏�
   assert.match(island, /miui\.focus\.param/);
   assert.match(island, /miui\.focus\.pics/);
   assert.match(island, /"enableFloat", false/);
-  assert.match(island, /"islandFirstFloat", false/);
-  // 3.2.6: no frame in the notification, status only.
-  assert.doesNotMatch(island, /pic_vscreen/);
+  // 3.2.7 template default: first appearance floats expanded.
+  assert.match(island, /"islandFirstFloat", true/);
+  assert.match(island, /miui\.focus\.pic_frame/);
 });
 
 test('3.2.4: 虚拟屏禁 IME 防组字污染、注入优先、剪贴板恢复、dump 取应用窗口', async () => {
@@ -117,7 +117,7 @@ test('3.2.5: 岛展开不跳 App、BigPicture 不降级、强制态粘性、dump
   assert.match(island, /VScreenPreviewActivity/);
   assert.doesNotMatch(island, /setProgress\(0, 0, true\)/);
   assert.match(island, /miui\.focus\.actions/);
-  assert.doesNotMatch(island, /hasFrame/);
+  assert.match(island, /hasFrame/); // 3.2.7 frame back in payload
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   // Transient probe failure must not downgrade the forced island.
   assert.match(bar, /lastVscreen/);
@@ -129,20 +129,19 @@ test('3.2.5: 岛展开不跳 App、BigPicture 不降级、强制态粘性、dump
   assert.match(main, /cloudStale/);
   assert.match(main, /云端缓存延迟/);
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.2.6');
+  assert.equal(pkg.version, '3.2.7');
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.2\.6"/);
+  assert.match(comps, /APP_VERSION = "3\.2\.7"/);
 });
 
 test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐源头', async () => {
   const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
-  // Status-only island: eye/clone glyphs, no frame bitmap, no
-  // frameKey in the signature (frame changes never re-notify).
   assert.match(island, /ic_island_eye/);
   assert.match(island, /ic_island_vscreen/);
-  assert.doesNotMatch(island, /pic_vscreen|frameKey|Icon\.createWithBitmap/);
-  // Tap/action opens the preview small-window page when forced.
-  assert.match(island, /setContentIntent\(if \(force\) preview else open\)/);
+  // 3.2.7: frame in focus payload, capped re-posts.
+  assert.match(island, /miui\.focus\.pic_frame/);
+  assert.match(island, /MIN_FRAME_REPOST_MS = 8_000L/);
+  assert.match(island, /if \(!ongoing \|\| status == "提问"\) setContentIntent\(open\)/);
   assert.match(island, /"看虚拟屏"/);
   // Re-post throttle + silent updates: status flips must not
   // strobe/peek over the main screen.
@@ -156,13 +155,30 @@ test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐�
   assert.match(preview, /onPause/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /VScreenPreviewActivity/);
-  assert.match(manifest, /android:versionCode="326"/);
+  assert.match(manifest, /android:versionCode="327"/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
-  // Bar: no frame fetch, fixed width (no overlay relayout on
-  // text change), content swaps capped.
-  assert.doesNotMatch(bar, /latestFrame|updateViewLayout\(view, layout\)\s*\n\s*else/);
+  assert.doesNotMatch(bar, /updateViewLayout\(view, layout\)\s*\n\s*else/);
   assert.match(bar, /BAR_UPDATE_MS = 4_000L/);
   assert.match(bar, /minOf\(dp\(context, 300\)/);
   const bg = await read('apps/server/background-tasks.mjs');
   assert.match(bg, /ISLAND_LATCH_MS = 12_000/);
+});
+
+test('3.2.7: 岛是通知——下拉展开小窗，不跳 App，模板对齐', async () => {
+  const island = await read('android/app/src/main/java/com/maigent/host/LiveIsland.kt');
+  // No jump intent hijacking tap/pull-down expand on ongoing.
+  assert.doesNotMatch(island, /setContentIntent\(if \(force\)/);
+  assert.match(island, /if \(!ongoing \|\| status == "提问"\) setContentIntent\(open\)/);
+  // Template shape: HIGH channel v2, first-float, timeout key,
+  // real actions bundle, frame in expanded card payload only.
+  assert.match(island, /maigent_live_island_v2/);
+  assert.match(island, /IMPORTANCE_HIGH/);
+  assert.match(island, /"islandFirstFloat", true/);
+  assert.match(island, /"timeout", 720/);
+  assert.doesNotMatch(island, /"islandTimeout"/);
+  assert.match(island, /miui\.focus\.action_preview/);
+  assert.match(island, /miui\.focus\.pic_frame/);
+  assert.doesNotMatch(island, /Notification\.BigPictureStyle/);
+  const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
+  assert.match(bar, /frame = frame\?\.first, frameKey = frame\?\.second/);
 });

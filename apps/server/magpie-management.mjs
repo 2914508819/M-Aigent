@@ -953,17 +953,40 @@ export class EmbeddedMagpieManagement {
 
   #chatInput(value) {
     inputObject(value, ['model', 'messages', 'tools', 'channel', 'reasoningEffort', 'fastMode']);
+    // 3.2.7: a long tool loop must not die whole-round on one
+    // oversize/control-char message (device: MAGPIE_INVALID_INPUT
+    // after 28 steps — tool output with ANSI/control bytes, a
+    // >64k history reply, or >200 loop messages each hard-failed
+    // the round). Sanitize + truncate with a marker instead;
+    // only structural invalidity still throws.
     const cleanText = (content, { allowEmpty = false } = {}) => {
-      if (
-        typeof content !== 'string' ||
-        content.length > 64_000 ||
-        (!allowEmpty && !content) ||
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(content)
-      )
+      if (typeof content !== 'string' || (!allowEmpty && !content))
         throw invalidInput();
-      return content;
+      const clean = content.replace(
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu,
+        '',
+      );
+      return clean.length > 64_000
+        ? `${clean.slice(0, 64_000)}\n[内容过长已截断]`
+        : clean;
     };
-    const messages = array(value.messages, { max: 200 }).map((message) => {
+    const rawMessages = array(value.messages, { max: 5_000 });
+    // Keep head system context + the recent tail; drop orphan
+    // tool results at the cut so pairing stays valid upstream.
+    const trimmed =
+      rawMessages.length > 200
+        ? (() => {
+            const head = [];
+            for (const message of rawMessages) {
+              if (message?.role !== 'system' || head.length >= 8) break;
+              head.push(message);
+            }
+            const tail = rawMessages.slice(-(200 - head.length));
+            while (tail.length && tail[0]?.role === 'tool') tail.shift();
+            return [...head, ...tail];
+          })()
+        : rawMessages;
+    const messages = trimmed.map((message) => {
       inputObject(message, ['role', 'content', 'toolCalls', 'toolCallId', 'name', 'images']);
       const role = choice(message.role, ['system', 'user', 'assistant', 'tool']);
       if (role === 'tool') {
@@ -976,7 +999,7 @@ export class EmbeddedMagpieManagement {
       }
       if (message.toolCalls !== undefined) {
         if (role !== 'assistant') throw invalidInput();
-        const toolCalls = array(message.toolCalls, { max: 16 }).map((call) => {
+        const toolCalls = array(message.toolCalls, { max: 64 }).map((call) => {
           inputObject(call, ['id', 'name', 'arguments']);
           if (!/^[A-Za-z0-9_-]{1,64}$/u.test(call.name ?? '')) throw invalidInput();
           return {
@@ -990,7 +1013,7 @@ export class EmbeddedMagpieManagement {
       const content = cleanText(message.content, { allowEmpty: !!message.images?.length });
       if (message.images !== undefined) {
         if (role !== 'user') throw invalidInput();
-        const images = array(message.images, { max: 6 }).map((image) => {
+        const images = array(message.images, { max: 64 }).slice(-6).map((image) => {
           inputObject(image, ['mime', 'dataBase64']);
           if (
             !/^image\/(png|jpeg|gif|webp)$/.test(image.mime ?? '') ||

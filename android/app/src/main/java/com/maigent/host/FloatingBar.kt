@@ -44,9 +44,10 @@ import kotlin.math.abs
  *
  * Flicker discipline (3.2.4, tightened 3.2.6): while the
  * virtual screen ran, M-Aigent itself flashed the main screen
- * and interrupted typing — the churn was ours. 3.2.6 removes
- * the rest: no frame is fetched for the island at all (the
- * preview page fetches its own, only while open), island
+ * and interrupted typing — the churn was ours. 3.2.7 fetches
+ * the frame again for the island's expanded card, but
+ * LiveIsland caps frame-only re-posts at 8s and updates stay
+ * silent; island
  * re-posts are throttled + silent in LiveIsland, the bar
  * capsule is fixed-width so a text change never relayouts the
  * overlay window, and bar content updates are capped (the
@@ -201,10 +202,15 @@ object FloatingBar {
                     else -> "虚拟屏"
                 }
                 val pkg = vscreen.optString("lastLaunchedPackage")
-                val detail = if (pkg.isNotEmpty()) "虚拟屏 · $pkg · 点岛看画面"
-                    else "虚拟屏运行中，点岛看画面"
+                val detail = if (pkg.isNotEmpty()) "虚拟屏 · $pkg · 下拉看画面"
+                    else "虚拟屏运行中，下拉看画面"
+                // Frame for the island's expanded card (3.2.7):
+                // probe fetch only; LiveIsland caps frame-only
+                // re-posts at 8s so this cannot strobe.
+                val frame = VScreenEngine.latestFrame(context)
                 LiveIsland.update(
                     context, islandStatus, force = true, detail = detail,
+                    frame = frame?.first, frameKey = frame?.second,
                 )
             } else {
                 // Island: status word only, foreground included.

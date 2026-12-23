@@ -1776,3 +1776,31 @@ test('gateway chatStream stop: signal reaches gateway, no plain-chat replay', as
   await assert.rejects(pending, { code: 'MODEL_STREAM_STOPPED' });
   assert.equal(responsesCalls, 1, 'stopped gateway call must not replay without tools');
 });
+
+test('3.2.7: long tool loop input sanitizes instead of MAGPIE_INVALID_INPUT', async (t) => {
+  const f = fixture(t, {
+    gateway: async (requestPath) => {
+      if (requestPath === '/v1/responses')
+        return {
+          model: 'p/one',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'survived' }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        };
+      return undefined;
+    },
+  });
+  await f.management.connect({});
+  const messages = [{ role: 'system', content: 'sys' }];
+  for (let i = 0; i < 240; i += 1)
+    messages.push({ role: 'user', content: `m${i}\u001b[31m\u0000` });
+  messages.push({ role: 'assistant', content: 'x'.repeat(70_000) });
+  messages.push({ role: 'user', content: 'go' });
+  const reply = await f.management.chat({ model: 'p/one', messages });
+  assert.equal(reply.content, 'survived');
+});

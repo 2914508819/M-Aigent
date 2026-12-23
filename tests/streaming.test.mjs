@@ -247,10 +247,14 @@ test('usage 缓存字段解析：responses/chat 两种形状与无缓存', () =>
   assert.equal(usageOf(null), null);
 });
 
-test('3.2.8: 直连默认带 M-Aigent 标识头，自定义 User-Agent 覆盖', async (t) => {
+test('3.2.9: 直连默认带 M-Aigent 自家标识头，自定义头逐个覆盖', async (t) => {
   const seen = [];
   const base = await upstream(t, (req, res) => {
-    seen.push(req.headers['user-agent']);
+    seen.push({
+      ua: req.headers['user-agent'],
+      title: req.headers['x-title'],
+      client: req.headers['x-client'],
+    });
     req.resume();
     req.on('end', () => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -259,10 +263,14 @@ test('3.2.8: 直连默认带 M-Aigent 标识头，自定义 User-Agent 覆盖', 
   });
   await directChat(entry(base), 'm1', messages);
   await directChat(
-    { ...entry(base), headers: { 'user-agent': 'claude-cli/2.1.332 (external, cli)' } },
+    {
+      ...entry(base),
+      headers: { 'user-agent': 'custom-agent/1.0', 'X-Title': 'Custom Title' },
+    },
     'm1',
     messages,
   );
-  assert.equal(seen[0], 'M-Aigent/3.2.8');
-  assert.equal(seen[1], 'claude-cli/2.1.332 (external, cli)');
+  assert.deepEqual(seen[0], { ua: 'M-Aigent/3.2.9', title: 'M-Aigent', client: 'M-Aigent' });
+  // Custom headers win individually; unset identity headers still fill in.
+  assert.deepEqual(seen[1], { ua: 'custom-agent/1.0', title: 'Custom Title', client: 'M-Aigent' });
 });

@@ -10,6 +10,8 @@ import {
   EmbeddedMagpieRuntime,
   injectMagpieUiTweaks,
   isEmbeddedBlockedWrite,
+  isPageNavigation,
+  magpieWaitingPage,
 } from '../apps/server/magpie-runtime.mjs';
 import { HEADER_PRESETS_JS } from '../apps/server/header-presets.mjs';
 
@@ -116,8 +118,9 @@ test('data lock prevents a second process and is released after stop', async (t)
   const other = new EmbeddedMagpieRuntime({
     binaryPath: binary,
     dataDirectory: data,
-    startupTimeoutMs: 300,
+    startupTimeoutMs: 1200,
   });
+  t.after(() => other.close());
   await assert.rejects(other.start(), { code: 'MAGPIE_DATA_BUSY' });
   await runtime.stop();
   await other.start();
@@ -302,4 +305,97 @@ test('3.2.8: 请求头预设内嵌副本与 vendor 原文件一致，含大牌�
   if (vendor !== null) assert.equal(HEADER_PRESETS_JS, vendor);
   for (const name of ['Claude Code', 'Cursor', 'Windsurf', 'Continue', 'Aider', 'Kiro', 'Zed'])
     assert.match(HEADER_PRESETS_JS, new RegExp(`name: "${name}"`));
+});
+
+test('3.2.9: DATA_BUSY 不耗尽重启上限，退避重试在旧进程释放后自动接管', async (t) => {
+  const { runtime, data, binary } = await fixture(t);
+  await runtime.start();
+  // maxRestarts deliberately tiny: if busy retries consumed the
+  // capped restart budget, recovery would give up after 2 tries.
+  const other = new EmbeddedMagpieRuntime({
+    binaryPath: binary,
+    dataDirectory: data,
+    startupTimeoutMs: 1200,
+    stopTimeoutMs: 500,
+    timeoutMs: 300,
+    maxRestarts: 2,
+    restartBaseDelayMs: 30,
+  });
+  t.after(() => other.close());
+  await assert.rejects(other.start(), { code: 'MAGPIE_DATA_BUSY' });
+  // Waiting, not terminally failed, and no restart budget spent.
+  assert.equal(other.status().state, 'starting');
+  assert.equal(other.status().error.code, 'MAGPIE_DATA_BUSY');
+  assert.equal(other.status().restartAttempts, 0);
+  // Several backoff rounds pass (30/60/120/240ms...) while the old
+  // process still holds the directory: still waiting, still no
+  // budget spent, never parked in failed.
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(other.status().state, 'starting');
+  assert.equal(other.status().restartAttempts, 0);
+  // Old process exits: the busy retry takes over by itself, with
+  // no page reload or manual start.
+  await runtime.stop();
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && other.status().state !== 'running')
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(other.status().state, 'running');
+  assert.equal(other.status().restartAttempts, 0);
+  assert.deepEqual(await other.gatewayRequest('/v1/models'), { object: 'list', data: [] });
+});
+
+test('3.2.9: 路由页代理失败时导航返回自动刷新等待页，API 保持 JSON', async (t) => {
+  const { runtime, data, binary } = await fixture(t);
+  await runtime.start();
+  const other = new EmbeddedMagpieRuntime({
+    binaryPath: binary,
+    dataDirectory: data,
+    startupTimeoutMs: 1200,
+    stopTimeoutMs: 500,
+    timeoutMs: 300,
+    restartBaseDelayMs: 30,
+  });
+  t.after(() => other.close());
+  await assert.rejects(other.start(), { code: 'MAGPIE_DATA_BUSY' });
+  const server = http.createServer((req, res) => {
+    const upstream = req.url.startsWith('/magpie') ? req.url.slice('/magpie'.length) : req.url;
+    void other.proxyWeb(req, res, upstream, { prefix: '/magpie' });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+
+  // Browser/iframe navigation: short Chinese waiting page that
+  // auto-refreshes instead of bare JSON.
+  const page = await fetch(`${url}/magpie/`, {
+    headers: { Accept: 'text/html,application/xhtml+xml' },
+  });
+  assert.equal(page.status, 409);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  const html = await page.text();
+  assert.match(html, /http-equiv="refresh"/);
+  assert.match(html, /旧服务还没退出/);
+  assert.match(html, /首页停掉服务/);
+
+  // API/JSON callers keep the exact JSON error contract.
+  const api = await fetch(`${url}/magpie/`, { headers: { Accept: 'application/json' } });
+  assert.equal(api.status, 409);
+  assert.match(api.headers.get('content-type'), /application\/json/);
+  assert.equal((await api.json()).code, 'MAGPIE_DATA_BUSY');
+  const proxiedApi = await fetch(`${url}/api/providers`);
+  assert.equal(proxiedApi.status, 409);
+  assert.equal((await proxiedApi.json()).code, 'MAGPIE_DATA_BUSY');
+  // A write is never a page navigation, even with an HTML Accept.
+  const write = await fetch(`${url}/magpie/api/settings`, {
+    method: 'POST',
+    headers: { Accept: 'text/html', 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(write.status, 409);
+  assert.equal((await write.json()).code, 'MAGPIE_DATA_BUSY');
+
+  assert.equal(isPageNavigation({ method: 'GET', headers: { accept: 'text/html' } }), true);
+  assert.equal(isPageNavigation({ method: 'GET', headers: { accept: '*/*' } }), false);
+  assert.equal(isPageNavigation({ method: 'POST', headers: { accept: 'text/html' } }), false);
+  assert.match(magpieWaitingPage('MAGPIE_DATA_BUSY'), /自动刷新/);
 });

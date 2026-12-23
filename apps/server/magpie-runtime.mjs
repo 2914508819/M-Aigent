@@ -84,6 +84,55 @@ export function isEmbeddedBlockedWrite(method, upstreamPath) {
 export const EMBEDDED_UPDATE_MESSAGE =
   '内嵌版 Magpie 由 M-Aigent 统一升级，不能在 Magpie 里自更新。请升级 M-Aigent 后重启。';
 
+// The routing page is an iframe navigation; when the proxy cannot
+// serve it yet (e.g. MAGPIE_DATA_BUSY while the old service still
+// holds the data directory) a bare JSON error leaves the user with
+// no way forward and no recovery. Page navigations get a short
+// auto-refreshing waiting page instead; API/JSON callers keep the
+// exact JSON error contract.
+export function isPageNavigation(request) {
+  if (!['GET', 'HEAD'].includes(request?.method)) return false;
+  return String(request?.headers?.accept ?? '').includes('text/html');
+}
+
+export function magpieWaitingPage(code) {
+  const detail =
+    code === 'MAGPIE_DATA_BUSY'
+      ? '旧服务还没退出，正在等它释放数据目录，释放后会自动恢复。'
+      : '内置 Magpie 正在启动或恢复，稍等会自动刷新。';
+  return (
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<meta http-equiv="refresh" content="3"><title>路由页等待中</title></head>' +
+    '<body style="font-family:system-ui,sans-serif;padding:24px;line-height:1.6;color:#333">' +
+    '<h2 style="font-size:18px">路由页暂时打不开</h2>' +
+    `<p>${detail}</p>` +
+    '<p>本页每 3 秒自动刷新；一直不恢复的话，去首页停掉服务再重新开启。</p>' +
+    '</body></html>'
+  );
+}
+
+function sendProxyError(request, response, status, code, message) {
+  if (response.writableEnded) return;
+  if (response.headersSent) {
+    response.destroy();
+    return;
+  }
+  request.resume?.();
+  if (isPageNavigation(request)) {
+    const body = Buffer.from(magpieWaitingPage(code), 'utf8');
+    response.writeHead(status, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': String(body.length),
+    });
+    response.end(request.method === 'HEAD' ? undefined : body);
+    return;
+  }
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify({ error: message, code }));
+}
+
 const lockedDirectories = new Set();
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const failure = (status, code, message) => new AppError(status, code, message);
@@ -486,6 +535,7 @@ export class EmbeddedMagpieRuntime {
   #starts = new Set();
   #desired = false;
   #restartAttempts = 0;
+  #busyAttempts = 0;
   #restartTimer = null;
   #stableTimer = null;
   #maxRestarts;
@@ -557,6 +607,7 @@ export class EmbeddedMagpieRuntime {
     this.#desired = true;
     if (!auto) {
       this.#restartAttempts = 0;
+      this.#busyAttempts = 0;
       this.#clearRestartTimer();
     }
     if (this.#latestIntent === 'start' && this.#startPromise) return this.#startPromise;
@@ -601,8 +652,10 @@ export class EmbeddedMagpieRuntime {
     try {
       await this.#startIntent(true);
       return true;
-    } catch {
-      this.#scheduleRestart();
+    } catch (error) {
+      // DATA_BUSY already scheduled its own unbounded busy retry in
+      // #start; it must not also consume the capped restart budget.
+      if (error?.code !== 'MAGPIE_DATA_BUSY') this.#scheduleRestart();
       return false;
     }
   }
@@ -620,7 +673,32 @@ export class EmbeddedMagpieRuntime {
     this.#restartTimer = setTimeout(() => {
       this.#restartTimer = null;
       if (!this.#desired || this.#closed) return;
-      this.#startIntent(true).catch(() => this.#scheduleRestart());
+      this.#startIntent(true).catch((error) => {
+        if (error?.code !== 'MAGPIE_DATA_BUSY') this.#scheduleRestart();
+      });
+    }, delay);
+    this.#restartTimer.unref?.();
+  }
+
+  // MAGPIE_DATA_BUSY means a live process still holds the data
+  // directory — after a pull-build/restart that is usually the old
+  // Node service that has not exited yet. That is a wait, not a
+  // failure: retry with capped backoff for as long as it takes and
+  // never consume the capped restart budget, so the runtime takes
+  // over by itself once the old process releases the directory
+  // instead of parking in `failed` until someone reloads a page.
+  #scheduleBusyRetry() {
+    if (!this.#desired || this.#closed || this.#restartTimer) return;
+    const delay = Math.min(10_000, this.#restartBaseDelayMs * 2 ** Math.min(this.#busyAttempts, 10));
+    this.#busyAttempts += 1;
+    this.#restartTimer = setTimeout(() => {
+      this.#restartTimer = null;
+      if (!this.#desired || this.#closed) return;
+      this.#startIntent(true).catch((error) => {
+        // Still busy: #start scheduled the next busy retry. A
+        // different failure falls back to the capped restart path.
+        if (error?.code !== 'MAGPIE_DATA_BUSY') this.#scheduleRestart();
+      });
     }, delay);
     this.#restartTimer.unref?.();
   }
@@ -799,6 +877,7 @@ export class EmbeddedMagpieRuntime {
       await this.#waitUntilReady(run, webKey);
       this.#assertCurrent(run);
       this.#state = 'running';
+      this.#busyAttempts = 0;
       if (this.#stableTimer) clearTimeout(this.#stableTimer);
       this.#stableTimer = setTimeout(() => {
         this.#restartAttempts = 0;
@@ -823,17 +902,19 @@ export class EmbeddedMagpieRuntime {
             (tail.length ? `\n[magpie] output tail:\n${tail.join('\n')}` : ' (no output)'),
         );
       }
+      const busyWaiting =
+        safe.code === 'MAGPIE_DATA_BUSY' && !(token.cancelled || this.#closed);
       if (this.#run === run) {
-        this.#state = token.cancelled || this.#closed ? 'stopping' : 'failed';
+        // Busy is a wait for the old process to release the data
+        // directory, not a terminal failure: stay `starting` while
+        // the busy retry below keeps trying.
+        this.#state =
+          token.cancelled || this.#closed ? 'stopping' : busyWaiting ? 'starting' : 'failed';
         this.#error =
           token.cancelled || this.#closed ? null : { code: safe.code, message: safe.message };
       }
       await this.#dispose(run);
-      // A busy data directory at boot is usually the previous process
-      // still shutting down (Android restart): retry with backoff
-      // instead of staying failed until someone reloads the page.
-      if (safe.code === 'MAGPIE_DATA_BUSY' && !(token.cancelled || this.#closed))
-        this.#scheduleRestart();
+      if (busyWaiting) this.#scheduleBusyRetry();
       throw safe;
     }
   }
@@ -902,6 +983,7 @@ export class EmbeddedMagpieRuntime {
 
   stop() {
     this.#desired = false;
+    this.#busyAttempts = 0;
     this.#clearRestartTimer();
     if (this.#stableTimer) clearTimeout(this.#stableTimer);
     this.#stableTimer = null;
@@ -1062,8 +1144,20 @@ export class EmbeddedMagpieRuntime {
       response.end(HEADER_PRESETS_JS);
       return;
     }
-    await this.ensureRunning();
-    const run = this.#running();
+    let run;
+    try {
+      await this.ensureRunning();
+      run = this.#running();
+    } catch (error) {
+      // Page navigations get the auto-refreshing waiting page;
+      // API callers keep the JSON error (see sendProxyError).
+      const safe =
+        error instanceof AppError
+          ? error
+          : failure(503, 'MAGPIE_UNAVAILABLE', '内置 Magpie 页面暂不可用。');
+      sendProxyError(request, response, safe.status, safe.code, safe.message);
+      return;
+    }
     const headers = { ...request.headers };
     for (const name of [
       'host',
@@ -1186,22 +1280,12 @@ export class EmbeddedMagpieRuntime {
         void this.#recover(run).then((recovered) => {
           if (recovered && !response.destroyed)
             return this.proxyWeb(request, response, upstreamPath, { prefix, retried: true });
-          if (!response.headersSent)
-            response.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-          if (!response.writableEnded)
-            response.end(
-              JSON.stringify({ error: '内置 Magpie 页面暂不可用。', code: 'MAGPIE_UNAVAILABLE' }),
-            );
+          sendProxyError(request, response, 502, 'MAGPIE_UNAVAILABLE', '内置 Magpie 页面暂不可用。');
           return null;
         });
         return;
       }
-      if (!response.headersSent)
-        response.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      if (!response.writableEnded)
-        response.end(
-          JSON.stringify({ error: '内置 Magpie 页面暂不可用。', code: 'MAGPIE_UNAVAILABLE' }),
-        );
+      sendProxyError(request, response, 502, 'MAGPIE_UNAVAILABLE', '内置 Magpie 页面暂不可用。');
     });
     request.once('aborted', () => upstream.destroy());
     request.pipe(upstream);

@@ -696,7 +696,7 @@ const TOOL_SPECS = [
   {
     tool: 'host_vscreen_create',
     description:
-      '创建虚拟屏（自有桥，Root daemon 自动拉活）：默认 1080x1920@420dpi，可传 width/height/dpi。' +
+      '创建虚拟屏（自有桥，Root daemon 自动拉活）：默认跟随主屏物理尺寸与 Override density，可传 width/height/dpi 覆盖。' +
       '已存在同尺寸直接复用；创建后用 host_vscreen_launch 启动应用、host_vscreen_see 看画面。' +
       '失败时 output 带各档 flags 被拒原因和 daemon 日志，如实告诉用户，不要假装成功。',
     approvalPrompt: '创建后台虚拟屏',

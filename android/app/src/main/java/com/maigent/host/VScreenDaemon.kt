@@ -56,31 +56,91 @@ object VScreenDaemon {
     const val SOCKET_NAME = "maigent.vscreen"
     private const val IDLE_EXIT_MS = 30 * 60 * 1000L
 
-    // DisplayManager VIRTUAL_DISPLAY_FLAG_* values; several are
-    // hidden constants, so literals with names. Tried richest
-    // first, falling back to plain PUBLIC; the flags that actually
-    // worked are reported in status so a HyperOS refusal is
+    // DisplayManager VIRTUAL_DISPLAY_FLAG_* values. Several are
+    // hidden constants, so resolve each by reflection from
+    // DisplayManager and fall back to the known literal when the
+    // field is absent on this Android version (3.3.1, aligning
+    // with the DSHA virtual-display handbook's flag set — idea
+    // only, own implementation). Tried richest first, falling
+    // back to the device-proven 2369 tier and then plain PUBLIC;
+    // the flags that actually worked, plus why richer tiers were
+    // refused, are reported in status so a HyperOS refusal is
     // diagnosable from the tool result alone.
-    private const val FLAG_PUBLIC = 1 shl 0
-    private const val FLAG_SECURE = 1 shl 2
-    private const val FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD = 1 shl 5
-    private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
-    private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
-    private const val FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
-    private const val FLAG_TRUSTED = 1 shl 10
-    private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
-    private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
+    private fun flagConstant(name: String, fallback: Int): Int = try {
+        DisplayManager::class.java.getField(name).getInt(null)
+    } catch (_: Exception) {
+        fallback
+    }
 
-    private val FLAG_ATTEMPTS = listOf(
-        FLAG_PUBLIC or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or
-            FLAG_ALWAYS_UNLOCKED or FLAG_CAN_SHOW_WITH_INSECURE_KEYGUARD or
-            FLAG_SUPPORTS_TOUCH or FLAG_DESTROY_CONTENT_ON_REMOVAL or
-            FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or FLAG_SECURE,
-        FLAG_PUBLIC or FLAG_OWN_DISPLAY_GROUP or FLAG_SUPPORTS_TOUCH or
-            FLAG_DESTROY_CONTENT_ON_REMOVAL,
-        FLAG_PUBLIC or FLAG_SUPPORTS_TOUCH,
-        FLAG_PUBLIC,
-    )
+    private val FLAG_PUBLIC by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_PUBLIC", 1 shl 0)
+    }
+    private val FLAG_OWN_CONTENT_ONLY by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY", 1 shl 3)
+    }
+    private val FLAG_SUPPORTS_TOUCH by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH", 1 shl 6)
+    }
+    private val FLAG_DESTROY_CONTENT_ON_REMOVAL by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL", 1 shl 8)
+    }
+    private val FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS", 1 shl 9)
+    }
+    private val FLAG_TRUSTED by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_TRUSTED", 1 shl 10)
+    }
+    private val FLAG_OWN_DISPLAY_GROUP by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP", 1 shl 11)
+    }
+    private val FLAG_ALWAYS_UNLOCKED by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED", 1 shl 12)
+    }
+    // Android 14+ focus isolation (3.3.0): OWN_FOCUS gives the
+    // vscreen its own focus, STEAL_TOP_FOCUS_DISABLED stops it
+    // clearing the main display's focused window. Without the
+    // pair, tapping the vscreen stole the single system IME
+    // connection from the main screen mid-typing (evidence
+    // 2026-12-23: HIDE_SOFT_INPUT from display 17, typed text
+    // landing in the vscreen calculator).
+    private val FLAG_OWN_FOCUS by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_OWN_FOCUS", 1 shl 14)
+    }
+    private val FLAG_STEAL_TOP_FOCUS_DISABLED by lazy {
+        flagConstant("VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED", 1 shl 16)
+    }
+
+    // Ladder (3.3.1): handbook-aligned set first — PUBLIC |
+    // OWN_CONTENT_ONLY | DECORATIONS | TRUSTED | OWN_FOCUS |
+    // STEAL_TOP_FOCUS_DISABLED | ALWAYS_UNLOCKED |
+    // OWN_DISPLAY_GROUP — without the SECURE /
+    // CAN_SHOW_WITH_INSECURE_KEYGUARD extras the 3.3.0 richest
+    // tier carried (suspects in that tier's on-device refusal:
+    // flags landed on 2369). Then drop one isolation feature at
+    // a time; the 2369 tier (PUBLIC | OWN_DISPLAY_GROUP |
+    // SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL) is the
+    // known-good floor from the real device.
+    private val FLAG_ATTEMPTS: List<Int> by lazy {
+        val handbook = FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or
+            FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or FLAG_TRUSTED or
+            FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED or
+            FLAG_ALWAYS_UNLOCKED or FLAG_OWN_DISPLAY_GROUP
+        listOf(
+            handbook,
+            handbook and FLAG_STEAL_TOP_FOCUS_DISABLED.inv(),
+            handbook and FLAG_OWN_FOCUS.inv() and
+                FLAG_STEAL_TOP_FOCUS_DISABLED.inv(),
+            FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or
+                FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or FLAG_TRUSTED or
+                FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED,
+            FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_TRUSTED or
+                FLAG_OWN_DISPLAY_GROUP or FLAG_ALWAYS_UNLOCKED,
+            FLAG_PUBLIC or FLAG_OWN_DISPLAY_GROUP or FLAG_SUPPORTS_TOUCH or
+                FLAG_DESTROY_CONTENT_ON_REMOVAL,
+            FLAG_PUBLIC or FLAG_SUPPORTS_TOUCH,
+            FLAG_PUBLIC,
+        ).distinct()
+    }
 
     private lateinit var token: String
     private lateinit var context: Context
@@ -94,6 +154,7 @@ object VScreenDaemon {
     private var height = 0
     private var dpi = 0
     private var flagsUsed = 0
+    @Volatile private var flagErrors = ""
     private var lastLaunchedPackage = ""
     @Volatile private var imePolicy = "unset"
     @Volatile private var lastInputRoute = ""
@@ -239,6 +300,7 @@ object VScreenDaemon {
             .put("height", height)
             .put("dpi", dpi)
             .put("flags", flagsUsed)
+            .put("flagErrors", flagErrors)
             .put("lastLaunchedPackage", lastLaunchedPackage)
             .put("imePolicy", imePolicy)
             .put("lastInputRoute", lastInputRoute)
@@ -262,6 +324,7 @@ object VScreenDaemon {
         height = 0
         dpi = 0
         flagsUsed = 0
+        flagErrors = ""
         lastLaunchedPackage = ""
         imePolicy = "unset"
         latestFrame?.recycle()
@@ -269,10 +332,40 @@ object VScreenDaemon {
         frameAt = 0
     }
 
+    /**
+     * Default geometry follows the physical screen (3.3.1):
+     * `wm size` Physical size, and `wm density` with Override
+     * density preferred over Physical — when the user changed
+     * display scaling, the physical density makes vscreen UI
+     * scale wrong and taps land offset. Explicit args win;
+     * probe failure falls back to 1080x1920@420.
+     */
+    private fun probeGeometry(): Triple<Int, Int, Int> {
+        var w = 1080
+        var h = 1920
+        var dpi = 420
+        val size = runShell(listOf("wm", "size"), 5_000).output
+        Regex("""Physical size:\s*(\d+)x(\d+)""").find(size)?.let {
+            w = it.groupValues[1].toInt()
+            h = it.groupValues[2].toInt()
+        }
+        val density = runShell(listOf("wm", "density"), 5_000).output
+        val override = Regex("""Override density:\s*(\d+)""").find(density)
+        val physical = Regex("""Physical density:\s*(\d+)""").find(density)
+        (override ?: physical)?.let { dpi = it.groupValues[1].toInt() }
+        return Triple(w, h, dpi)
+    }
+
     private fun create(args: JSONObject): JSONObject {
-        val wantWidth = args.optInt("width", 1080).coerceIn(320, 2160)
-        val wantHeight = args.optInt("height", 1920).coerceIn(320, 3840)
-        val wantDpi = args.optInt("dpi", 420).coerceIn(120, 640)
+        val probed = if (!args.has("width") || !args.has("height") ||
+            !args.has("dpi")
+        ) probeGeometry() else null
+        val wantWidth = args.optInt("width", probed?.first ?: 1080)
+            .coerceIn(320, 2160)
+        val wantHeight = args.optInt("height", probed?.second ?: 1920)
+            .coerceIn(320, 3840)
+        val wantDpi = args.optInt("dpi", probed?.third ?: 420)
+            .coerceIn(120, 640)
         synchronized(lock) {
             if (display != null && width == wantWidth && height == wantHeight && dpi == wantDpi) {
                 return ok("虚拟屏已存在：displayId=$displayId ${width}x$height@$dpi", statusValue())
@@ -302,6 +395,7 @@ object VScreenDaemon {
                     height = wantHeight
                     dpi = wantDpi
                     flagsUsed = flags
+                    flagErrors = errors.joinToString("；")
                     applyImePolicyLocked()
                     return ok(
                         "虚拟屏已创建：displayId=$displayId ${width}x$height@$dpi（flags=$flags）",
@@ -322,6 +416,10 @@ object VScreenDaemon {
 
     @Volatile private var lastFrameCopyAt = 0L
 
+    // ImageReader drain (confirmed 3.3.1): every delivered
+    // frame is acquired and closed on all paths below —
+    // including the throttle drop — so the 2-image buffer never
+    // starves and the vscreen picture cannot freeze.
     private fun onFrame(imageReader: ImageReader) {
         val image: Image = try {
             imageReader.acquireLatestImage() ?: return
@@ -363,38 +461,125 @@ object VScreenDaemon {
 
 
     /**
-     * Keep the IME off the virtual display (3.2.4). Without a
-     * display IME policy, tapping the vscreen moved input focus
-     * there and the user's main-screen IME committed its composing
-     * text into the vscreen app (calculator lines polluted with
-     * fragments like 「7+8悬浮窗你」/「0要我切」) while interrupting
-     * typing on the main screen. DISPLAY_IME_POLICY_HIDE (2) via
-     * shell cmd first, then InputMethodManager reflection; the
-     * outcome is reported in status, never assumed.
+     * Display IME policy (3.3.1). Without one, tapping the
+     * vscreen moved input focus there and the user's main-screen
+     * IME committed its composing text into the vscreen app
+     * (calculator polluted with fragments) while interrupting
+     * main-screen typing (device evidence 2026-12-23).
+     *
+     * LOCAL (0) vs HIDE (2) trade-off: LOCAL keeps the IME
+     * window on the vscreen itself — right when the display has
+     * OWN_FOCUS + its own display group, so its focus/IME target
+     * is independent and the main screen is untouched (the DSHA
+     * handbook's proven combination on this device class), and
+     * vscreen apps can still raise a keyboard. HIDE forbids an
+     * IME connection for the display at all — the platform
+     * equivalent of a dummy IME (the system runs a single IME,
+     * so a literal fake IME would take the main keyboard too) —
+     * stronger main-screen protection, but no vscreen keyboard.
+     * Agent text goes through injection/clipboard either way.
+     * So: OWN_FOCUS tier -> LOCAL; degraded flags without
+     * OWN_FOCUS -> HIDE, because there focus is shared and
+     * protecting main-screen typing wins.
+     *
+     * Route: WindowManagerGlobal.getWindowManagerService()
+     * first (handbook route), then IWindowManager via
+     * ServiceManager, then the WindowManager service, then the
+     * shell cmd. setDisplayImePolicy lives on IWindowManager —
+     * reflecting it on InputMethodManager guaranteed
+     * NoSuchMethodException (device, 2026-12-23). Invoke through
+     * the interface class, not the proxy's class. Verify by
+     * readback where possible; report in status, never assume.
      */
     private fun applyImePolicyLocked() {
         if (displayId < 0) return
+        val ownFocus = flagsUsed and FLAG_OWN_FOCUS != 0
+        val policy = if (ownFocus) 0 else 2
+        val label = if (ownFocus) "local" else "hide"
+        val errors = mutableListOf<String>()
+
+        fun tryWindowManager(name: String, wm: Any): Boolean {
+            val iface = Class.forName("android.view.IWindowManager")
+            iface.getMethod(
+                "setDisplayImePolicy",
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            ).invoke(wm, displayId, policy)
+            val readback = iface.getMethod(
+                "getDisplayImePolicy", Int::class.javaPrimitiveType,
+            ).invoke(wm, displayId) as? Int
+            if (readback == policy) {
+                imePolicy = "$label($name)"
+                return true
+            }
+            errors += "$name:readback=$readback"
+            return false
+        }
+
+        // 1. WindowManagerGlobal.getWindowManagerService().
+        try {
+            val global = Class.forName("android.view.WindowManagerGlobal")
+            val wm = global.getMethod("getWindowManagerService").invoke(null)
+            if (wm != null && tryWindowManager("windowmanagerglobal", wm)) return
+            if (wm == null) errors += "windowmanagerglobal:null"
+        } catch (e: Exception) {
+            errors += "windowmanagerglobal:${rootCauseName(e)}"
+        }
+
+        // 2. IWindowManager binder straight from ServiceManager.
+        try {
+            val sm = Class.forName("android.os.ServiceManager")
+            val binder = sm.getMethod("getService", String::class.java)
+                .invoke(null, "window")
+            val stub = Class.forName("android.view.IWindowManager\$Stub")
+            val wm = stub.getMethod("asInterface", android.os.IBinder::class.java)
+                .invoke(null, binder)
+            if (wm != null && tryWindowManager("iwindowmanager", wm)) return
+            if (wm == null) errors += "iwindowmanager:null"
+        } catch (e: Exception) {
+            errors += "iwindowmanager:${rootCauseName(e)}"
+        }
+
+        // 3. WindowManager system service reflection.
+        try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE)
+            wm.javaClass.getMethod(
+                "setDisplayImePolicy",
+                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+            ).invoke(wm, displayId, policy)
+            val readback = wm.javaClass.getMethod(
+                "getDisplayImePolicy", Int::class.javaPrimitiveType,
+            ).invoke(wm, displayId) as? Int
+            if (readback == policy) {
+                imePolicy = "$label(windowmanager)"
+                return
+            }
+            errors += "windowmanager:readback=$readback"
+        } catch (e: Exception) {
+            errors += "windowmanager:${rootCauseName(e)}"
+        }
+
+        // 4. Shell cmd (no readback available; label unverified).
         val shell = runShell(
             listOf("cmd", "input_method", "set-display-ime-policy",
-                displayId.toString(), "2"),
+                displayId.toString(), policy.toString()),
             5_000,
         )
         if (shell.exitCode == 0 && !shell.output.contains("Unknown", true) &&
             !shell.output.contains("Exception", true)
         ) {
-            imePolicy = "hide(shell)"
+            imePolicy = "$label(shell,unverified)"
             return
         }
-        imePolicy = try {
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE)
-            imm.javaClass.getMethod(
-                "setDisplayImePolicy",
-                Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-            ).invoke(imm, displayId, 2)
-            "hide(reflection)"
-        } catch (e: Exception) {
-            "failed:${e.javaClass.simpleName}"
+        errors += "shell:exit=${shell.exitCode}"
+        imePolicy = "failed:" + errors.joinToString(",")
+    }
+
+    private fun rootCauseName(e: Exception): String {
+        var cause: Throwable = e
+        while (cause.cause != null && cause.cause !== cause) {
+            cause = cause.cause!!
         }
+        return cause.javaClass.simpleName
     }
 
     /**

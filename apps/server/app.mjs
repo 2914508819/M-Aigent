@@ -12,7 +12,7 @@ import { MagpieAdapter } from './magpie-adapter.mjs';
 import { AppError } from './errors.mjs';
 import { ChatStore } from './chat-store.mjs';
 import { createAboutService } from './about-update.mjs';
-import { scheduleSelfRestart } from './restart.mjs';
+import { scheduleSelfRestart, consumeRestartLock } from './restart.mjs';
 import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
@@ -460,7 +460,7 @@ export async function createApp(options = {}) {
   // exit their host process.
   const restartService =
     options.selfRestart === true
-      ? async () => {
+      ? async (wake) => {
           const address = appRef?.address();
           if (!address || typeof address !== 'object')
             throw new Error('服务尚未监听，无法确定重启端口。');
@@ -469,6 +469,7 @@ export async function createApp(options = {}) {
             dataDirectory: adapter.dataDirectory ?? dataDirectory,
             host: address.address,
             port: address.port,
+            wake,
           });
           // Give the HTTP response time to flush, then shut down cleanly
           // and exit so the guardian can take over the port.
@@ -1371,7 +1372,23 @@ export async function createApp(options = {}) {
           : item.status === 'stopped'
             ? `[子代理交接]「${item.label}」已被停止${seconds}。`
             : `[子代理交接]「${item.label}」运行失败${seconds}：${item.error ?? '未知错误'}`;
-      const body = item.result ? `\n\n子代理回报：\n${item.result.slice(0, 8000)}` : '';
+      // 3.3.3: truncation is stated, never silent. The handoff
+      // carries the first 8000 chars; when the stored result is
+      // longer (or was itself clipped at the 20000 save cap) the
+      // main agent is told the real length and where the rest
+      // lives, instead of summarizing a half result as whole.
+      const resultChars = item.resultChars ?? item.result?.length ?? 0;
+      const handoffTruncated = (item.result?.length ?? 0) > 8000;
+      const truncationNote = handoffTruncated
+        ? `\n\n（交接截断明说：子代理结果共 ${resultChars} 字，此处只带前 8000 字，未完。` +
+          `完整保存的 ${item.result.length} 字在状态页该子代理记录与子会话里；` +
+          '汇总前先意识到后半段没看到，不要把半截当完整结论。）'
+        : item.resultTruncated
+          ? `\n\n（结果保存截断明说：子代理结果共 ${resultChars} 字，保存上限 20000 字，尾部已截掉。）`
+          : '';
+      const body = item.result
+        ? `\n\n子代理回报：\n${item.result.slice(0, 8000)}${truncationNote}`
+        : '';
       const text =
         `${head}${body}\n\n` +
         '这是后台子代理交回给你的结果，不是用户消息，也不要原样转发或复述子代理的任务流。' +
@@ -1462,6 +1479,29 @@ export async function createApp(options = {}) {
     onError: options.onError ?? console.error,
   });
   await taskBoard.initialize();
+
+  // Restart judgment lock (3.3.3): AI self-restart wakes its
+  // conversation once the new process is up; user restart (or a
+  // stale/absent lock) is a normal start, no wake. The wake note
+  // is hidden, deterministic-id, delivered TO the agent.
+  try {
+    const lock = consumeRestartLock(adapter.dataDirectory ?? dataDirectory);
+    if (lock?.kind === 'ai' && lock.conversationId) {
+      const messageId = `self-restart-wake-${lock.id}`;
+      const text =
+        '[自重启唤醒] M-Aigent 服务已按你的请求自重启完成。' +
+        (lock.message ? `你重启前留的话：${lock.message}` : '继续重启前的工作。');
+      const saved = await chatStore.appendUserMessage(
+        lock.conversationId,
+        { id: messageId, text },
+        { hidden: true },
+      );
+      if (!saved.replayed)
+        void wakeConversation(lock.conversationId, messageId, { kind: 'restart' });
+    }
+  } catch (error) {
+    (options.onError ?? console.error)(error);
+  }
 
   // Shared SSE model reply for a fresh send and for regenerate/retry
   // (which persists as a new version of the same assistant message).
@@ -1941,7 +1981,20 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
           const payload = await readJson(request, bodyLimit);
-          fields(payload, []);
+          // 3.3.3 judgment lock: only the restart endpoint takes
+          // an optional wake note (AI self-restart). Everything
+          // else stays field-free; a plain restart is the user's.
+          fields(
+            payload,
+            pathname === '/api/about/restart' ? ['initiator', 'conversationId', 'message'] : [],
+          );
+          if (
+            pathname === '/api/about/restart' &&
+            payload.initiator !== undefined &&
+            payload.initiator !== 'ai' &&
+            payload.initiator !== 'user'
+          )
+            throw new AppError(400, 'INVALID_RESTART', 'initiator 仅接受 ai 或 user。');
           const action =
             pathname === '/api/about/check-app-update'
               ? 'checkAppUpdate'
@@ -1950,7 +2003,18 @@ export async function createApp(options = {}) {
                 : pathname === '/api/about/restart'
                   ? 'restartApp'
                   : 'updateMagpie';
-          sendJson(response, 200, { ...(await aboutService[action]()), bootId });
+          sendJson(response, 200, {
+            ...(await aboutService[action](
+              action === 'restartApp'
+                ? {
+                    initiator: payload.initiator,
+                    conversationId: payload.conversationId,
+                    message: payload.message,
+                  }
+                : undefined,
+            )),
+            bootId,
+          });
         } else if (pathname === '/api/model-gateway') {
           allowMethod(request, response, ['GET']);
           gatewayQuery(request, origin);
@@ -2145,6 +2209,12 @@ export async function createApp(options = {}) {
           // The task must bind to a real conversation, not a stale id.
           await chatStore.getConversation(payload.conversationId);
           sendJson(response, 201, { task: await taskBoard.createTask(payload) });
+        } else if (pathname === '/api/task-board/clear-finished') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['conversationId'], '清理已完成任务请求');
+          sendJson(response, 200, await taskBoard.clearFinished(payload.conversationId));
         } else if (/^\/api\/task-board\/tasks\/[^/]+\/(run|cancel)$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
@@ -2259,6 +2329,14 @@ export async function createApp(options = {}) {
           allowMethod(request, response, ['GET']);
           const context = await capabilities.resolveContext(conversationId());
           sendJson(response, 200, await capabilities.skills.list(context));
+        } else if (pathname === '/api/skills/import') {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['source', 'kind'], '导入技能请求');
+          if (!capabilities.skillImporter)
+            throw new AppError(503, 'SKILL_IMPORT_UNAVAILABLE', '技能导入未启用。');
+          sendJson(response, 201, await capabilities.skillImporter.importSkill(payload));
         } else if (pathname === '/api/mcp/connections') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, { connections: capabilities.mcp.listConnections() });

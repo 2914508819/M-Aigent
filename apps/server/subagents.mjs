@@ -275,6 +275,8 @@ export class SubagentManager {
           });
           this.#touch(item);
           if (outcome?.conversationId) item.conversationId = outcome.conversationId;
+          item.resultChars = typeof outcome?.content === 'string' ? outcome.content.length : 0;
+          item.resultTruncated = item.resultChars > 20000;
           item.result = clip(outcome?.content ?? '', 20000) || null;
           if (controller.signal.aborted) throw stopped();
           if (!live.inbox.length) break;
@@ -287,6 +289,8 @@ export class SubagentManager {
           item.status = 'stopped';
           item.error = '子代理已被停止。';
           if (typeof error?.partialContent === 'string' && error.partialContent.trim())
+            item.resultChars = error.partialContent.length;
+            item.resultTruncated = item.resultChars > 20000;
             item.result = clip(error.partialContent, 20000);
         } else {
           item.status = 'failed';
@@ -295,6 +299,8 @@ export class SubagentManager {
             1000,
           );
           if (typeof error?.partialContent === 'string' && error.partialContent.trim())
+            item.resultChars = error.partialContent.length;
+            item.resultTruncated = item.resultChars > 20000;
             item.result = clip(error.partialContent, 20000);
         }
         if (error?.conversationId) item.conversationId = error.conversationId;

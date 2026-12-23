@@ -18,6 +18,11 @@ import { AppError } from './errors.mjs';
 
 const MAX_TASKS = 200;
 const MAX_GOALS = 200;
+// 3.3.3 cleanup: finished tasks are history, not a growing pile.
+// Keep the newest few per board for the 任务 tab to show, prune
+// the rest automatically when a task finishes / on boot.
+const KEEP_FINISHED = 20;
+const FINISHED = ['done', 'failed', 'cancelled'];
 const PUMP_INTERVAL_MS = 2_000;
 
 function fail(code, message, status = 400) {
@@ -76,6 +81,7 @@ export class TaskBoard {
         changed = true;
       }
     }
+    if (this.pruneFinished()) changed = true;
     if (changed) await this.save();
     this.timer = setInterval(() => this.pump(), PUMP_INTERVAL_MS);
     this.timer.unref?.();
@@ -154,14 +160,47 @@ export class TaskBoard {
     return { ...task };
   }
 
+  // Drop all but the newest KEEP_FINISHED finished tasks.
+  // Returns true when something was removed.
+  pruneFinished() {
+    const finished = this.tasks.filter((task) => FINISHED.includes(task.status));
+    if (finished.length <= KEEP_FINISHED) return false;
+    const drop = new Set(finished.slice(0, finished.length - KEEP_FINISHED).map((t) => t.id));
+    this.tasks = this.tasks.filter((task) => !drop.has(task.id));
+    return true;
+  }
+
+  // 3.3.3: deleting a running task no longer 409s. The run itself
+  // cannot be un-started (its message is already in the
+  // conversation), so the delete is recorded and the record is
+  // removed the moment execution ends — 完成后自动清理.
   async deleteTask(id) {
     const index = this.tasks.findIndex((item) => item.id === id);
     if (index < 0) fail('TASK_NOT_FOUND', '任务不存在。', 404);
-    if (this.tasks[index].status === 'running')
-      fail('TASK_RUNNING', '任务正在执行，不能删除。', 409);
+    const task = this.tasks[index];
+    if (task.status === 'running') {
+      task.deleteRequested = true;
+      await this.save();
+      return { deleted: false, pendingDelete: true };
+    }
     this.tasks.splice(index, 1);
     await this.save();
     return { deleted: true };
+  }
+
+  // One-click cleanup for the 任务 tab: remove every finished
+  // task (optionally only one conversation's), never queued or
+  // running ones.
+  async clearFinished(conversationId) {
+    const before = this.tasks.length;
+    this.tasks = this.tasks.filter(
+      (task) =>
+        !FINISHED.includes(task.status) ||
+        (conversationId !== undefined && task.conversationId !== conversationId),
+    );
+    const removed = before - this.tasks.length;
+    if (removed) await this.save();
+    return { removed };
   }
 
   async createGoal({ projectId, title, note }) {
@@ -241,6 +280,10 @@ export class TaskBoard {
     } finally {
       task.endedAt = new Date().toISOString();
       this.running.delete(task.id);
+      // Delete-while-running (3.3.3): the record goes away now
+      // that execution has ended, instead of lingering as done.
+      if (task.deleteRequested) this.tasks = this.tasks.filter((item) => item.id !== task.id);
+      this.pruneFinished();
       await this.save().catch((error) => this.onError(error));
       this.pump();
     }

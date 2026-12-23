@@ -10,6 +10,7 @@ import { createLocalSystemBridge } from './local-system-bridge.mjs';
 import { ToolRuntime } from './tool-runtime.mjs';
 import { ToolJournal } from './tool-journal.mjs';
 import { SkillRegistry } from './skills.mjs';
+import { createSkillImporter } from './skill-import.mjs';
 import { McpConnections } from './mcp-client.mjs';
 import { workspaceToolDefinitions } from './workspace-tools.mjs';
 import { computeToolDefinitions } from './compute-tools.mjs';
@@ -80,8 +81,24 @@ export async function createCapabilityService(options) {
   const { adapter, chatStore, dataDirectory } = options;
   const config = await loadConfig(options.configPath ?? process.env.MAIGENT_CAPABILITIES_CONFIG);
   const bridges = new BridgeRegistry();
+  // Imported skills (3.3.3 npm/git 拉取) live in the data
+  // directory and are scanned fresh on every list, so an import
+  // is loadable immediately. Explicit skillRoots (tests) stay
+  // exact; otherwise imported joins bundled/configured roots.
+  const skillImporter =
+    options.skillImporter ??
+    (dataDirectory
+      ? createSkillImporter({ dataDirectory, fetchImpl: options.skillImportFetch })
+      : null);
   const skills = new SkillRegistry({
-    roots: options.skillRoots ?? config.skills ?? [{ id: 'bundled', directory: bundledSkills }],
+    roots:
+      options.skillRoots ??
+      [
+        ...(config.skills ?? [{ id: 'bundled', directory: bundledSkills }]),
+        ...(skillImporter
+          ? [{ id: 'imported', directory: skillImporter.importedDirectory }]
+          : []),
+      ],
   });
   const mcp = new McpConnections();
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
@@ -231,6 +248,26 @@ export async function createCapabilityService(options) {
       outputSchema: { type: 'object' },
       execute: (args, context) => skills.readResource(args, context),
     });
+    if (skillImporter)
+      runtime.registerBuiltin({
+        id: 'skill.import',
+        name: 'skill_import',
+        sideEffects: 'write',
+        risk: 'write',
+        description:
+          '从 git（GitHub 地址）或 npm 拉取导入技能包，装进导入技能库后立即可用。不执行包内脚本。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            source: { type: 'string', minLength: 1, maxLength: 500 },
+            kind: { type: 'string', enum: ['git', 'npm'] },
+          },
+          required: ['source'],
+          additionalProperties: false,
+        },
+        outputSchema: { type: 'object' },
+        execute: (args) => skillImporter.importSkill(args),
+      });
     for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
       runtime.registerBuiltin(definition);
     // Compute tools (http/json/script/sqlite): registered capabilities
@@ -342,6 +379,7 @@ export async function createCapabilityService(options) {
     runtime,
     bridges,
     skills,
+    skillImporter,
     mcp,
     journal,
     toolSettings,

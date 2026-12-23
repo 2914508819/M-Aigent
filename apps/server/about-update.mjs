@@ -319,7 +319,7 @@ export function createAboutService({
     });
   }
 
-  async function restartApp() {
+  async function restartApp(wake) {
     return withLock('重启 M-Aigent', async () => {
       if (typeof restartService !== 'function')
         return {
@@ -329,7 +329,7 @@ export function createAboutService({
             '当前运行方式不支持自动重启。请手动重启服务（运行启动脚本 start.sh / start.bat，或在终端重新 npm start）。',
         };
       try {
-        await restartService();
+        await restartService(wake);
       } catch (error) {
         return {
           kind: 'restart-failed',

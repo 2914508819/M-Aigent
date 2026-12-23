@@ -36,6 +36,66 @@ object VScreenEngine {
         "host.vscreen.close" to "close",
     )
 
+    // Watchdog (3.3.3): the daemon used to stay dead after a
+    // crash (SIGABRT -> stopped forever) until the next tool
+    // call happened to revive it, and the crash log never
+    // reached status. Now: while a display is expected alive, a
+    // probe thread watches the daemon; an unexpected death
+    // inside the activity window revives the daemon (the display
+    // itself is gone — that is reported, not faked), records
+    // the crash log tail, and status carries both. Idle exit
+    // (30 min without real commands) is respected: past the
+    // window the watchdog stands down instead of fighting it.
+    @Volatile private var expectedDisplay = false
+    @Volatile private var lastRealCommandAt = 0L
+    @Volatile private var watchdogRunning = false
+    @Volatile private var restartCount = 0
+    @Volatile private var lastCrashAt = 0L
+    @Volatile private var lastCrashLog = ""
+    private const val WATCHDOG_WINDOW_MS = 25 * 60 * 1000L
+
+    private fun watchdogValue(): JSONObject = JSONObject()
+        .put("restartCount", restartCount)
+        .put("lastCrashAt", lastCrashAt)
+        .put("lastCrashLog", lastCrashLog)
+
+    private fun noteStatus(status: JSONObject?) {
+        val value = status?.optJSONObject("value") ?: return
+        if (value.has("displayCreated"))
+            expectedDisplay = value.optBoolean("displayCreated")
+    }
+
+    private fun startWatchdog(context: Context) {
+        if (watchdogRunning) return
+        watchdogRunning = true
+        val appContext = context.applicationContext
+        Thread({
+            try {
+                while (expectedDisplay) {
+                    Thread.sleep(5_000)
+                    if (!expectedDisplay) break
+                    if (System.currentTimeMillis() - lastRealCommandAt > WATCHDOG_WINDOW_MS)
+                        break // idle exit territory: stand down
+                    if (daemonStatus(appContext) != null) continue
+                    // Unexpected death while a display was alive.
+                    lastCrashAt = System.currentTimeMillis()
+                    lastCrashLog = daemonLogTail(appContext)
+                    expectedDisplay = false
+                    var revived = false
+                    repeat(3) {
+                        if (!revived && ensureDaemon(appContext) != null) revived = true
+                        if (!revived) Thread.sleep(2_000)
+                    }
+                    if (revived) restartCount += 1
+                    break
+                }
+            } catch (_: Exception) {
+            } finally {
+                watchdogRunning = false
+            }
+        }, "vscreen-watchdog").apply { isDaemon = true }.start()
+    }
+
     private fun ok(output: String, value: Any? = null): JSONObject {
         val obj = JSONObject().put("ok", true).put("state", "succeeded")
             .put("code", "OK").put("output", output)
@@ -240,9 +300,16 @@ object VScreenEngine {
         )
         // status/close never launch the daemon just to answer.
         if (cmd == "status") {
-            return daemonStatus(context) ?: ok(
-                "虚拟屏 daemon 未运行，虚拟屏未创建（host_vscreen_create 会自动拉活）",
-                JSONObject().put("daemonRunning", false).put("displayCreated", false),
+            val status = daemonStatus(context)
+            if (status != null) {
+                status.optJSONObject("value")?.put("watchdog", watchdogValue())
+                return status
+            }
+            return ok(
+                "虚拟屏 daemon 未运行，虚拟屏未创建（host_vscreen_create 会自动拉活）" +
+                    if (lastCrashLog.isNotEmpty()) "。上次崩溃日志：$lastCrashLog" else "",
+                JSONObject().put("daemonRunning", false).put("displayCreated", false)
+                    .put("watchdog", watchdogValue()),
             )
         }
         if (cmd == "close" && daemonStatus(context) == null) {
@@ -259,10 +326,30 @@ object VScreenEngine {
                     if (log.isNotEmpty()) "。daemon 日志：$log" else "，且无日志输出。",
             )
         }
-        return send(context, cmd, args) ?: fail(
-            "VSCREEN_DAEMON_FAILED",
-            "虚拟屏 daemon 调用中断（可能刚崩溃）：重试一次会自动重新拉活；" +
-                "日志在 $LOG_PATH。",
-        )
+        lastRealCommandAt = System.currentTimeMillis()
+        var result = send(context, cmd, args)
+        if (result == null && cmd != "close") {
+            // Crashed mid-call: record the crash, revive once,
+            // retry the command once instead of failing the tool.
+            lastCrashAt = System.currentTimeMillis()
+            lastCrashLog = daemonLogTail(context)
+            if (ensureDaemon(context) != null) {
+                restartCount += 1
+                result = send(context, cmd, args)
+            }
+        }
+        if (result == null) {
+            expectedDisplay = false
+            return fail(
+                "VSCREEN_DAEMON_FAILED",
+                "虚拟屏 daemon 调用中断（已自动拉活重试仍失败）" +
+                    if (lastCrashLog.isNotEmpty()) "。崩溃日志：$lastCrashLog"
+                    else "，日志在 $LOG_PATH。",
+            )
+        }
+        if (cmd == "close") expectedDisplay = false else noteStatus(result)
+        if (expectedDisplay) startWatchdog(context)
+        result.optJSONObject("value")?.put("watchdog", watchdogValue())
+        return result
     }
 }

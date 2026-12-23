@@ -1202,7 +1202,10 @@ export class EmbeddedMagpieRuntime {
       delete headers['if-modified-since'];
     }
     // Magpie's own-page guard compares Origin/Referer with its Host.
-    if (headers.origin) headers.origin = `http://127.0.0.1:${run.webPort}`;
+    // Origin: null is a sandboxed plugin page's opaque origin; Magpie's
+    // page service accepts only that exact value, so pass it through.
+    if (headers.origin && headers.origin !== 'null')
+      headers.origin = `http://127.0.0.1:${run.webPort}`;
     if (headers.referer) {
       try {
         const referer = new URL(headers.referer);
@@ -1335,7 +1338,13 @@ export class EmbeddedMagpieRuntime {
       }
       lines.push(`host: 127.0.0.1:${run.webPort}`);
       lines.push(`cookie: ${run.cookie}`);
-      if (request.headers.origin) lines.push(`origin: http://127.0.0.1:${run.webPort}`);
+      // Keep a sandboxed plugin page's Origin: null as-is (see proxyWeb).
+      if (request.headers.origin)
+        lines.push(
+          request.headers.origin === 'null'
+            ? 'origin: null'
+            : `origin: http://127.0.0.1:${run.webPort}`,
+        );
       upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
       if (head?.length) upstream.write(head);
       upstream.pipe(socket);

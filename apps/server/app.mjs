@@ -108,25 +108,6 @@ function requestLocation(request) {
   } catch {
     throw new AppError(400, 'INVALID_HOST', '请求 Host 格式错误。');
   }
-  if (request.headers.origin !== undefined) {
-    let origin;
-    try {
-      origin = new URL(request.headers.origin);
-    } catch {
-      /* handled below */
-    }
-    if (
-      !origin ||
-      origin.origin === 'null' ||
-      origin.origin !== base.origin ||
-      origin.username ||
-      origin.password ||
-      origin.pathname !== '/' ||
-      origin.search ||
-      origin.hash
-    )
-      throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
-  }
   const target = request.url ?? '/';
   if (!target.startsWith('/') || target.startsWith('//'))
     throw new AppError(400, 'INVALID_PATH', '请求路径格式错误。');
@@ -135,6 +116,32 @@ function requestLocation(request) {
     pathname = decodeURIComponent(target.split('?')[0]);
   } catch {
     throw new AppError(400, 'INVALID_PATH', '请求路径包含错误的编码。');
+  }
+  if (request.headers.origin !== undefined) {
+    // A Magpie plugin page's sandboxed frame sends Origin: null; its
+    // token path is the credential Magpie enforces (3.3.5). Everywhere
+    // else an opaque or foreign origin stays refused.
+    const pluginPagePath =
+      pathname.startsWith('/_magpie/plugin/') || pathname.startsWith('/magpie/_magpie/plugin/');
+    if (!(pluginPagePath && request.headers.origin === 'null')) {
+      let origin;
+      try {
+        origin = new URL(request.headers.origin);
+      } catch {
+        /* handled below */
+      }
+      if (
+        !origin ||
+        origin.origin === 'null' ||
+        origin.origin !== base.origin ||
+        origin.username ||
+        origin.password ||
+        origin.pathname !== '/' ||
+        origin.search ||
+        origin.hash
+      )
+        throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
+    }
   }
   if (pathname.includes('\0') || pathname.includes('\\'))
     throw new AppError(400, 'INVALID_PATH', '请求路径包含受限字符。');
@@ -1915,12 +1922,24 @@ export async function createApp(options = {}) {
         // Full native Magpie web UI, same-origin under /magpie/. Its page
         // calls absolute /api/* paths, so unknown /api/* (not M-Aigent's
         // own namespaces below) also proxies to the embedded web port.
+        // Plugin pages/panels/icons and artifact links are likewise
+        // absolute /_magpie/plugin/<token>/... and /_magpie/a/... URLs
+        // handed out by Magpie's /api (3.3.5: without this branch they
+        // fell into M-Aigent's static handler as STATIC_NOT_FOUND).
         const magpieProxy =
           typeof modelGateway.proxyWeb === 'function' && modelGateway.webProxyAvailable;
         const proxyWriteAllowed = () =>
           ['GET', 'HEAD', 'OPTIONS'].includes(request.method) ||
           request.headers.origin === origin ||
-          request.headers['sec-fetch-site'] === 'same-origin';
+          request.headers['sec-fetch-site'] === 'same-origin' ||
+          // A plugin page runs in a sandboxed (opaque-origin) frame, so
+          // its service writes carry Origin: null. The per-run token in
+          // the path is the credential and Magpie enforces it (its page
+          // service accepts only Origin: null), so let exactly that
+          // through on the plugin prefix.
+          ((pathname.startsWith('/_magpie/plugin/') ||
+            pathname.startsWith('/magpie/_magpie/plugin/')) &&
+            request.headers.origin === 'null');
         if (pathname === '/magpie') {
           response.writeHead(302, { Location: '/magpie/' });
           response.end();
@@ -1931,6 +1950,14 @@ export async function createApp(options = {}) {
           await modelGateway.proxyWeb(request, response, request.url.slice('/magpie'.length), {
             prefix: '/magpie',
           });
+        } else if (
+          pathname.startsWith('/_magpie/plugin/') ||
+          pathname.startsWith('/_magpie/a/')
+        ) {
+          if (!magpieProxy) throw new AppError(503, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
+          if (!proxyWriteAllowed())
+            throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
+          await modelGateway.proxyWeb(request, response, request.url);
         } else if (pathname === '/api/health') {
           allowMethod(request, response, ['GET']);
           sendJson(response, 200, {
@@ -3113,14 +3140,24 @@ export async function createApp(options = {}) {
   app.on('upgrade', (request, socket, head) => {
     try {
       const { pathname, origin } = requestLocation(request);
-      const sameOrigin = request.headers.origin === undefined || request.headers.origin === origin;
+      // Sandboxed plugin-page frames send Origin: null (see proxyWeb
+      // branch above); their service WebSockets live under the token
+      // path, which Magpie itself guards.
+      const sameOrigin =
+        request.headers.origin === undefined ||
+        request.headers.origin === origin ||
+        (pathname.startsWith('/_magpie/plugin/') && request.headers.origin === 'null');
       if (!sameOrigin || typeof modelGateway.proxyUpgrade !== 'function') {
         socket.destroy();
         return;
       }
       if (pathname.startsWith('/magpie/'))
         modelGateway.proxyUpgrade(request, socket, head, request.url.slice('/magpie'.length));
-      else if (pathname.startsWith('/api/'))
+      else if (
+        pathname.startsWith('/api/') ||
+        pathname.startsWith('/_magpie/plugin/') ||
+        pathname.startsWith('/_magpie/a/')
+      )
         modelGateway.proxyUpgrade(request, socket, head, request.url);
       else socket.destroy();
     } catch {

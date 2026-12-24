@@ -46,6 +46,15 @@ const ERROR_MESSAGES = Object.freeze({
   MAGPIE_INVALID_CONTENT_TYPE: '内置 Magpie 响应格式无效。',
   MAGPIE_INVALID_RESPONSE: 'Magpie 返回的数据结构无效。',
   MAGPIE_MANAGEMENT_FAILED: '内置 Magpie 管理请求失败。',
+  // Without these, safeError rewrote them as MAGPIE_MANAGEMENT_FAILED
+  // and a too-large gateway body read as a broken proxy (3.3.6).
+  MAGPIE_REQUEST_TOO_LARGE: '对话内容太长，超过 Magpie 代理的请求大小限制。',
+  MAGPIE_INVALID_PATH: '内置 Magpie 请求路径无效。',
+  MAGPIE_INVALID_METHOD: '内置 Magpie 请求方法无效。',
+  MAGPIE_INVALID_BODY: '内置 Magpie 请求正文无效。',
+  MAGPIE_INVALID_REQUEST: '内置 Magpie 请求参数无效。',
+  MAGPIE_INVALID_TIMEOUT: '内置 Magpie 请求时限无效。',
+  MAGPIE_INVALID_QUERY: '内置 Magpie 请求查询参数无效。',
   MAGPIE_AUTH_REQUIRED: '内置 Magpie 通道凭据验证失败。',
   MAGPIE_FORBIDDEN: '内置 Magpie 通道权限验证失败。',
   MAGPIE_UNSUPPORTED: '内置 Magpie 当前版本未提供此通道。',
@@ -60,7 +69,19 @@ function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
     /^[a-z][a-z0-9_.-]{0,63}$/u.test(error.code)
       ? error.code
       : null;
-  if (upstreamCode) return failure(502, upstreamCode, `模型网关请求失败（${upstreamCode}）。`);
+  if (upstreamCode) {
+    // Keep the upstream's own reason (e.g. client_not_allowed's
+    // explanation), sanitized — the bare code sent the user hunting
+    // for a proxy bug that was really an upstream refusal.
+    const reason = sanitizeUpstreamMessage(error?.upstreamMessage);
+    return failure(
+      502,
+      upstreamCode,
+      reason
+        ? `模型网关请求失败（${upstreamCode}）：${reason}`
+        : `模型网关请求失败（${upstreamCode}）。`,
+    );
+  }
   const code = own(ERROR_MESSAGES, error?.code) ? error.code : 'MAGPIE_MANAGEMENT_FAILED';
   const status =
     Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599

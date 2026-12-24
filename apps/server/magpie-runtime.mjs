@@ -17,6 +17,13 @@ const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 300_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 1024 * 1024;
+// Gateway inference carries the whole conversation (200 messages x 64k
+// chars, plus base64 images): a long chat easily passes 1MB, and the
+// old shared cap killed it instantly while direct inference (no cap)
+// worked — read on device as "the proxy is broken" (3.3.6). Magpie's
+// own gateway bound is far higher; 64MB covers image rounds without
+// letting a runaway body eat the phone.
+const MAX_GATEWAY_REQUEST_BYTES = 64 * 1024 * 1024;
 const MAX_CONCURRENT = 8;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -463,7 +470,7 @@ function requestOptions(options, gateway = false) {
     }
     if (typeof body !== 'string')
       throw failure(400, 'MAGPIE_INVALID_BODY', '内置 Magpie 请求正文无效。');
-    if (Buffer.byteLength(body) > MAX_REQUEST_BYTES)
+    if (Buffer.byteLength(body) > (gateway ? MAX_GATEWAY_REQUEST_BYTES : MAX_REQUEST_BYTES))
       throw failure(413, 'MAGPIE_REQUEST_TOO_LARGE', '内置 Magpie 请求超过大小限制。');
   }
   return { method, body, timeoutMs: options.timeoutMs, signal: options.signal };

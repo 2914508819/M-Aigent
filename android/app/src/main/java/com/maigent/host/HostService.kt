@@ -75,6 +75,7 @@ class HostService : Service() {
         if (!Prefs.serviceDesired(this)) return
         if (!Components.requiredReady(this)) return
         lastNodeStartAt = System.currentTimeMillis()
+        SourcePull.markPendingBootStarted(this)
         BootLog.append(this, "看门狗拉起 NodeService…")
         val intent = Intent(this, NodeService::class.java)
         try {
@@ -87,7 +88,12 @@ class HostService : Service() {
 
     private fun probe() {
         val desired = Prefs.serviceDesired(this)
-        val healthy = desired && ServiceProbe.isHealthy(Prefs.serviceUrl(this))
+        // Pending slot confirmation must see the new slot's own
+        // version answering, not a still-running old process.
+        val expectedVersion = SourcePull.expectedBootVersion(this)
+        val health = if (desired) ServiceProbe.health(Prefs.serviceUrl(this)) else null
+        val healthy = health != null &&
+            (expectedVersion == null || health.version == expectedVersion)
         if (!desired) {
             // Manual stop disarms: a later app-open / sticky restart
             // must not bring the service back on its own.
@@ -100,8 +106,8 @@ class HostService : Service() {
             unhealthyStreak = 0
         } else if (healthy) {
             unhealthyStreak = 0
-            // A/B slot proved itself.
-            SourcePull.markBootSuccess(this)
+            // A/B slot proved itself (version already matched above).
+            SourcePull.markBootSuccess(this, health?.version)
         } else {
             unhealthyStreak += 1
             // Give a fresh Node process time to unpack/boot before judging;
@@ -109,7 +115,7 @@ class HostService : Service() {
             val sinceStart = System.currentTimeMillis() - lastNodeStartAt
             val backoffMs = minOf(60_000L, 5_000L shl minOf(unhealthyStreak, 4))
             // A/B: pending slot never came up within 2 minutes of
-            // being flipped in -> flip back to last good slot and
+            // its first actual start -> flip back to last good and
             // boot that. The deadline runs from pendingSince, not
             // sinceStart: the backoff restart below resets
             // lastNodeStartAt every ~65s, so sinceStart could never

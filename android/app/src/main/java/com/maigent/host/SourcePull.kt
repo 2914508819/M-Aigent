@@ -109,24 +109,65 @@ object SourcePull {
         readSlotState(context).optBoolean("pendingBoot", false)
 
     /**
-     * When the pending slot was flipped in (epoch ms), 0 when no slot
-     * is pending. The watchdog's boot-failure deadline must be measured
-     * from this stamp, NOT from the last Node (re)start: backoff
-     * restarts reset that clock every ~65s, so a 120s deadline based
-     * on it could never fire and a bad slot was relaunched forever
-     * (3.4.2). A pending state without a stamp (written before the
-     * stamp existed) is stamped now, so it still gets a deadline.
+     * When the pending slot was first actually started (epoch ms),
+     * 0 when no slot is pending or it has not been started yet.
+     * The watchdog's boot-failure deadline runs from this stamp:
+     * NOT from the last Node (re)start (backoff restarts reset that
+     * clock every ~65s, so a 120s deadline based on it could never
+     * fire, 3.4.2) and NOT from when the slot was flipped in
+     * (update now, start 3 minutes later, and the slot was judged
+     * failed ~5s after its first start, 3.4.3). Only
+     * [markPendingBootStarted] stamps it, once, at first start.
+     * A pending state written before pendingStarted existed counts
+     * as not started yet: the clock restarts at its next start,
+     * which can only delay a fallback, never cause a false one.
      */
-    @Synchronized
     fun pendingSince(context: Context): Long {
         val state = readSlotState(context)
         if (!state.optBoolean("pendingBoot", false)) return 0L
-        val since = state.optLong("pendingSince", 0L)
-        if (since > 0L) return since
-        val now = System.currentTimeMillis()
-        state.put("pendingSince", now)
+        if (!state.optBoolean("pendingStarted", false)) return 0L
+        return state.optLong("pendingSince", 0L)
+    }
+
+    /**
+     * First actual start of the pending slot: stamp the fallback
+     * deadline clock. Called from every Node start path; only the
+     * first call after a flip stamps, retries keep the original
+     * stamp so the 120s deadline still fires.
+     */
+    @Synchronized
+    fun markPendingBootStarted(context: Context) {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return
+        if (state.optBoolean("pendingStarted", false)) return
+        state.put("pendingStarted", true)
+        state.put("pendingSince", System.currentTimeMillis())
         writeSlotState(context, state)
-        return now
+    }
+
+    /** Version the running service must report to confirm the pending slot. */
+    fun expectedBootVersion(context: Context): String? =
+        if (pendingBoot(context)) slotVersion(context, activeSlot(context)) else null
+
+    /**
+     * Guard for writes into the inactive slot (update promote,
+     * snapshot rollback): while the active slot is still pending
+     * boot confirmation, the inactive slot holds the last good
+     * version — overwriting it would destroy the only fallback,
+     * so a second failed update could strand the install (3.4.3).
+     * No guard when there is no ready fallback to protect.
+     */
+    fun checkInactiveSlotWritable(context: Context) {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return
+        val active = state.optString("active", "a")
+        val lastGood = state.optString("lastGood", otherSlot(active))
+        if (lastGood == active || !slotReady(context, lastGood)) return
+        error(
+            "槽位 ${active.uppercase()}（${slotVersion(context, active) ?: ""}）尚未确认健康，" +
+                "不能覆盖保底槽位 ${lastGood.uppercase()}（${slotVersion(context, lastGood) ?: ""}）。" +
+                "先启动确认新槽位，或切回旧槽位，再更新。",
+        )
     }
 
     /** Flip active slot. New slot must prove itself via health. */
@@ -137,7 +178,9 @@ object SourcePull {
         state.put("active", slot)
         state.put("pendingBoot", pending)
         state.put("bootAttempts", 0)
-        state.put("pendingSince", if (pending) System.currentTimeMillis() else 0L)
+        // Deadline clock starts at first actual start, not at flip.
+        state.put("pendingStarted", false)
+        state.put("pendingSince", 0L)
         writeSlotState(context, state)
         BootLog.append(
             context,
@@ -146,17 +189,33 @@ object SourcePull {
         )
     }
 
-    /** Health check passed: active slot becomes the last good one. */
+    /**
+     * Health check passed: active slot becomes the last good one.
+     * When [runningVersion] is given it must match the pending
+     * slot's own version (3.4.3): a still-running old process
+     * answering /api/health must not confirm the new slot.
+     * Returns true when the slot was confirmed.
+     */
     @Synchronized
-    fun markBootSuccess(context: Context) {
+    fun markBootSuccess(context: Context, runningVersion: String? = null): Boolean {
         val state = readSlotState(context)
-        if (!state.optBoolean("pendingBoot", false)) return
+        if (!state.optBoolean("pendingBoot", false)) return false
+        val expected = slotVersion(context, state.optString("active", "a"))
+        if (runningVersion != null && expected != null && runningVersion != expected) {
+            BootLog.append(
+                context,
+                "健康检查版本 $runningVersion 与待确认槽位版本 $expected 不一致，不确认（可能还是旧进程）。",
+            )
+            return false
+        }
         state.put("pendingBoot", false)
+        state.put("pendingStarted", false)
         state.put("pendingSince", 0L)
         state.put("lastGood", state.optString("active", "a"))
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
         BootLog.append(context, "槽位 ${state.optString("active").uppercase()} 健康检查通过，确认为可用版本。")
+        return true
     }
 
     /**
@@ -172,6 +231,7 @@ object SourcePull {
         if (lastGood == active || !slotReady(context, lastGood)) return false
         state.put("active", lastGood)
         state.put("pendingBoot", false)
+        state.put("pendingStarted", false)
         state.put("pendingSince", 0L)
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
@@ -497,6 +557,7 @@ object SourcePull {
      */
     fun rollbackTo(context: Context, snapshot: Snapshot) {
         check(File(snapshot.dir, "apps/server/server.mjs").isFile) { "快照不完整" }
+        checkInactiveSlotWritable(context)
         createSnapshot(context, "回滚前自动", keep = 4)
         // Restore into the inactive slot, then flip: the broken
         // slot stays intact until the restored one proves itself.
@@ -550,6 +611,7 @@ object SourcePull {
     fun promote(context: Context) {
         val staging = nextDir(context)
         check(File(staging, "apps/server/server.mjs").isFile) { "暂存源码不完整" }
+        checkInactiveSlotWritable(context)
         // 3.4.0 A/B: auto snapshot, write inactive slot, flip.
         // The running slot is never overwritten; if the new slot
         // fails its first health check, watchdog flips back.

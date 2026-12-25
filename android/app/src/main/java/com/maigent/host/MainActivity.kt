@@ -985,19 +985,28 @@ class MainActivity : Activity() {
     /** Poll until healthy or ~90s; updates `healthy`. IO thread only. */
     private fun waitHealthy() {
         val url = Prefs.serviceUrl(this)
+        // Confirming a pending slot requires its own version
+        // answering, not a still-running old process (3.4.3).
+        fun probe(): ServiceProbe.Health? {
+            val health = ServiceProbe.health(url) ?: return null
+            val expected = SourcePull.expectedBootVersion(this)
+            return if (expected == null || health.version == expected) health else null
+        }
         for (attempt in 0 until 90) {
-            if (ServiceProbe.isHealthy(url)) {
+            val health = probe()
+            if (health != null) {
                 healthy = true
-                SourcePull.markBootSuccess(this)
+                SourcePull.markBootSuccess(this, health.version)
                 runOnUiThread { refreshHome() }
                 return
             }
             if (!Prefs.serviceDesired(this)) return
             Thread.sleep(1000)
         }
-        healthy = ServiceProbe.isHealthy(url)
+        val finalHealth = probe()
+        healthy = finalHealth != null
         if (healthy) {
-            SourcePull.markBootSuccess(this)
+            SourcePull.markBootSuccess(this, finalHealth?.version)
             return
         }
         // A/B: new slot failed first boot -> flip back, boot old.
@@ -1157,6 +1166,13 @@ class MainActivity : Activity() {
 
     private fun pullAndBuild() {
         if (pulling || downloading) return
+        try {
+            SourcePull.checkInactiveSlotWritable(this)
+        } catch (e: Exception) {
+            toast(e.message ?: "新槽位尚未确认健康")
+            BootLog.append(this, "拉取构建被拦：${e.message}")
+            return
+        }
         if (!Components.runtimeReady(this)) {
             toast("先下载运行组件（Node 运行时）")
             return
@@ -2301,6 +2317,7 @@ class MainActivity : Activity() {
     }
 
     private fun startNodeService() {
+        SourcePull.markPendingBootStarted(this)
         val intent = Intent(this, NodeService::class.java)
         try {
             if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent)

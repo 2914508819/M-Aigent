@@ -43,9 +43,124 @@ object SourcePull {
     const val SERVER_ARCHIVE_NAME = "maigent-source.tar.gz"
 
     fun sourceRoot(context: Context) = File(context.filesDir, "source")
-    fun currentDir(context: Context) = File(sourceRoot(context), "current")
     fun nextDir(context: Context) = File(sourceRoot(context), "next")
-    fun prevDir(context: Context) = File(sourceRoot(context), "prev")
+
+    // ---------- A/B slots (3.4.0, like phone OTA) ----------
+    // source/slot-a, source/slot-b, source/slot-state.json.
+    // Update writes the inactive slot, then flips active; the old
+    // slot stays untouched as the fallback. A slot that has not
+    // passed a health check yet is "pending boot": if it never
+    // comes up, the watchdog flips back to the last good slot.
+    // Manual switch is the same flip, driven from the host UI.
+
+    fun slotDir(context: Context, slot: String) =
+        File(sourceRoot(context), "slot-$slot")
+
+    private fun slotStateFile(context: Context) =
+        File(sourceRoot(context), "slot-state.json")
+
+    private fun readSlotState(context: Context): JSONObject = try {
+        JSONObject(slotStateFile(context).readText())
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    private fun writeSlotState(context: Context, state: JSONObject) {
+        sourceRoot(context).mkdirs()
+        slotStateFile(context).writeText(state.toString())
+    }
+
+    /** One-time migration: current -> slot-a, prev -> slot-b. */
+    @Synchronized
+    fun ensureSlots(context: Context) {
+        val a = slotDir(context, "a")
+        val b = slotDir(context, "b")
+        val legacyCurrent = File(sourceRoot(context), "current")
+        val legacyPrev = File(sourceRoot(context), "prev")
+        if (!a.exists() && legacyCurrent.exists()) legacyCurrent.renameTo(a)
+        if (!b.exists() && legacyPrev.exists()) legacyPrev.renameTo(b)
+        if (!slotStateFile(context).isFile) {
+            writeSlotState(
+                context,
+                JSONObject().put("active", "a").put("lastGood", "a")
+                    .put("pendingBoot", false).put("bootAttempts", 0),
+            )
+        }
+    }
+
+    fun activeSlot(context: Context): String {
+        ensureSlots(context)
+        return readSlotState(context).optString("active", "a")
+            .takeIf { it == "a" || it == "b" } ?: "a"
+    }
+
+    fun otherSlot(slot: String) = if (slot == "a") "b" else "a"
+
+    fun slotVersion(context: Context, slot: String): String? =
+        versionOf(slotDir(context, slot)).ifBlank { null }
+
+    fun slotReady(context: Context, slot: String): Boolean {
+        val dir = slotDir(context, slot)
+        return File(dir, "apps/server/server.mjs").isFile &&
+            File(dir, "apps/web/dist/index.html").isFile
+    }
+
+    fun pendingBoot(context: Context): Boolean =
+        readSlotState(context).optBoolean("pendingBoot", false)
+
+    /** Flip active slot. New slot must prove itself via health. */
+    @Synchronized
+    fun setActiveSlot(context: Context, slot: String, pending: Boolean = true) {
+        ensureSlots(context)
+        val state = readSlotState(context)
+        state.put("active", slot)
+        state.put("pendingBoot", pending)
+        state.put("bootAttempts", 0)
+        state.put("pendingSince", System.currentTimeMillis())
+        writeSlotState(context, state)
+        BootLog.append(
+            context,
+            "启动槽位切换到 ${slot.uppercase()}（${slotVersion(context, slot) ?: "空"}）" +
+                if (pending) "，待健康检查确认。" else "。",
+        )
+    }
+
+    /** Health check passed: active slot becomes the last good one. */
+    @Synchronized
+    fun markBootSuccess(context: Context) {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return
+        state.put("pendingBoot", false)
+        state.put("lastGood", state.optString("active", "a"))
+        state.put("bootAttempts", 0)
+        writeSlotState(context, state)
+        BootLog.append(context, "槽位 ${state.optString("active").uppercase()} 健康检查通过，确认为可用版本。")
+    }
+
+    /**
+     * Pending slot failed to boot: flip back to last good.
+     * Returns true when a fallback happened.
+     */
+    @Synchronized
+    fun fallbackSlot(context: Context): Boolean {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return false
+        val active = state.optString("active", "a")
+        val lastGood = state.optString("lastGood", otherSlot(active))
+        if (lastGood == active || !slotReady(context, lastGood)) return false
+        state.put("active", lastGood)
+        state.put("pendingBoot", false)
+        state.put("bootAttempts", 0)
+        writeSlotState(context, state)
+        BootLog.append(
+            context,
+            "槽位 ${active.uppercase()} 启动失败，自动退回 ${lastGood.uppercase()}（${slotVersion(context, lastGood) ?: ""}）。",
+        )
+        return true
+    }
+
+    fun currentDir(context: Context) = slotDir(context, activeSlot(context))
+    fun prevDir(context: Context) = slotDir(context, otherSlot(activeSlot(context)))
 
     /** Legacy Release-bundle tree (pre-0.2.5.0), used until first pull. */
     fun legacyDir(context: Context) =
@@ -62,6 +177,14 @@ object SourcePull {
         val legacy = legacyDir(context)
         if (File(legacy, "apps/server/server.mjs").isFile) return legacy
         return current
+    }
+
+    fun slotSummary(context: Context): String {
+        val active = activeSlot(context)
+        fun line(slot: String) =
+            "槽位 ${slot.uppercase()}：${slotVersion(context, slot) ?: "空"}" +
+                if (slot == active) "（当前启动${if (pendingBoot(context)) "，待确认" else ""}）" else ""
+        return line("a") + "\n" + line("b")
     }
 
     fun isLegacyActive(context: Context) = activeDir(context) == legacyDir(context)
@@ -274,19 +397,148 @@ object SourcePull {
      * as prev for rollback. Call only after a successful build and
      * with the Node service stopped.
      */
+    // ---------- snapshots / rescue (3.4.0) ----------
+    // No git binary on the phone: a snapshot is a hardlink-copy of
+    // the live tree under source/snapshots/<id> with a manifest.
+    // The host UI drives create/list/diff/rollback natively, so
+    // rescue works even when Node will not start at all.
+
+    fun snapshotsDir(context: Context) = File(sourceRoot(context), "snapshots")
+
+    data class Snapshot(
+        val id: String, val label: String, val version: String,
+        val createdAt: Long, val dir: File,
+    )
+
+    private fun versionOf(dir: File): String = try {
+        JSONObject(File(dir, "package.json").readText()).optString("version")
+    } catch (_: Exception) { "" }
+
+    private fun linkOrCopy(src: File, dst: File) {
+        dst.parentFile?.mkdirs()
+        try {
+            android.system.Os.link(src.absolutePath, dst.absolutePath)
+        } catch (_: Exception) {
+            src.copyTo(dst, overwrite = true)
+        }
+    }
+
+    private fun copyTree(src: File, dst: File) {
+        src.walkTopDown().forEach { file ->
+            val rel = file.relativeTo(src).path
+            if (rel.isEmpty()) return@forEach
+            val top = rel.substringBefore(File.separator)
+            if (top == ".cache" || top == ".data") return@forEach
+            val out = File(dst, rel)
+            if (file.isDirectory) out.mkdirs()
+            else if (file.isFile) linkOrCopy(file, out)
+        }
+    }
+
+    /** Snapshot the live tree; keeps at most [keep] newest. */
+    fun createSnapshot(context: Context, label: String, keep: Int = 3): Snapshot? {
+        val current = currentDir(context)
+        if (!File(current, "apps/server/server.mjs").isFile) return null
+        val now = System.currentTimeMillis()
+        val id = "snap-$now"
+        val dir = File(snapshotsDir(context), id)
+        dir.mkdirs()
+        copyTree(current, dir)
+        val manifest = JSONObject()
+            .put("id", id).put("label", label)
+            .put("version", versionOf(current)).put("createdAt", now)
+        File(dir, ".maigent-snapshot.json").writeText(manifest.toString())
+        BootLog.append(context, "已创建快照 $label（${versionOf(current)}）。")
+        listSnapshots(context).drop(keep).forEach { it.dir.deleteRecursively() }
+        return Snapshot(id, label, versionOf(current), now, dir)
+    }
+
+    fun listSnapshots(context: Context): List<Snapshot> {
+        val root = snapshotsDir(context)
+        val dirs = root.listFiles()?.filter { it.isDirectory } ?: return emptyList()
+        return dirs.mapNotNull { dir ->
+            try {
+                val m = JSONObject(File(dir, ".maigent-snapshot.json").readText())
+                Snapshot(
+                    m.optString("id", dir.name), m.optString("label", "快照"),
+                    m.optString("version"), m.optLong("createdAt"), dir,
+                )
+            } catch (_: Exception) { null }
+        }.sortedByDescending { it.createdAt }
+    }
+
+    /**
+     * Roll back current to a snapshot. Auto-snapshots the broken
+     * tree first so rollback itself is reversible. Caller stops
+     * the Node service first; rescue never depends on Node.
+     */
+    fun rollbackTo(context: Context, snapshot: Snapshot) {
+        check(File(snapshot.dir, "apps/server/server.mjs").isFile) { "快照不完整" }
+        createSnapshot(context, "回滚前自动", keep = 4)
+        // Restore into the inactive slot, then flip: the broken
+        // slot stays intact until the restored one proves itself.
+        val target = otherSlot(activeSlot(context))
+        val dir = slotDir(context, target)
+        dir.deleteRecursively()
+        dir.mkdirs()
+        copyTree(snapshot.dir, dir)
+        File(dir, ".maigent-snapshot.json").delete()
+        setActiveSlot(context, target)
+        BootLog.append(context, "已回滚到快照 ${snapshot.label}（${snapshot.version}），写入槽位 ${target.uppercase()}。")
+    }
+
+    /** File-level diff summary between two trees (node_modules skipped). */
+    fun diffSummary(a: File, b: File): String {
+        fun hashes(root: File): Map<String, String> {
+            if (!root.isDirectory) return emptyMap()
+            val out = mutableMapOf<String, String>()
+            root.walkTopDown().forEach { file ->
+                if (!file.isFile) return@forEach
+                val rel = file.relativeTo(root).path
+                val top = rel.substringBefore(File.separator)
+                if (top == "node_modules" || top == ".cache" || top == ".data") return@forEach
+                if (rel == ".maigent-snapshot.json") return@forEach
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read < 0) break
+                        digest.update(buf, 0, read)
+                    }
+                }
+                out[rel] = digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            return out
+        }
+        val left = hashes(a)
+        val right = hashes(b)
+        val added = right.keys - left.keys
+        val removed = left.keys - right.keys
+        val changed = left.keys.intersect(right.keys).filter { left[it] != right[it] }
+        val lines = mutableListOf(
+            "新增 ${added.size} · 删除 ${removed.size} · 修改 ${changed.size}",
+        )
+        (changed.map { "~ $it" } + added.map { "+ $it" } + removed.map { "- $it" })
+            .take(60).forEach { lines.add(it) }
+        return lines.joinToString("\n")
+    }
+
     fun promote(context: Context) {
         val staging = nextDir(context)
         check(File(staging, "apps/server/server.mjs").isFile) { "暂存源码不完整" }
-        val current = currentDir(context)
-        val prev = prevDir(context)
-        prev.deleteRecursively()
-        if (current.exists()) {
-            check(current.renameTo(prev)) { "无法保留旧版本目录" }
-        }
-        check(staging.renameTo(current)) { "无法切换到新源码目录" }
+        // 3.4.0 A/B: auto snapshot, write inactive slot, flip.
+        // The running slot is never overwritten; if the new slot
+        // fails its first health check, watchdog flips back.
+        createSnapshot(context, "更新前自动")
+        val target = otherSlot(activeSlot(context))
+        val dir = slotDir(context, target)
+        dir.deleteRecursively()
+        check(staging.renameTo(dir)) { "无法写入槽位 ${target.uppercase()}" }
+        setActiveSlot(context, target)
         BootLog.append(
             context,
-            "源码已切换到新版本 ${pulledVersion(context) ?: ""}（旧版保留在 source/prev）。",
+            "新版本 ${pulledVersion(context) ?: ""} 已写入槽位 ${target.uppercase()}，旧槽位保留可退回。",
         )
     }
 

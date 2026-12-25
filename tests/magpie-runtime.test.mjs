@@ -160,6 +160,35 @@ test('stale data lock is reclaimed: dead owner, corrupt file, leftover reclaim g
   }
 });
 
+test('3.4.0: continuous DATA_BUSY past grace terminates leftover lock owner and takes over', async (t) => {
+  const { runtime, root, data } = await fixture(t, {
+    busyTakeoverMs: 100,
+    restartBaseDelayMs: 50,
+  });
+  // Leftover old service: live process with a server cmdline holding
+  // the lock (Android restart where the old :node never exited).
+  const leftoverScript = path.join(root, 'server.mjs');
+  await writeFile(leftoverScript, 'setInterval(() => {}, 1000);\n');
+  const leftover = spawn(process.execPath, [leftoverScript], { stdio: 'ignore' });
+  t.after(() => leftover.kill('SIGKILL'));
+  const stat = await readFile(`/proc/${leftover.pid}/stat`, 'utf8');
+  const startTicks = Number(stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19]);
+  await mkdir(data, { recursive: true });
+  await writeFile(
+    path.join(data, '.magpie-runtime.lock'),
+    JSON.stringify({ pid: leftover.pid, token: 'old', startTicks, childPid: null }),
+  );
+  await assert.rejects(runtime.start(), { code: 'MAGPIE_DATA_BUSY' });
+  // Busy retry keeps trying; past the grace period it terminates
+  // the verified leftover owner and takes over by itself.
+  const deadline = Date.now() + 10_000;
+  while (runtime.status().state !== 'running' && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(runtime.status().state, 'running');
+  assert.throws(() => process.kill(leftover.pid, 0), { code: 'ESRCH' });
+  await runtime.stop();
+});
+
 test('old process exit cannot replace a newer generation and request concurrency is bounded', async (t) => {
   const { runtime } = await fixture(t);
   await runtime.start();

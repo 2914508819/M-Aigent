@@ -453,6 +453,43 @@ class MainActivity : Activity() {
         sourceCard.addView(pullButton, buttonParams(12))
         page.addView(sourceCard, cardParams())
 
+        // 版本救援 (3.4.0): native snapshot/rollback, works even
+        // when Node will not start. Update auto-snapshots first.
+        val rescueCard = card()
+        rescueCard.addView(label("版本救援", 16f, textColor, bold = true))
+        rescueCard.addView(label(
+            "AB 槽位：更新写另一个槽，启动失败自动退回旧版。\n" +
+                SourcePull.slotSummary(this),
+            13f, secondary,
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        val rescueRow = LinearLayout(this)
+        rescueRow.orientation = LinearLayout.HORIZONTAL
+        rescueRow.addView(
+            ghostButton("创建快照") { createSnapshotManual() },
+            buttonParams(12, 1f).apply { rightMargin = dp(6) },
+        )
+        rescueRow.addView(
+            ghostButton("快照回滚") { showSnapshotDialog() },
+            buttonParams(12, 1f),
+        )
+        rescueCard.addView(rescueRow)
+        val rescueRow2 = LinearLayout(this)
+        rescueRow2.orientation = LinearLayout.HORIZONTAL
+        rescueRow2.addView(
+            ghostButton("对比上一版") { showDiffDialog() },
+            buttonParams(12, 1f).apply { rightMargin = dp(6) },
+        )
+        rescueRow2.addView(
+            ghostButton("切换槽位") { showSlotDialog() },
+            buttonParams(12, 1f),
+        )
+        rescueCard.addView(rescueRow2)
+        rescueCard.addView(
+            ghostButton("开发分支") { showBranchDialog() },
+            buttonParams(12),
+        )
+        page.addView(rescueCard, cardParams())
+
         // 启动日志卡片：黑底等宽、实时滚动、时间戳行
         val logHead = LinearLayout(this)
         logHead.orientation = LinearLayout.HORIZONTAL
@@ -865,6 +902,23 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * stopService is async: the old :node process may still be alive
+     * (holding 4173 and the Magpie data lock) when a fixed sleep
+     * ends, and the fresh service then waits on MAGPIE_DATA_BUSY
+     * forever. Poll until the health endpoint stops answering
+     * (old process really gone), capped at ~15s.
+     */
+    private fun waitServiceStopped() {
+        val url = Prefs.serviceUrl(this)
+        val deadline = System.currentTimeMillis() + 15_000
+        while (System.currentTimeMillis() < deadline) {
+            if (!ServiceProbe.isHealthy(url)) return
+            Thread.sleep(300)
+        }
+        BootLog.append(this, "旧服务 15 秒内未退出，继续（新服务会回收其 Magpie 锁）。")
+    }
+
     private fun stopServiceManually() {
         busy = true
         beginLoading("正在停止")
@@ -874,7 +928,7 @@ class MainActivity : Activity() {
             Prefs.setServiceDesired(this, false)
             stopService(Intent(this, NodeService::class.java))
             healthy = false
-            Thread.sleep(600)
+            waitServiceStopped()
             BootLog.append(this, "服务已停止，看门狗不再拉起。")
             lastStartSeconds = null
             endLoading()
@@ -898,7 +952,7 @@ class MainActivity : Activity() {
             Prefs.setServiceDesired(this, false)
             stopService(Intent(this, NodeService::class.java))
             healthy = false
-            Thread.sleep(1200)
+            waitServiceStopped()
             Components.markLogSession(this)
             BootLog.append(this, "重启：拉起宿主与 Node 服务…")
             Prefs.setServiceDesired(this, true)
@@ -926,6 +980,7 @@ class MainActivity : Activity() {
         for (attempt in 0 until 90) {
             if (ServiceProbe.isHealthy(url)) {
                 healthy = true
+                SourcePull.markBootSuccess(this)
                 runOnUiThread { refreshHome() }
                 return
             }
@@ -933,6 +988,28 @@ class MainActivity : Activity() {
             Thread.sleep(1000)
         }
         healthy = ServiceProbe.isHealthy(url)
+        if (healthy) {
+            SourcePull.markBootSuccess(this)
+            return
+        }
+        // A/B: new slot failed first boot -> flip back, boot old.
+        if (Prefs.serviceDesired(this) && SourcePull.fallbackSlot(this)) {
+            BootLog.append(this, "新槽位启动失败，已退回旧槽位，重新拉起…")
+            stopService(Intent(this, NodeService::class.java))
+            waitServiceStopped()
+            startHostService()
+            startNodeService()
+            for (attempt in 0 until 90) {
+                if (ServiceProbe.isHealthy(url)) {
+                    healthy = true
+                    runOnUiThread { refreshHome() }
+                    return
+                }
+                if (!Prefs.serviceDesired(this)) return
+                Thread.sleep(1000)
+            }
+            healthy = ServiceProbe.isHealthy(url)
+        }
     }
 
     /**
@@ -942,6 +1019,134 @@ class MainActivity : Activity() {
      * build (2.7.4, user direction): desired is cleared so the
      * watchdog stays out, and the user taps 启动 themselves.
      */
+    private fun createSnapshotManual() {
+        io.execute {
+            val snap = try {
+                SourcePull.createSnapshot(this, "手动")
+            } catch (e: Exception) {
+                runOnUiThread { toast("快照失败：${e.message}") }
+                null
+            }
+            runOnUiThread {
+                if (snap != null) toast("快照已创建（${snap.version}）")
+                else toast("还没有可快照的源码，先拉取构建")
+            }
+        }
+    }
+
+    private fun showSnapshotDialog() {
+        val snaps = SourcePull.listSnapshots(this)
+        if (snaps.isEmpty()) {
+            toast("还没有快照，更新前会自动创建")
+            return
+        }
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        val items = snaps.map {
+            "${it.label} · ${it.version} · ${fmt.format(java.util.Date(it.createdAt))}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("回滚到哪个快照？")
+            .setItems(items) { _, which ->
+                val snap = snaps[which]
+                AlertDialog.Builder(this)
+                    .setTitle("确认回滚")
+                    .setMessage("回滚到 ${snap.label}（${snap.version}）？当前版本会先自动快照，可再滚回来。服务将停止，回滚后手动启动。")
+                    .setPositiveButton("回滚") { _, _ -> rollbackToSnapshot(snap) }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun rollbackToSnapshot(snap: SourcePull.Snapshot) {
+        io.execute {
+            try {
+                Prefs.setServiceDesired(this, false)
+                stopService(Intent(this, NodeService::class.java))
+                healthy = false
+                waitServiceStopped()
+                SourcePull.rollbackTo(this, snap)
+                BootLog.append(this, "回滚完成，点「启动 M-Aigent」。")
+                runOnUiThread {
+                    refreshHome()
+                    toast("已回滚到 ${snap.version}，点启动")
+                }
+            } catch (e: Exception) {
+                BootLog.append(this, "回滚失败：${e.message}")
+                runOnUiThread { toast("回滚失败：${e.message}") }
+            }
+        }
+    }
+
+    private fun showDiffDialog() {
+        io.execute {
+            val prev = SourcePull.prevDir(this)
+            val text = if (!prev.isDirectory) "没有上一版可对比。"
+            else SourcePull.diffSummary(prev, SourcePull.currentDir(this))
+            runOnUiThread {
+                AlertDialog.Builder(this)
+                    .setTitle("当前版 vs 上一版")
+                    .setMessage(text)
+                    .setPositiveButton("好", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showSlotDialog() {
+        val active = SourcePull.activeSlot(this)
+        val other = SourcePull.otherSlot(active)
+        if (!SourcePull.slotReady(this, other)) {
+            toast("槽位 ${other.uppercase()} 是空的，先拉取构建一次")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("手动切换启动槽位")
+            .setMessage(
+                SourcePull.slotSummary(this) +
+                    "\n\n切到槽位 ${other.uppercase()}（${SourcePull.slotVersion(this, other)}）？服务将停止，切换后手动启动；启动失败会自动退回。",
+            )
+            .setPositiveButton("切换") { _, _ ->
+                io.execute {
+                    Prefs.setServiceDesired(this, false)
+                    stopService(Intent(this, NodeService::class.java))
+                    healthy = false
+                    waitServiceStopped()
+                    SourcePull.setActiveSlot(this, other)
+                    runOnUiThread {
+                        refreshHome()
+                        toast("已切到槽位 ${other.uppercase()}，点启动")
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showBranchDialog() {
+        val current = Prefs.pullGitRef(this).ifBlank { SourcePull.DEFAULT_GIT_REF }
+        AlertDialog.Builder(this)
+            .setTitle("拉取分支（当前 $current）")
+            .setMessage("开发分支 dev 与稳定 main 分开拉取，切换前自动快照。切完点「拉取构建」生效。")
+            .setPositiveButton("切 dev") {
+                _, _ ->
+                io.execute { SourcePull.createSnapshot(this, "切分支前自动") }
+                Prefs.setPullGitRef(this, "dev")
+                toast("已切 dev，点拉取构建")
+                refreshHome()
+            }
+            .setNeutralButton("切 main") {
+                _, _ ->
+                io.execute { SourcePull.createSnapshot(this, "切分支前自动") }
+                Prefs.setPullGitRef(this, "main")
+                toast("已切 main，点拉取构建")
+                refreshHome()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun pullAndBuild() {
         if (pulling || downloading) return
         if (!Components.runtimeReady(this)) {
@@ -979,7 +1184,7 @@ class MainActivity : Activity() {
                     Prefs.setServiceDesired(this, false)
                     stopService(Intent(this, NodeService::class.java))
                     healthy = false
-                    Thread.sleep(1200)
+                    waitServiceStopped()
                 }
                 setPhase("切换源码")
                 SourcePull.promote(this)

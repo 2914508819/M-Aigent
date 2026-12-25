@@ -100,13 +100,23 @@ class HostService : Service() {
             unhealthyStreak = 0
         } else if (healthy) {
             unhealthyStreak = 0
+            // A/B slot proved itself.
+            SourcePull.markBootSuccess(this)
         } else {
             unhealthyStreak += 1
             // Give a fresh Node process time to unpack/boot before judging;
             // after that, restart it with capped backoff.
             val sinceStart = System.currentTimeMillis() - lastNodeStartAt
             val backoffMs = minOf(60_000L, 5_000L shl minOf(unhealthyStreak, 4))
-            if (sinceStart > 20_000 && sinceStart > backoffMs) startNodeService()
+            // A/B: pending slot never came up within 2 minutes of
+            // trying -> flip back to last good slot and boot that.
+            if (SourcePull.pendingBoot(this) && sinceStart > 120_000 &&
+                SourcePull.fallbackSlot(this)
+            ) {
+                stopService(Intent(this, NodeService::class.java))
+                lastNodeStartAt = 0L
+                startNodeService()
+            } else if (sinceStart > 20_000 && sinceStart > backoffMs) startNodeService()
         }
         val stateKey = healthy to (desired && watchdogArmed)
         if (stateKey != lastStateKey) {

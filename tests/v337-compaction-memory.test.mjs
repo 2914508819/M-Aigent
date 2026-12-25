@@ -213,7 +213,7 @@ test('agent-loop 集成：长历史先摘要再答，事件可见', async () => 
     compactionOptions: { thresholdChars: 30_000, keepRecentMessages: 4 },
   });
   assert.equal(reply.content, '最终回复');
-  // 3.3.8 rolling summary segments run before the threshold
+  // 3.4.0 rolling summary segments run before the threshold
   // compaction, so several summary calls precede the final reply.
   assert.ok(calls.length >= 2);
   const lastCall = calls[calls.length - 1];

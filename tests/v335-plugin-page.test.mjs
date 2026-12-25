@@ -91,15 +91,15 @@ test('3.3.5 插件页绝对路径走 Magpie 代理，沙箱 Origin null 放行',
 test('3.3.5 钉：版本三处同步、Origin null 不重写', async () => {
   const root = new URL('..', import.meta.url);
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
-  assert.equal(pkg.version, '3.3.8');
+  assert.equal(pkg.version, '3.4.0');
   const gradle = await readFile(new URL('android/app/build.gradle.kts', root), 'utf8');
-  assert.match(gradle, /versionCode = 338/);
-  assert.match(gradle, /versionName = "3.3.8"/);
+  assert.match(gradle, /versionCode = 340/);
+  assert.match(gradle, /versionName = "3.4.0"/);
   const components = await readFile(
     new URL('android/app/src/main/java/com/maigent/host/Components.kt', root),
     'utf8',
   );
-  assert.match(components, /APP_VERSION = "3.3.8"/);
+  assert.match(components, /APP_VERSION = "3.4.0"/);
   const runtime = await readFile(new URL('apps/server/magpie-runtime.mjs', root), 'utf8');
   assert.match(runtime, /headers\.origin !== 'null'/);
   assert.match(runtime, /'origin: null'/);

@@ -236,6 +236,9 @@ export function createAboutService({
       }
       step('check', '检查更新', 'done', compared.message);
       const beforeHead = (await git(['rev-parse', 'HEAD'], 15_000)).stdout.trim();
+      // 3.4.0: auto snapshot tag before update, rollback target.
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      await git(['tag', `snapshot/pre-update-${stamp}`], 15_000).catch(() => {});
       step('pull', '拉取最新代码', 'running');
       const pulled = await git(['pull', '--ff-only', state.remote, state.branch], 120_000);
       if (pulled.code !== 0) {

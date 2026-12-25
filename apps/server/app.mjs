@@ -12,6 +12,7 @@ import { MagpieAdapter } from './magpie-adapter.mjs';
 import { AppError } from './errors.mjs';
 import { ChatStore } from './chat-store.mjs';
 import { createAboutService } from './about-update.mjs';
+import { createGitOps } from './git-ops.mjs';
 import { scheduleSelfRestart, consumeRestartLock } from './restart.mjs';
 import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
@@ -505,6 +506,7 @@ export async function createApp(options = {}) {
         typeof modelGateway.connect === 'function' ? () => modelGateway.connect({}) : undefined,
       restartService,
     });
+  const gitOps = options.gitOps ?? createGitOps({ projectDirectory: repositoryDirectory });
   // Own bridge service supervision: health / 拉起 / 停止 / 重启 /
   // guardian, shared with the standalone bridge process
   // (scripts/bridge.mjs). Config follows the actual listen address
@@ -2086,6 +2088,34 @@ export async function createApp(options = {}) {
             )),
             bootId,
           });
+        } else if (pathname === '/api/git/status') {
+          allowMethod(request, response, ['GET']);
+          sendJson(response, 200, await gitOps.status());
+        } else if (
+          pathname === '/api/git/snapshot' ||
+          pathname === '/api/git/branch' ||
+          pathname === '/api/git/diff' ||
+          pathname === '/api/git/commit' ||
+          pathname === '/api/git/push' ||
+          pathname === '/api/git/rollback'
+        ) {
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, ['label', 'name', 'ref', 'message', 'confirm']);
+          const result =
+            pathname === '/api/git/snapshot'
+              ? await gitOps.snapshot(payload.label)
+              : pathname === '/api/git/branch'
+                ? await gitOps.createDevBranch(payload.name)
+                : pathname === '/api/git/diff'
+                  ? await gitOps.diff(payload.ref)
+                  : pathname === '/api/git/commit'
+                    ? await gitOps.commit(payload)
+                    : pathname === '/api/git/push'
+                      ? await gitOps.push(payload)
+                      : await gitOps.rollback(payload);
+          sendJson(response, 200, result);
         } else if (pathname === '/api/model-gateway') {
           allowMethod(request, response, ['GET']);
           gatewayQuery(request, origin);

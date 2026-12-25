@@ -374,9 +374,49 @@ async function acquireReclaimGate(reclaimName) {
   throw dataBusy();
 }
 
+// Force-takeover of a live lock owner (3.3.9). On Android the host
+// stops the old :node service and starts a fresh one; if the old
+// process does not actually exit (stopService is async and the host
+// only slept 1.2s), the new service owns 4173 while the leftover old
+// process keeps the Magpie lock judged "alive" forever and the
+// routing page waits unbounded. After a grace period of continuous
+// DATA_BUSY in a process that is still alive (a duplicate that lost
+// the port bind exits/shuts down long before), the owner is a
+// leftover: verify identity (same incarnation + server cmdline, or
+// matching startTicks) and terminate it, then reclaim as stale.
+// Never signal our own pid or an unverifiable/reused pid.
+async function terminateLockOwner(owner) {
+  if (owner.pid === process.pid) return false;
+  const info = await processInfo(owner.pid);
+  if (!info.alive) return true;
+  if (!sameIncarnation(info, owner.startTicks)) return true;
+  const verified =
+    SERVER_CMDLINE.test(info.cmdline) ||
+    (Number.isSafeInteger(owner.startTicks) &&
+      info.startTicks !== null &&
+      info.startTicks === owner.startTicks);
+  if (!verified) return false;
+  console.error(
+    `[magpie] 旧服务进程 pid=${owner.pid} 长时间占用数据目录未退出，回收后接管`,
+  );
+  try { process.kill(owner.pid, 'SIGTERM'); } catch {}
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    if (!(await processInfo(owner.pid)).alive) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  try { process.kill(owner.pid, 'SIGKILL'); } catch {}
+  const killDeadline = Date.now() + 1000;
+  while (Date.now() < killDeadline) {
+    if (!(await processInfo(owner.pid)).alive) return true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
 // wx is the cross-process gate; the canonical-path set also covers multiple
 // instances in one server. A separate wx gate serializes stale-owner recovery.
-async function lockDirectory(directory) {
+async function lockDirectory(directory, forceTakeover = false) {
   if (lockedDirectories.has(directory)) throw dataBusy();
   lockedDirectories.add(directory);
   const filename = path.join(directory, '.magpie-runtime.lock');
@@ -391,7 +431,10 @@ async function lockDirectory(directory) {
       try {
         const existing = await settledLockFile(filename);
         if (existing?.owner) {
-          if (await lockOwnerAlive(existing.owner)) throw dataBusy();
+          if (await lockOwnerAlive(existing.owner)) {
+            if (!forceTakeover || !(await terminateLockOwner(existing.owner)))
+              throw dataBusy();
+          }
           await reclaimOrphanChild(existing.owner);
         } else if (existing?.corrupt) {
           console.error('[magpie] 回收损坏的 Magpie 锁文件（旧进程写入中途退出）');
@@ -544,6 +587,8 @@ export class EmbeddedMagpieRuntime {
   #desired = false;
   #restartAttempts = 0;
   #busyAttempts = 0;
+  #busySince = null;
+  #busyTakeoverMs;
   #restartTimer = null;
   #stableTimer = null;
   #maxRestarts;
@@ -560,6 +605,12 @@ export class EmbeddedMagpieRuntime {
       timeoutMs = DEFAULT_TIMEOUT_MS,
       maxRestarts = 5,
       restartBaseDelayMs = 500,
+      // Continuous DATA_BUSY after this long => terminate the
+      // leftover lock owner and take over (see terminateLockOwner).
+      // Default on only for the Android embedded host, where a
+      // second live owner can only be a leftover old service;
+      // desktop/multi-instance use keeps waiting. 0 disables.
+      busyTakeoverMs = process.env.MAIGENT_EMBEDDED_ANDROID === '1' ? 45_000 : 0,
     } = options;
     if (
       [startupTimeoutMs, stopTimeoutMs, timeoutMs].some((value) => !validTimeout(value)) ||
@@ -572,7 +623,10 @@ export class EmbeddedMagpieRuntime {
       !Number.isSafeInteger(maxRestarts) ||
       maxRestarts < 0 ||
       maxRestarts > 20 ||
-      !validTimeout(restartBaseDelayMs)
+      !validTimeout(restartBaseDelayMs) ||
+      !Number.isSafeInteger(busyTakeoverMs) ||
+      busyTakeoverMs < 0 ||
+      busyTakeoverMs > MAX_TIMEOUT_MS
     )
       throw failure(500, 'MAGPIE_INVALID_RUNTIME_OPTIONS', '内置 Magpie 运行参数无效。');
     this.#binaryPath = path.resolve(binaryPath);
@@ -582,6 +636,7 @@ export class EmbeddedMagpieRuntime {
     this.#timeoutMs = timeoutMs;
     this.#maxRestarts = maxRestarts;
     this.#restartBaseDelayMs = restartBaseDelayMs;
+    this.#busyTakeoverMs = busyTakeoverMs;
   }
 
   status() {
@@ -749,7 +804,11 @@ export class EmbeddedMagpieRuntime {
     try {
       const data = await privateDirectory(this.#dataDirectory);
       this.#assertCurrent(run);
-      run.lock = await lockDirectory(data);
+      const forceTakeover =
+        this.#busyTakeoverMs > 0 &&
+        this.#busySince !== null &&
+        Date.now() - this.#busySince >= this.#busyTakeoverMs;
+      run.lock = await lockDirectory(data, forceTakeover);
       this.#assertCurrent(run);
       const stat = await lstat(this.#binaryPath).catch(() => null);
       if (!stat?.isFile() || stat.isSymbolicLink())
@@ -901,6 +960,7 @@ export class EmbeddedMagpieRuntime {
       this.#assertCurrent(run);
       this.#state = 'running';
       this.#busyAttempts = 0;
+      this.#busySince = null;
       if (this.#stableTimer) clearTimeout(this.#stableTimer);
       this.#stableTimer = setTimeout(() => {
         this.#restartAttempts = 0;
@@ -937,7 +997,10 @@ export class EmbeddedMagpieRuntime {
           token.cancelled || this.#closed ? null : { code: safe.code, message: safe.message };
       }
       await this.#dispose(run);
-      if (busyWaiting) this.#scheduleBusyRetry();
+      if (busyWaiting) {
+        if (this.#busySince === null) this.#busySince = Date.now();
+        this.#scheduleBusyRetry();
+      }
       throw safe;
     }
   }
@@ -1007,6 +1070,7 @@ export class EmbeddedMagpieRuntime {
   stop() {
     this.#desired = false;
     this.#busyAttempts = 0;
+    this.#busySince = null;
     this.#clearRestartTimer();
     if (this.#stableTimer) clearTimeout(this.#stableTimer);
     this.#stableTimer = null;

@@ -2531,7 +2531,7 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
   const user = await start();
   await navigate(user, '状态');
   await user.click(screen.getByRole('tab', { name: '记忆', exact: true }));
-  // 3.3.8: card form — click the 人设 card to open the editor.
+  // 3.4.0: card form — click the 人设 card to open the editor.
   await user.click(await screen.findByRole('button', { name: '打开全局人设', exact: true }));
   const editor = await screen.findByLabelText('编辑全局人设', { exact: true });
   await user.clear(editor);
@@ -2556,7 +2556,7 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
     ),
   );
   assert.ok(await screen.findByText(/全局人设已恢复默认/));
-  // 3.3.8 card form: six gradient cards, click opens read/write editor,
+  // 3.4.0 card form: six gradient cards, click opens read/write editor,
   // back returns to the cards.
   await user.click(screen.getByRole('button', { name: /返回卡片/ }));
   for (const label of [

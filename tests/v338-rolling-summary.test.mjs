@@ -7,7 +7,7 @@ import {
   undoRollingSegment,
 } from '../apps/server/context-compaction.mjs';
 
-// 3.3.8: rolling summary. Every 10 rounds (or >30k unsummarised
+// 3.4.0: rolling summary. Every 10 rounds (or >30k unsummarised
 // chars) the rounds before the recent 6 verbatim rounds become a
 // four-section segment; originals are never deleted, failure keeps
 // the chunk verbatim and says so.

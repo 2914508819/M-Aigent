@@ -18,6 +18,7 @@ export const TOOL_DISPLAY_NAMES: Record<string, string> = {
   memory_search: '搜索记忆',
   memory_append: '追加记忆',
   memory_write: '写入记忆',
+  history_read_rounds: '读对话原文',
   subagent_spawn: '启动子代理',
   subagent_list: '查看子代理',
   subagent_send: '给子代理发消息',

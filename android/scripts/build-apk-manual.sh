@@ -20,6 +20,16 @@ cd $WORK/classes && jar cf $WORK/classes.jar . && cd $WORK
 $BT/d8 --lib $AJAR --min-api 26 --output $WORK/dex $WORK/classes.jar $TOOLS/kotlinc/lib/kotlin-stdlib.jar
 cp $WORK/base.apk $WORK/unsigned.apk
 cd $WORK/dex && zip -q $WORK/unsigned.apk classes.dex
+# libbunwrap.so: tiny PIE executable for Magpie plugin Bun (W^X
+# wrapper, 3.3.4). Stored uncompressed so zipalign -p page-aligns
+# it; extractNativeLibs=true lands it in nativeLibraryDir.
+if [ -f $SRC/jniLibs/arm64-v8a/libbunwrap.so ]; then
+  mkdir -p $WORK/lib/arm64-v8a
+  cp $SRC/jniLibs/arm64-v8a/libbunwrap.so $WORK/lib/arm64-v8a/
+  cd $WORK && zip -q -0 $WORK/unsigned.apk lib/arm64-v8a/libbunwrap.so
+else
+  echo "warn: libbunwrap.so missing; Magpie plugin Bun stays broken" >&2
+fi
 $BT/zipalign -f -p 4 $WORK/unsigned.apk $WORK/aligned.apk
 $BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.2.5-debug.apk} $WORK/aligned.apk
 $BT/apksigner verify --verbose ${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.2.5-debug.apk} | head -5

@@ -32,6 +32,20 @@ export const SUBAGENT_LIMIT_OPTIONS: Array<{ id: SubagentLimit; label: string }>
   { id: 3, label: '3 个' },
   { id: 5, label: '5 个' },
 ];
+/** Rolling summary (3.3.8): summarise every N rounds, keep M verbatim. */
+export type SummaryEveryRounds = 5 | 10 | 15 | 20;
+export const SUMMARY_EVERY_OPTIONS: Array<{ id: SummaryEveryRounds; label: string }> = [
+  { id: 5, label: '5 轮' },
+  { id: 10, label: '10 轮' },
+  { id: 15, label: '15 轮' },
+  { id: 20, label: '20 轮' },
+];
+export type SummaryKeepRecentRounds = 3 | 6 | 10;
+export const SUMMARY_KEEP_OPTIONS: Array<{ id: SummaryKeepRecentRounds; label: string }> = [
+  { id: 3, label: '3 轮' },
+  { id: 6, label: '6 轮' },
+  { id: 10, label: '10 轮' },
+];
 
 export interface CatalogTool {
   kind: ToolKind;
@@ -110,6 +124,8 @@ export interface Capabilities {
   subagentLimit: SubagentLimit;
   taskEndNotification: boolean;
   replyDoneNotification: boolean;
+  summaryEveryRounds: SummaryEveryRounds;
+  summaryKeepRecentRounds: SummaryKeepRecentRounds;
   agentLoopConnected: boolean;
   ownBridge?: OwnBridgeSettings;
 }
@@ -122,6 +138,8 @@ export interface ToolSettings {
   subagentLimit: SubagentLimit;
   taskEndNotification: boolean;
   replyDoneNotification: boolean;
+  summaryEveryRounds: SummaryEveryRounds;
+  summaryKeepRecentRounds: SummaryKeepRecentRounds;
   tools: Record<string, { enabled: boolean }>;
   ownBridge: OwnBridgeSettings;
 }
@@ -208,6 +226,10 @@ const toolRoundLimit = (value: unknown): ToolRoundLimit =>
   value === null || value === 10 || value === 25 || value === 100 ? value : 50;
 const subagentLimit = (value: unknown): SubagentLimit =>
   value === 1 || value === 2 || value === 5 ? value : 3;
+const summaryEveryRounds = (value: unknown): SummaryEveryRounds =>
+  value === 5 || value === 15 || value === 20 ? value : 10;
+const summaryKeepRecentRounds = (value: unknown): SummaryKeepRecentRounds =>
+  value === 3 || value === 10 ? value : 6;
 
 function catalogTool(value: unknown): CatalogTool | null {
   if (!record(value) || typeof value.key !== 'string' || typeof value.name !== 'string')
@@ -267,6 +289,8 @@ export async function loadCapabilities(): Promise<Capabilities> {
     subagentLimit: subagentLimit(result.subagentLimit),
     taskEndNotification: result.taskEndNotification !== false,
     replyDoneNotification: result.replyDoneNotification !== false,
+    summaryEveryRounds: summaryEveryRounds(result.summaryEveryRounds),
+    summaryKeepRecentRounds: summaryKeepRecentRounds(result.summaryKeepRecentRounds),
     agentLoopConnected: result.agentLoopConnected === true,
     ownBridge: bridgeSettings(result.ownBridge),
   };
@@ -298,6 +322,8 @@ function toolSettings(result: unknown): ToolSettings {
     subagentLimit: subagentLimit(result.subagentLimit),
     taskEndNotification: result.taskEndNotification !== false,
     replyDoneNotification: result.replyDoneNotification !== false,
+    summaryEveryRounds: summaryEveryRounds(result.summaryEveryRounds),
+    summaryKeepRecentRounds: summaryKeepRecentRounds(result.summaryKeepRecentRounds),
     tools,
     ownBridge: bridgeSettings(result.ownBridge),
   };
@@ -317,6 +343,8 @@ export async function updateToolSettings(
     subagentLimit: SubagentLimit;
     taskEndNotification: boolean;
     replyDoneNotification: boolean;
+    summaryEveryRounds: SummaryEveryRounds;
+    summaryKeepRecentRounds: SummaryKeepRecentRounds;
     tools: Record<string, { enabled: boolean }>;
     ownBridge: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
   }>,

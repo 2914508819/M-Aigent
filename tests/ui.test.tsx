@@ -2531,6 +2531,8 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
   const user = await start();
   await navigate(user, '状态');
   await user.click(screen.getByRole('tab', { name: '记忆', exact: true }));
+  // 3.3.8: card form — click the 人设 card to open the editor.
+  await user.click(await screen.findByRole('button', { name: '打开全局人设', exact: true }));
   const editor = await screen.findByLabelText('编辑全局人设', { exact: true });
   await user.clear(editor);
   await user.type(editor, '名字叫小满，说话简洁。');
@@ -2554,27 +2556,22 @@ test('记忆页签编辑真实人设文件：保存生效、搜索命中', async
     ),
   );
   assert.ok(await screen.findByText(/全局人设已恢复默认/));
-  // Search box / refresh / explainer row removed per feedback; six files
-  // switch via a two-row segmented control (kind row + scope row).
-  assert.equal(screen.queryByRole('textbox', { name: '搜索记忆' }), null);
-  assert.equal(screen.queryByRole('button', { name: '刷新', exact: true }), null);
-  const kindRow = within(screen.getByRole('tablist', { name: '文件类型' }));
-  const scopeRow = within(screen.getByRole('tablist', { name: '文件范围' }));
-  for (const label of ['系统提示词', '人设', '记忆'])
-    assert.ok(kindRow.getByRole('tab', { name: label, exact: true }), label);
-  for (const label of ['全局', '项目'])
-    assert.ok(scopeRow.getByRole('tab', { name: label, exact: true }), label);
-  // Kind + scope combine: 项目 + 记忆 opens the project memory editor,
-  // and switching back restores the global persona selection.
-  await user.click(scopeRow.getByRole('tab', { name: '项目', exact: true }));
-  await user.click(kindRow.getByRole('tab', { name: '记忆', exact: true }));
+  // 3.3.8 card form: six gradient cards, click opens read/write editor,
+  // back returns to the cards.
+  await user.click(screen.getByRole('button', { name: /返回卡片/ }));
+  for (const label of [
+    '打开全局系统提示词',
+    '打开项目系统提示词',
+    '打开全局人设',
+    '打开项目人设',
+    '打开全局记忆',
+    '打开项目记忆',
+  ])
+    assert.ok(screen.getByRole('button', { name: label, exact: true }), label);
+  await user.click(screen.getByRole('button', { name: '打开项目记忆', exact: true }));
   assert.ok(await screen.findByLabelText('编辑项目记忆', { exact: true }));
-  assert.equal(
-    kindRow.getByRole('tab', { name: '记忆', exact: true }).getAttribute('aria-selected'),
-    'true',
-  );
-  await user.click(scopeRow.getByRole('tab', { name: '全局', exact: true }));
-  await user.click(kindRow.getByRole('tab', { name: '人设', exact: true }));
+  await user.click(screen.getByRole('button', { name: /返回卡片/ }));
+  await user.click(screen.getByRole('button', { name: '打开全局人设', exact: true }));
   assert.ok(await screen.findByLabelText('编辑全局人设', { exact: true }));
 });
 

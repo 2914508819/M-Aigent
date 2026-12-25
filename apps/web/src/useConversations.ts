@@ -91,7 +91,7 @@ export type StreamingTimelineItem =
       attachments?: import('./domain/types').MessageAttachment[];
     }
   | { kind: 'webpage'; url: string; title?: string; message?: string; thumbnail?: string }
-  | { kind: 'note'; text: string };
+  | { kind: 'note'; text: string; detail?: string; rolling?: boolean };
 const emptyStreaming = (): StreamingState => ({
   text: '',
   reasoning: '',
@@ -794,198 +794,227 @@ export function useConversations({
   // same queue as barriers, preserving [approval] text [approval]
   // order. Callers await smoother.finish() before applying the final
   // conversation so the finished message does not jump in.
-  const streamHandlers = useCallback((conversationId: string, signal: AbortSignal, onSaved?: (conversation: ServerConversation) => void) => {
-    const smoother = new StreamSmoother((kind, text) => {
-      if (!alive.current) return;
-      setStreaming((current) => {
-        const prior = current[conversationId] ?? emptyStreaming();
-        return {
-          ...current,
-          [conversationId]:
-            kind === 'reasoning'
-              ? { ...prior, reasoning: prior.reasoning + text }
-              : {
-                  ...prior,
-                  text: prior.text + text,
-                  timeline: appendTimelineText(prior.timeline ?? [], text),
-                },
-        };
-      });
-    });
-    const handlers: StreamHandlers = {
-      signal,
-      onSaved,
-      onDelta: (text) => smoother.pushText('text', text),
-      onReasoning: (text) => smoother.pushText('reasoning', text),
-      onToolCall: (event) =>
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                toolSteps: exists
-                  ? prior.toolSteps.map((step) =>
-                      step.callId === event.callId ? { ...step, status: event.status } : step,
-                    )
-                  : [
-                      ...prior.toolSteps,
-                      {
-                        callId: event.callId,
-                        name: event.name,
-                        argumentsSummary: event.argumentsSummary ?? '',
-                        risk: event.risk ?? 'write',
-                        status: event.status,
-                      },
-                    ],
-                timeline: exists
-                  ? (prior.timeline ?? [])
-                  : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
-              },
-            };
-          });
-        }),
-      onApprovalRequest: (event) =>
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            if (prior.approvals.some((item) => item.approvalId === event.approvalId))
-              return current;
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                approvals: [...prior.approvals, { ...event }],
-                timeline: [
-                  ...(prior.timeline ?? []),
-                  { kind: 'approval' as const, approvalId: event.approvalId },
-                ],
-              },
-            };
-          });
-        }),
-      onToolResult: (event) =>
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            const exists = prior.toolSteps.some((step) => step.callId === event.callId);
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                toolSteps: exists
-                  ? prior.toolSteps.map((step) =>
-                      step.callId === event.callId
-                        ? {
-                            ...step,
-                            status: event.status,
-                            durationMs: event.durationMs,
-                            summary: event.summary,
-                          }
-                        : step,
-                    )
-                  : [
-                      ...prior.toolSteps,
-                      {
-                        callId: event.callId,
-                        name: event.name,
-                        argumentsSummary: '',
-                        risk: 'write' as const,
-                        status: event.status,
-                        durationMs: event.durationMs,
-                        summary: event.summary,
-                      },
-                    ],
-                timeline: exists
-                  ? (prior.timeline ?? [])
-                  : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
-              },
-            };
-          });
-        }),
-      onToolsFallback: (reason) => {
-        // The server discards the rejected attempt's text before the
-        // plain-chat retry; drop its queued characters too so stale
-        // text does not type out above the fallback note.
-        smoother.clearText('text');
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                text: '',
-                timeline: [
-                  ...(prior.timeline ?? []).filter((item) => item.kind !== 'text'),
-                  { kind: 'note' as const, text: reason || '该模型不支持工具，已回退纯聊天' },
-                ],
-                toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
-              },
-            };
-          });
+  const streamHandlers = useCallback(
+    (
+      conversationId: string,
+      signal: AbortSignal,
+      onSaved?: (conversation: ServerConversation) => void,
+    ) => {
+      const smoother = new StreamSmoother((kind, text) => {
+        if (!alive.current) return;
+        setStreaming((current) => {
+          const prior = current[conversationId] ?? emptyStreaming();
+          return {
+            ...current,
+            [conversationId]:
+              kind === 'reasoning'
+                ? { ...prior, reasoning: prior.reasoning + text }
+                : {
+                    ...prior,
+                    text: prior.text + text,
+                    timeline: appendTimelineText(prior.timeline ?? [], text),
+                  },
+          };
         });
-      },
-      onWebpageCard: (event) =>
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                timeline: [
-                  ...(prior.timeline ?? []),
-                  {
-                    kind: 'webpage' as const,
-                    url: event.url,
-                    ...(event.title ? { title: event.title } : {}),
-                    ...(event.message ? { message: event.message } : {}),
-                    ...(event.thumbnail ? { thumbnail: event.thumbnail } : {}),
-                  },
-                ],
-              },
-            };
+      });
+      const handlers: StreamHandlers = {
+        signal,
+        onSaved,
+        onDelta: (text) => smoother.pushText('text', text),
+        onReasoning: (text) => smoother.pushText('reasoning', text),
+        onToolCall: (event) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  toolSteps: exists
+                    ? prior.toolSteps.map((step) =>
+                        step.callId === event.callId ? { ...step, status: event.status } : step,
+                      )
+                    : [
+                        ...prior.toolSteps,
+                        {
+                          callId: event.callId,
+                          name: event.name,
+                          argumentsSummary: event.argumentsSummary ?? '',
+                          risk: event.risk ?? 'write',
+                          status: event.status,
+                        },
+                      ],
+                  timeline: exists
+                    ? (prior.timeline ?? [])
+                    : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
+                },
+              };
+            });
+          }),
+        onApprovalRequest: (event) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              if (prior.approvals.some((item) => item.approvalId === event.approvalId))
+                return current;
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  approvals: [...prior.approvals, { ...event }],
+                  timeline: [
+                    ...(prior.timeline ?? []),
+                    { kind: 'approval' as const, approvalId: event.approvalId },
+                  ],
+                },
+              };
+            });
+          }),
+        onToolResult: (event) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              const exists = prior.toolSteps.some((step) => step.callId === event.callId);
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  toolSteps: exists
+                    ? prior.toolSteps.map((step) =>
+                        step.callId === event.callId
+                          ? {
+                              ...step,
+                              status: event.status,
+                              durationMs: event.durationMs,
+                              summary: event.summary,
+                            }
+                          : step,
+                      )
+                    : [
+                        ...prior.toolSteps,
+                        {
+                          callId: event.callId,
+                          name: event.name,
+                          argumentsSummary: '',
+                          risk: 'write' as const,
+                          status: event.status,
+                          durationMs: event.durationMs,
+                          summary: event.summary,
+                        },
+                      ],
+                  timeline: exists
+                    ? (prior.timeline ?? [])
+                    : [...(prior.timeline ?? []), { kind: 'tool' as const, callId: event.callId }],
+                },
+              };
+            });
+          }),
+        onToolsFallback: (reason) => {
+          // The server discards the rejected attempt's text before the
+          // plain-chat retry; drop its queued characters too so stale
+          // text does not type out above the fallback note.
+          smoother.clearText('text');
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  text: '',
+                  timeline: [
+                    ...(prior.timeline ?? []).filter((item) => item.kind !== 'text'),
+                    { kind: 'note' as const, text: reason || '该模型不支持工具，已回退纯聊天' },
+                  ],
+                  toolsFallback: reason || '该模型不支持工具，已回退纯聊天',
+                },
+              };
+            });
           });
-        }),
-      onAppendBubble: (event) =>
-        smoother.pushEvent(() => {
-          if (!alive.current) return;
-          setStreaming((current) => {
-            const prior = current[conversationId] ?? emptyStreaming();
-            if (
-              prior.timeline?.some(
-                (item) => item.kind === 'append' && item.messageId === event.messageId,
+        },
+        onContextCompacted: (message, detail) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  timeline: [
+                    ...(prior.timeline ?? []),
+                    {
+                      kind: 'note' as const,
+                      text: message || '上下文已压缩',
+                      detail: detail?.summaryText,
+                      rolling: detail?.rolling,
+                    },
+                  ],
+                },
+              };
+            });
+          }),
+        onWebpageCard: (event) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  timeline: [
+                    ...(prior.timeline ?? []),
+                    {
+                      kind: 'webpage' as const,
+                      url: event.url,
+                      ...(event.title ? { title: event.title } : {}),
+                      ...(event.message ? { message: event.message } : {}),
+                      ...(event.thumbnail ? { thumbnail: event.thumbnail } : {}),
+                    },
+                  ],
+                },
+              };
+            });
+          }),
+        onAppendBubble: (event) =>
+          smoother.pushEvent(() => {
+            if (!alive.current) return;
+            setStreaming((current) => {
+              const prior = current[conversationId] ?? emptyStreaming();
+              if (
+                prior.timeline?.some(
+                  (item) => item.kind === 'append' && item.messageId === event.messageId,
+                )
               )
-            )
-              return current;
-            return {
-              ...current,
-              [conversationId]: {
-                ...prior,
-                timeline: [
-                  ...(prior.timeline ?? []),
-                  {
-                    kind: 'append' as const,
-                    messageId: event.messageId,
-                    text: event.text,
-                    ...(event.attachments?.length ? { attachments: event.attachments } : {}),
-                  },
-                ],
-              },
-            };
-          });
-        }),
-    };
-    return { handlers, smoother };
-  }, []);
+                return current;
+              return {
+                ...current,
+                [conversationId]: {
+                  ...prior,
+                  timeline: [
+                    ...(prior.timeline ?? []),
+                    {
+                      kind: 'append' as const,
+                      messageId: event.messageId,
+                      text: event.text,
+                      ...(event.attachments?.length ? { attachments: event.attachments } : {}),
+                    },
+                  ],
+                },
+              };
+            });
+          }),
+      };
+      return { handlers, smoother };
+    },
+    [],
+  );
   const recordUsage = useCallback(
     (
       conversationId: string,

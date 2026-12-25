@@ -9084,3 +9084,80 @@ select {
   flex-shrink: 0;
   display: inline-flex;
 }
+
+/* Rolling summary note (3.3.8) */
+.summary-note-btn {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.35));
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.summary-note-detail {
+  margin: 6px 0 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.12);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text, inherit);
+}
+
+/* Memory cards (3.3.8): Muse-style gradient cards, click to edit. */
+.memory-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 14px;
+}
+.memory-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-height: 168px;
+  padding: 18px;
+  border: none;
+  border-radius: 22px;
+  color: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+.memory-card-system {
+  background: linear-gradient(150deg, #5b6b8c, #2e3a52);
+}
+.memory-card-soul {
+  background: linear-gradient(150deg, #9a8f7a, #5f5747);
+}
+.memory-card-memory {
+  background: linear-gradient(150deg, #b0522e, #6e2a18);
+}
+.memory-card-title {
+  font-size: 22px;
+  font-weight: 700;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.memory-card-title small {
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.85;
+}
+.memory-card-sub {
+  font-size: 12px;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+.memory-card-date {
+  margin-top: auto;
+  font-size: 13px;
+  opacity: 0.9;
+}
+.memory-back {
+  margin-bottom: 10px;
+}

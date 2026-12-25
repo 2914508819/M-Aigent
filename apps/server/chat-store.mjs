@@ -1162,6 +1162,56 @@ export class ChatStore {
     });
   }
 
+  // Rolling summary state (3.3.8): per-conversation segments in
+  // chat_metadata, no schema bump. Originals stay in messages; the
+  // state only steers what a send carries.
+  getRollingSummary(id) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      await this._requireProjects([]);
+      const row = this.db
+        .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+        .get(`rolling_summary:${id}`);
+      if (!row) return { state: null };
+      try {
+        return { state: JSON.parse(row.value) };
+      } catch {
+        return { state: null };
+      }
+    });
+  }
+
+  saveRollingSummary(id, state) {
+    return this._serialize(async () => {
+      validateChatId(id, 'conversation.id');
+      await this._requireProjects([]);
+      const segments = Array.isArray(state?.segments) ? state.segments : [];
+      if (!segments.length) {
+        this.db
+          .prepare('DELETE FROM chat_metadata WHERE key = ?')
+          .run(`rolling_summary:${id}`);
+        return { state: null };
+      }
+      const clean = {
+        version: 1,
+        throughRound: Number.isSafeInteger(state.throughRound) ? state.throughRound : 0,
+        segments: segments.slice(0, 512).map((segment) => ({
+          fromRound: segment.fromRound,
+          toRound: segment.toRound,
+          text: String(segment.text ?? '').slice(0, 16_000),
+          ancient: segment.ancient === true,
+          createdAt: typeof segment.createdAt === 'string' ? segment.createdAt : null,
+        })),
+      };
+      this.db
+        .prepare(
+          'INSERT INTO chat_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        )
+        .run(`rolling_summary:${id}`, JSON.stringify(clean));
+      return { state: clean };
+    });
+  }
+
   /**
    * Keyword search over conversation titles and message bodies.
    * Plain substring match (no semantic/vector search): the query is

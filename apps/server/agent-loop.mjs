@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
 import { approvalArguments, argumentsSummary, redactText } from '../core/tool-settings.mjs';
+import {
+  applyRollingSummary,
+  compactHistory,
+  compactToolOutputs,
+  SUMMARY_SYSTEM_PROMPT,
+} from './context-compaction.mjs';
 
 // Server-side agent loop: model -> tool calls -> approval -> execution ->
 // tool outputs -> model, until a final text reply or the step cap.
@@ -9,6 +15,8 @@ import { approvalArguments, argumentsSummary, redactText } from '../core/tool-se
 //   approval_request { approvalId, callId, name, arguments, summary, risk, expiresAt }
 //   tool_result      { callId, name, status, durationMs, summary }
 //   tools_fallback   { reason }  (gateway rejected tools; plain chat reply)
+//   context_compacted { summarized, degraded, olderCount, compressedCount,
+//                       beforeChars, afterChars, message }  (3.3.7)
 // done (sent by app.mjs) additionally carries toolSteps / toolMs / usage.
 // The reply also builds ordered segments (text / tool / approval in the
 // order they happened) so the UI renders them interleaved instead of
@@ -268,6 +276,13 @@ export async function runAgentLoop({
   // arrive after this loop's final drain.
   drainAppend = null,
   onAppendInjected = null,
+  // Test/internal override for compaction thresholds.
+  compactionOptions = null,
+  // Rolling summary (3.3.8): persisted per-conversation state plus a
+  // save callback. Without them the loop still summarises in-memory
+  // for this send, it just cannot carry segments across sends.
+  rollingSummaryState = null,
+  onRollingSummaryState = null,
 }) {
   const settings = await capabilities.getToolSettings();
   // Permission tier: per-send override (conversation menu) wins, then the
@@ -311,7 +326,102 @@ export async function runAgentLoop({
     parameters: modelParameters(tool.inputSchema),
   }));
 
-  const messages = [...history];
+  // Context compaction (3.3.7): over-threshold history is sent as
+  // summary + recent turns; summarisation failure degrades honestly
+  // (tool-compressed history + explicit notice). Stored history and
+  // the caller's array are never mutated.
+  const summarize = async (transcript, systemPrompt = SUMMARY_SYSTEM_PROMPT) => {
+    if (signal?.aborted) throw stoppedError();
+    const input = {
+      channel: inferenceChannel,
+      ...(model ? { model } : {}),
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: transcript },
+      ],
+    };
+    if (typeof modelGateway.chat === 'function') {
+      const reply = await modelGateway.chat(input, { signal });
+      return reply?.content ?? '';
+    }
+    if (typeof modelGateway.chatStream === 'function') {
+      let text = '';
+      const reply = await modelGateway.chatStream(input, {
+        signal,
+        onDelta: (delta) => {
+          text += delta;
+        },
+        onReasoning: () => {},
+      });
+      return text || reply?.content || '';
+    }
+    throw new Error('无可用摘要模型');
+  };
+  // Rolling summary first (3.3.8): segments replace older rounds in
+  // the sent copy; the 3.3.7 threshold compaction below remains the
+  // backstop for a single huge recent window.
+  const rolling = await applyRollingSummary([...history], {
+    summarize,
+    state: rollingSummaryState,
+    everyRounds: compactionOptions?.everyRounds ?? settings.summaryEveryRounds,
+    keepRecentRounds:
+      compactionOptions?.keepRecentRounds ?? settings.summaryKeepRecentRounds,
+    ...(compactionOptions?.triggerChars
+      ? { triggerChars: compactionOptions.triggerChars }
+      : {}),
+  });
+  if (
+    (rolling.report.newSegments.length || rolling.report.ancientMerged) &&
+    typeof onRollingSummaryState === 'function'
+  ) {
+    try {
+      await onRollingSummaryState(rolling.state);
+    } catch {
+      // Persistence failure must not break the send; segments will
+      // be regenerated next round.
+    }
+  }
+  if (typeof sendEvent === 'function') {
+    for (const segment of rolling.report.newSegments) {
+      sendEvent('context_compacted', {
+        summarized: true,
+        rolling: true,
+        fromRound: segment.fromRound,
+        toRound: segment.toRound,
+        summaryText: segment.text,
+        message: `已总结第 ${segment.fromRound}–${segment.toRound} 轮，原文保留在对话记录中`,
+      });
+    }
+    if (rolling.report.degraded) {
+      sendEvent('context_compacted', {
+        summarized: false,
+        degraded: true,
+        rolling: true,
+        message: '摘要失败，本轮带原文发送，下一轮自动重试',
+      });
+    }
+  }
+  const compacted = await compactHistory(rolling.messages, {
+    summarize,
+    ...(compactionOptions ?? {}),
+  });
+  const messages = compacted.messages;
+  if (compacted.report.triggered && typeof sendEvent === 'function') {
+    const r = compacted.report;
+    sendEvent('context_compacted', {
+      summarized: r.summarized,
+      degraded: r.degraded,
+      olderCount: r.olderCount,
+      compressedCount: r.compressedCount,
+      beforeChars: r.beforeChars,
+      afterChars: r.afterChars,
+      message: r.summarized
+        ? `上下文已压缩：更早 ${r.olderCount} 条对话已压成摘要，原文保留在对话记录中`
+        : r.degraded
+          ? '上下文过长且摘要生成失败，已改用工具输出压缩后发送，原文保留在对话记录中'
+          : `已压缩 ${r.compressedCount} 条旧工具输出，原文保留在对话记录中`,
+    });
+  }
   let content = '';
   let replyModel = model ?? null;
   let usage = { promptTokens: null, completionTokens: null, totalTokens: null, cachedTokens: null };
@@ -375,7 +485,8 @@ export async function runAgentLoop({
         ...(model ? { model } : {}),
         ...(reasoningEffort && reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
         ...(fastMode ? { fastMode: true } : {}),
-        messages: overrideMessages ?? messages,
+        messages: compactToolOutputs(overrideMessages ?? messages, compactionOptions ?? {})
+          .messages,
         ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
       };
       if (typeof modelGateway.chatStream === 'function') {
@@ -431,58 +542,58 @@ export async function runAgentLoop({
         reply = await invoke(true);
         reply = { ...reply, mediaFallback };
       } else {
-      const toolsSuspect =
-        (toolDefinitions.length > 0 || imagesSuspect) &&
-        !toolsFallback &&
-        // Whitespace/reasoning-only increments before the error event
-        // must not block the fallback (chat relays often stream a
-        // blank delta, then an error). Real partial text still does.
-        !content.trim() &&
-        !roundText.trim() &&
-        toolSteps === 0 &&
-        !signal?.aborted &&
-        [400, 403, 404, 422, 502].includes(upstreamStatus) &&
-        !['MODEL_NOT_CONFIGURED', 'MAGPIE_NOT_RUNNING', 'MODEL_STREAM_STOPPED'].includes(
-          error?.code,
-        );
-      if (!toolsSuspect) throw error;
-      toolsFallback = toolDefinitions.length > 0;
-      mediaFallback = imagesSuspect;
-      content = '';
-      roundText = '';
-      segments.length = 0;
-      sendEvent('tools_fallback', {
-        reason: mediaFallback
-          ? '该模型可能不支持图片，已仅发送文本'
-          : '该模型不支持工具，已回退纯聊天',
-      });
-      await capabilities.recordToolLog({
-        conversationId,
-        tool: '(upstream)',
-        kind: 'builtin',
-        status: 'failed',
-        durationMs: null,
-        argumentsSummary: '',
-        summary: `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}），已回退纯文本`,
-      });
-      try {
-        reply = await invoke(
-          false,
-          cleanFallbackMessages(messages, { stripImages: mediaFallback }),
-        );
-      } catch (fallbackError) {
-        // Say the fallback already happened; a bare second 502 reads
-        // as "fallback never ran" and invites blind retries.
-        const wrapped = new AppError(
-          fallbackError?.status ?? 502,
-          typeof fallbackError?.code === 'string' ? fallbackError.code : 'MODEL_CALL_FAILED',
-          `已回退纯聊天仍失败（带工具请求被上游拒绝 HTTP ${upstreamStatus}）：${fallbackError?.message ?? '模型调用失败。'}`,
-          { ...(fallbackError?.details ?? {}), upstreamStatus, toolsFallback: true },
-        );
-        wrapped.toolsFallback = true;
-        throw wrapped;
-      }
-      reply = { ...reply, toolsFallback, mediaFallback };
+        const toolsSuspect =
+          (toolDefinitions.length > 0 || imagesSuspect) &&
+          !toolsFallback &&
+          // Whitespace/reasoning-only increments before the error event
+          // must not block the fallback (chat relays often stream a
+          // blank delta, then an error). Real partial text still does.
+          !content.trim() &&
+          !roundText.trim() &&
+          toolSteps === 0 &&
+          !signal?.aborted &&
+          [400, 403, 404, 422, 502].includes(upstreamStatus) &&
+          !['MODEL_NOT_CONFIGURED', 'MAGPIE_NOT_RUNNING', 'MODEL_STREAM_STOPPED'].includes(
+            error?.code,
+          );
+        if (!toolsSuspect) throw error;
+        toolsFallback = toolDefinitions.length > 0;
+        mediaFallback = imagesSuspect;
+        content = '';
+        roundText = '';
+        segments.length = 0;
+        sendEvent('tools_fallback', {
+          reason: mediaFallback
+            ? '该模型可能不支持图片，已仅发送文本'
+            : '该模型不支持工具，已回退纯聊天',
+        });
+        await capabilities.recordToolLog({
+          conversationId,
+          tool: '(upstream)',
+          kind: 'builtin',
+          status: 'failed',
+          durationMs: null,
+          argumentsSummary: '',
+          summary: `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}），已回退纯文本`,
+        });
+        try {
+          reply = await invoke(
+            false,
+            cleanFallbackMessages(messages, { stripImages: mediaFallback }),
+          );
+        } catch (fallbackError) {
+          // Say the fallback already happened; a bare second 502 reads
+          // as "fallback never ran" and invites blind retries.
+          const wrapped = new AppError(
+            fallbackError?.status ?? 502,
+            typeof fallbackError?.code === 'string' ? fallbackError.code : 'MODEL_CALL_FAILED',
+            `已回退纯聊天仍失败（带工具请求被上游拒绝 HTTP ${upstreamStatus}）：${fallbackError?.message ?? '模型调用失败。'}`,
+            { ...(fallbackError?.details ?? {}), upstreamStatus, toolsFallback: true },
+          );
+          wrapped.toolsFallback = true;
+          throw wrapped;
+        }
+        reply = { ...reply, toolsFallback, mediaFallback };
       }
     }
     if (!roundText && reply.content) roundDelta(reply.content);
@@ -1001,10 +1112,10 @@ export async function runAgentLoop({
       if (pendingToolImages.length) {
         const shots = pendingToolImages.splice(0);
         const notes = shots.map((shot) => {
-          const size =
-            shot.width && shot.height ? `图片 ${shot.width}x${shot.height}` : '截图';
+          const size = shot.width && shot.height ? `图片 ${shot.width}x${shot.height}` : '截图';
           const original =
-            shot.originalWidth && shot.originalHeight &&
+            shot.originalWidth &&
+            shot.originalHeight &&
             (shot.originalWidth !== shot.width || shot.originalHeight !== shot.height)
               ? `，原屏 ${shot.originalWidth}x${shot.originalHeight}，图上坐标乘 ` +
                 `${shot.scaleX ?? '?'} / ${shot.scaleY ?? '?'} 换算为屏幕坐标`

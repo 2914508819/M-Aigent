@@ -26,6 +26,12 @@ export const DEFAULT_TOOL_ROUND_LIMIT = 50;
 // upstream. Depth is separately capped at 1 in the subagent manager.
 export const SUBAGENT_LIMITS = Object.freeze([1, 2, 3, 5]);
 export const DEFAULT_SUBAGENT_LIMIT = 3;
+// Rolling summary (3.3.8): summarise every N rounds, keep the most
+// recent M rounds verbatim.
+export const SUMMARY_EVERY_ROUNDS = Object.freeze([5, 10, 15, 20]);
+export const DEFAULT_SUMMARY_EVERY_ROUNDS = 10;
+export const SUMMARY_KEEP_RECENT_ROUNDS = Object.freeze([3, 6, 10]);
+export const DEFAULT_SUMMARY_KEEP_RECENT_ROUNDS = 6;
 // DSH-style permission menu tiers. approvalMode/toolsEnabledDefault are
 // kept in sync as the legacy projection so older clients/settings files
 // keep working: read-only<->deny, workspace/auto-review<->ask,
@@ -152,6 +158,8 @@ export function publicToolSettings(settings) {
     toolRoundLimit: rest.toolRoundLimit,
     subagentLimit: rest.subagentLimit,
     taskEndNotification: rest.taskEndNotification !== false,
+    summaryEveryRounds: rest.summaryEveryRounds ?? DEFAULT_SUMMARY_EVERY_ROUNDS,
+    summaryKeepRecentRounds: rest.summaryKeepRecentRounds ?? DEFAULT_SUMMARY_KEEP_RECENT_ROUNDS,
     replyDoneNotification: rest.replyDoneNotification !== false,
     tools: rest.tools ?? {},
     // Own bridge host config: token is write-only, never echoed.
@@ -254,6 +262,14 @@ export class ToolSettingsStore {
       taskEndNotification: parsed?.taskEndNotification !== false,
       // Reply-done system notification (3.1.0): default on.
       replyDoneNotification: parsed?.replyDoneNotification !== false,
+      summaryEveryRounds: SUMMARY_EVERY_ROUNDS.includes(parsed?.summaryEveryRounds)
+        ? parsed.summaryEveryRounds
+        : DEFAULT_SUMMARY_EVERY_ROUNDS,
+      summaryKeepRecentRounds: SUMMARY_KEEP_RECENT_ROUNDS.includes(
+        parsed?.summaryKeepRecentRounds,
+      )
+        ? parsed.summaryKeepRecentRounds
+        : DEFAULT_SUMMARY_KEEP_RECENT_ROUNDS,
       tools,
       ownBridge,
     };
@@ -282,6 +298,8 @@ export class ToolSettingsStore {
           'subagentLimit',
           'taskEndNotification',
           'replyDoneNotification',
+          'summaryEveryRounds',
+          'summaryKeepRecentRounds',
           'tools',
           'ownBridge',
         ].includes(key)
@@ -375,6 +393,10 @@ export class ToolSettingsStore {
         settings.taskEndNotification = patch.taskEndNotification;
       if (patch.replyDoneNotification !== undefined)
         settings.replyDoneNotification = patch.replyDoneNotification;
+      if (patch.summaryEveryRounds !== undefined)
+        settings.summaryEveryRounds = patch.summaryEveryRounds;
+      if (patch.summaryKeepRecentRounds !== undefined)
+        settings.summaryKeepRecentRounds = patch.summaryKeepRecentRounds;
       if (patch.ownBridge !== undefined) {
         if (patch.ownBridge.baseUrl !== undefined)
           settings.ownBridge.baseUrl = normalizeOwnBridgeBaseUrl(patch.ownBridge.baseUrl);

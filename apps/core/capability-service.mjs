@@ -282,6 +282,53 @@ export async function createCapabilityService(options) {
       options.personaMemory ?? new PersonaMemoryStore({ dataDirectory, resolveProjectDirectory });
     for (const definition of memoryToolDefinitions(personaMemory))
       runtime.registerBuiltin(definition);
+    // Rolling-summary originals (3.3.8): summaries replace older
+    // rounds in the sent copy only; this tool reads the stored
+    // originals back by round range when a detail matters.
+    runtime.registerBuiltin({
+      id: 'history.read_rounds',
+      name: 'history_read_rounds',
+      description:
+        '按轮次读取本对话的原始记录（滚动摘要覆盖的旧轮次原文）。摘要与原文冲突时以原文为准；需要旧细节时先用这个查。',
+      sideEffects: 'none',
+      risk: 'read',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          fromRound: { type: 'integer', minimum: 1 },
+          toRound: { type: 'integer', minimum: 1 },
+        },
+        required: ['fromRound', 'toRound'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const { conversation } = await chatStore.getConversation(context.conversationId);
+        const kept = conversation.messages.filter(
+          (message) =>
+            message.kind !== 'receipt' &&
+            message.status !== 'failed' &&
+            typeof message.text === 'string' &&
+            message.text.trim(),
+        );
+        let round = 0;
+        const lines = [];
+        for (const message of kept) {
+          if (message.role === 'user' || round === 0) round += 1;
+          if (round < args.fromRound) continue;
+          if (round > args.toRound) break;
+          lines.push(
+            `【第${round}轮 ${message.role === 'user' ? '用户' : '助手'}】${message.text.slice(0, 4000)}`,
+          );
+        }
+        return {
+          fromRound: args.fromRound,
+          toRound: args.toRound,
+          totalRounds: round,
+          text: lines.join('\n\n').slice(0, 60_000) || '（该轮次范围无记录）',
+        };
+      },
+    });
     // Subagents (Muse-style delegation): handler is injected by the
     // server, which owns conversations and the model loop. Children
     // never see these tools (depth cap 1, enforced in the agent loop
@@ -495,6 +542,8 @@ export async function createCapabilityService(options) {
         subagentLimit: settings.subagentLimit === undefined ? 3 : settings.subagentLimit,
         taskEndNotification: settings.taskEndNotification !== false,
         replyDoneNotification: settings.replyDoneNotification !== false,
+        summaryEveryRounds: settings.summaryEveryRounds ?? 10,
+        summaryKeepRecentRounds: settings.summaryKeepRecentRounds ?? 6,
         agentLoopConnected: true,
       };
     },

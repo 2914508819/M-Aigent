@@ -19,6 +19,12 @@ import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
 import { APP_VERSION } from '../core/version.mjs';
 import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
+import {
+  applyRollingSummary,
+  compactHistory,
+  undoRollingSegment,
+  SUMMARY_SYSTEM_PROMPT,
+} from './context-compaction.mjs';
 import { argumentsSummary } from '../core/tool-settings.mjs';
 import { AttachmentStore, resolveProjectMedia, serveMediaFile } from './attachments.mjs';
 import { Scheduler } from './scheduler.mjs';
@@ -757,6 +763,7 @@ export async function createApp(options = {}) {
     });
     try {
       const reply = await runAgentLoop({
+        ...(await rollingSummaryProps(conversationId)),
         modelGateway,
         capabilities,
         approvals,
@@ -820,22 +827,37 @@ export async function createApp(options = {}) {
   // never reach the model, and an assistant row mirrors its currently
   // selected version, so switched-away versions stay out too.
   const modelHistory = async (conversationId, messages) => {
-    const kept = messages
-      .filter(
-        (message) =>
-          message.kind !== 'receipt' &&
-          message.status !== 'failed' &&
-          typeof message.text === 'string' &&
-          (message.text.trim() || message.attachments?.length),
-      )
-      .slice(-20);
+    // 3.3.7: no more silent slice(-20). The full history goes to the
+    // compaction layer, which summarises older turns when over the
+    // threshold and says so; the stored record is never trimmed.
+    const kept = messages.filter(
+      (message) =>
+        message.kind !== 'receipt' &&
+        message.status !== 'failed' &&
+        typeof message.text === 'string' &&
+        (message.text.trim() || message.attachments?.length),
+    );
+    // Only the most recent image-bearing messages carry image payloads;
+    // older ones keep their [附件：…] text marker.
+    const imageMessageIds = new Set(
+      kept
+        .filter(
+          (message) =>
+            message.role === 'user' &&
+            message.attachments?.some(
+              (entry) => typeof entry === 'object' && entry.kind === 'image',
+            ),
+        )
+        .slice(-4)
+        .map((message) => message.id),
+    );
     const history = [];
     for (const message of kept) {
       const names = (message.attachments ?? []).map((entry) =>
         typeof entry === 'string' ? entry : entry.name,
       );
       const images = [];
-      if (message.role === 'user') {
+      if (message.role === 'user' && imageMessageIds.has(message.id)) {
         for (const entry of message.attachments ?? []) {
           if (typeof entry === 'object' && entry.kind === 'image') {
             const image = await attachmentStore.readImage(conversationId, entry);
@@ -859,11 +881,33 @@ export async function createApp(options = {}) {
   const withPersonaContext = async (conversationId, history) => {
     try {
       const { conversation } = await chatStore.getConversation(conversationId);
-      const context = await capabilities.personaMemory.contextMessages(conversation.projectId);
+      const lastUserText =
+        [...history].reverse().find((message) => message.role === 'user')?.content ?? '';
+      const context = await capabilities.personaMemory.contextMessages(
+        conversation.projectId,
+        typeof lastUserText === 'string' ? lastUserText : '',
+      );
       return context.length ? [...context, ...history] : history;
     } catch {
       return history;
     }
+  };
+
+  // Rolling summary (3.3.8): load persisted segments for a send and
+  // hand the loop a save callback. Failures degrade to no segments.
+  const rollingSummaryProps = async (conversationId) => {
+    let state = null;
+    try {
+      state = (await chatStore.getRollingSummary(conversationId)).state;
+    } catch {
+      state = null;
+    }
+    return {
+      rollingSummaryState: state,
+      onRollingSummaryState: async (next) => {
+        await chatStore.saveRollingSummary(conversationId, next);
+      },
+    };
   };
 
   // 内建浏览器接管/交还通知 (2.7.17, quiet in 2.7.18): the host
@@ -998,6 +1042,7 @@ export async function createApp(options = {}) {
       let lastReplyContent = '';
       for (;;) {
         const reply = await runAgentLoop({
+          ...(await rollingSummaryProps(conversationId)),
           modelGateway,
           capabilities,
           approvals,
@@ -1271,6 +1316,7 @@ export async function createApp(options = {}) {
       activeRuns.set(conversationId, liveRun);
       try {
         const reply = await runAgentLoop({
+          ...(await rollingSummaryProps(conversationId)),
           modelGateway,
           capabilities,
           approvals,
@@ -1651,6 +1697,7 @@ export async function createApp(options = {}) {
     try {
       const runOnce = async (turnHistory) =>
         runAgentLoop({
+          ...(await rollingSummaryProps(conversationId)),
           modelGateway,
           capabilities,
           approvals,
@@ -1950,10 +1997,7 @@ export async function createApp(options = {}) {
           await modelGateway.proxyWeb(request, response, request.url.slice('/magpie'.length), {
             prefix: '/magpie',
           });
-        } else if (
-          pathname.startsWith('/_magpie/plugin/') ||
-          pathname.startsWith('/_magpie/a/')
-        ) {
+        } else if (pathname.startsWith('/_magpie/plugin/') || pathname.startsWith('/_magpie/a/')) {
           if (!magpieProxy) throw new AppError(503, 'MAGPIE_NOT_RUNNING', '内置 Magpie 尚未运行。');
           if (!proxyWriteAllowed())
             throw new AppError(403, 'ORIGIN_NOT_ALLOWED', '请求来源与当前服务不同源。');
@@ -2689,6 +2733,23 @@ export async function createApp(options = {}) {
             );
             sendJson(response, result.replayed ? 200 : 201, result);
           }
+        } else if (/^\/api\/conversations\/[^/]+\/rolling-summary\/undo$/.test(pathname)) {
+          // Undo the last rolling-summary segment (3.3.8): its rounds
+          // come back verbatim on the next send. Originals never left.
+          allowMethod(request, response, ['POST']);
+          requireMutationHeaders(request);
+          const [, , , conversationId] = pathname.split('/');
+          const payload = await readJson(request, bodyLimit);
+          fields(payload, [], '撤销摘要请求');
+          const { state } = await chatStore.getRollingSummary(conversationId);
+          const { state: next, removed } = undoRollingSegment(state);
+          await chatStore.saveRollingSummary(conversationId, next);
+          sendJson(response, 200, {
+            removed: removed
+              ? { fromRound: removed.fromRound, toRound: removed.toRound }
+              : null,
+            throughRound: next.throughRound,
+          });
         } else if (/^\/api\/conversations\/[^/]+\/(rename|pin|branch|delete)$/.test(pathname)) {
           allowMethod(request, response, ['POST']);
           requireMutationHeaders(request);
@@ -3032,17 +3093,46 @@ export async function createApp(options = {}) {
                   typeof payload.model === 'string' && payload.model
                     ? payload.model
                     : process.env.MAIGENT_MODEL;
+                const channel =
+                  (await capabilities.getToolSettings()).inferenceChannel === 'gateway'
+                    ? 'gateway'
+                    : 'direct';
+                // Same rolling summary + compaction as the agent path.
+                const toolSettings = await capabilities.getToolSettings();
+                const summarize = async (transcript, systemPrompt = SUMMARY_SYSTEM_PROMPT) => {
+                  const summaryReply = await modelGateway.chat({
+                    channel,
+                    ...(selectedModel ? { model: selectedModel } : {}),
+                    messages: [
+                      { role: 'system', content: systemPrompt },
+                      { role: 'user', content: transcript },
+                    ],
+                  });
+                  return summaryReply?.content ?? '';
+                };
+                const rollingProps = await rollingSummaryProps(id);
+                const rolling = await applyRollingSummary(
+                  await withPersonaContext(id, history),
+                  {
+                    summarize,
+                    state: rollingProps.rollingSummaryState,
+                    everyRounds: toolSettings.summaryEveryRounds,
+                    keepRecentRounds: toolSettings.summaryKeepRecentRounds,
+                  },
+                );
+                if (rolling.report.newSegments.length || rolling.report.ancientMerged)
+                  await rollingProps
+                    .onRollingSummaryState(rolling.state)
+                    .catch(() => {});
+                const compacted = await compactHistory(rolling.messages, { summarize });
                 const reply = await modelGateway.chat({
-                  channel:
-                    (await capabilities.getToolSettings()).inferenceChannel === 'gateway'
-                      ? 'gateway'
-                      : 'direct',
+                  channel,
                   ...(selectedModel ? { model: selectedModel } : {}),
                   ...(payload.reasoningEffort && payload.reasoningEffort !== 'auto'
                     ? { reasoningEffort: payload.reasoningEffort }
                     : {}),
                   ...(payload.fastMode === true ? { fastMode: true } : {}),
-                  messages: await withPersonaContext(id, history),
+                  messages: compacted.messages,
                 });
                 const result = await chatStore.appendAssistantMessage(id, {
                   text: reply.content,

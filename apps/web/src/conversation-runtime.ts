@@ -251,7 +251,7 @@ export interface LiveGenerationSnapshot {
     | { kind: 'tool'; callId: string }
     | { kind: 'approval'; approvalId: string }
     | { kind: 'webpage'; url: string; title?: string; message?: string; thumbnail?: string }
-    | { kind: 'note'; text: string }
+    | { kind: 'note'; text: string; detail?: string; rolling?: boolean }
   >;
   toolsFallback?: string;
 }
@@ -543,6 +543,7 @@ export interface StreamHandlers {
   onApprovalRequest?: (event: ApprovalRequestEvent) => void;
   onToolResult?: (event: ToolResultEvent) => void;
   onToolsFallback?: (reason: string) => void;
+  onContextCompacted?: (message: string, detail?: { summaryText?: string; rolling?: boolean }) => void;
   onAppendNote?: (message: string) => void;
   onAppendBubble?: (event: {
     messageId: string;
@@ -714,8 +715,9 @@ async function streamReply(
       } catch {
         return;
       }
-      if (event === 'saved') { if (parsed.conversation) handlers.onSaved?.(parsed.conversation); }
-      else if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
+      if (event === 'saved') {
+        if (parsed.conversation) handlers.onSaved?.(parsed.conversation);
+      } else if (event === 'delta') handlers.onDelta?.(parsed.text ?? '');
       else if (event === 'reasoning') handlers.onReasoning?.(parsed.text ?? '');
       else if (event === 'tool_call') handlers.onToolCall?.(parsed as ToolCallEvent);
       else if (event === 'approval_request')
@@ -723,6 +725,14 @@ async function streamReply(
       else if (event === 'tool_result') handlers.onToolResult?.(parsed as ToolResultEvent);
       else if (event === 'tools_fallback')
         handlers.onToolsFallback?.(typeof parsed.reason === 'string' ? parsed.reason : '');
+      else if (event === 'context_compacted')
+        handlers.onContextCompacted?.(
+          typeof parsed.message === 'string' ? parsed.message : '上下文已压缩',
+          {
+            summaryText: typeof parsed.summaryText === 'string' ? parsed.summaryText : undefined,
+            rolling: parsed.rolling === true,
+          },
+        );
       else if (event === 'append_received') {
         // Live breakpoint bubble at the exact point of arrival; the
         // system note text no longer masquerades as model output.

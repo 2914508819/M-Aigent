@@ -88,6 +88,7 @@ import {
   stripMessageBreaks,
 } from '../message-bubbles';
 import { toolDisplayName } from '../tool-names';
+import { request } from '../runtime';
 import {
   loadComposerAttachments,
   loadComposerDraft,
@@ -654,6 +655,57 @@ export function AssistantBubbleParts({
 /** Breakpoint user bubble: a mid-generation append rendered inside
  * the reply at the point it arrived (right-aligned like a user
  * message), instead of floating before the whole reply. */
+
+/** Rolling-summary note (3.3.8): tap to read the segment, undo to
+ * bring its rounds back verbatim on the next send. */
+export function SummaryNote({
+  text,
+  detail,
+  rolling,
+  conversationId,
+}: {
+  text: string;
+  detail?: string;
+  rolling?: boolean;
+  conversationId: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [undone, setUndone] = useState(false);
+  const [busy, setBusy] = useState(false);
+  async function undo() {
+    if (busy || undone) return;
+    setBusy(true);
+    try {
+      await request(`/api/conversations/${encodeURIComponent(conversationId)}/rolling-summary/undo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-M-Aigent': '1' },
+        body: '{}',
+      });
+      setUndone(true);
+    } catch {
+      // Leave the note as-is; the segment is still in place.
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="tools-fallback-note summary-note" role="status">
+      <span>{undone ? `${text}（已撤销，下轮带回原文）` : text}</span>
+      {detail && (
+        <button type="button" className="summary-note-btn" onClick={() => setOpen(!open)}>
+          {open ? '收起摘要' : '看摘要'}
+        </button>
+      )}
+      {rolling && detail && !undone && (
+        <button type="button" className="summary-note-btn" disabled={busy} onClick={() => void undo()}>
+          撤销
+        </button>
+      )}
+      {open && detail && <pre className="summary-note-detail">{detail}</pre>}
+    </div>
+  );
+}
+
 export function AppendBubble({
   text,
   attachments,
@@ -1863,9 +1915,13 @@ export function ChatPage({
             );
           } else if (item.kind === 'note') {
             nodes.push(
-              <p key={`note-${index}`} className="tools-fallback-note" role="status">
-                {item.text}
-              </p>,
+              <SummaryNote
+                key={`note-${index}`}
+                text={item.text}
+                detail={item.detail}
+                rolling={item.rolling}
+                conversationId={conversation.id}
+              />,
             );
           } else if (item.text) {
             nodes.push(

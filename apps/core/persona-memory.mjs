@@ -97,6 +97,18 @@ const failure = (status, code, message) =>
 
 const stripComments = (text) => text.replace(/<!--[\s\S]*?-->/g, '').trim();
 
+// Keyword tokens for memory recall (3.3.7): latin/digit words plus CJK
+// bigrams, so a Chinese query matches without word segmentation.
+export function memoryTokens(text) {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = new Set(lower.match(/[a-z0-9_][a-z0-9_.-]{1,}/g) ?? []);
+  for (const run of lower.match(/[\u4e00-\u9fff]+/g) ?? []) {
+    if (run.length === 1) tokens.add(run);
+    for (let i = 0; i + 1 < run.length; i += 1) tokens.add(run.slice(i, i + 2));
+  }
+  return [...tokens];
+}
+
 export class PersonaMemoryStore {
   #dataDirectory;
   #resolveProjectDirectory;
@@ -219,20 +231,43 @@ export class PersonaMemoryStore {
     if (typeof text !== 'string' || !text.trim())
       throw failure(400, 'INVALID_MEMORY_TEXT', 'text 应为非空字符串。');
     const current = await this.read(scope, 'memory', projectId);
+    const line = `- ${text.trim()}`;
+    // Exact duplicate: keep one copy, say so instead of piling up.
+    if (current.content.split('\n').some((entry) => entry.trim() === line))
+      return { ...current, deduped: true };
     const base = stripComments(current.content) ? current.content.replace(/\s+$/, '') : '';
-    const next = `${base ? `${base}\n` : ''}- ${text.trim()}\n`;
-    return this.write(scope, 'memory', projectId, next);
+    const next = `${base ? `${base}\n` : ''}${line}\n`;
+    return { ...(await this.write(scope, 'memory', projectId, next)), deduped: false };
   }
 
-  async search(query, projectId) {
+  async search(query, projectId, { kinds = null, limit = 50 } = {}) {
     const needle = String(query ?? '')
       .trim()
       .toLowerCase();
     if (!needle) return [];
+    const tokens = memoryTokens(needle);
     const results = [];
     for (const file of await this.list(projectId)) {
+      if (kinds && !kinds.includes(file.kind)) continue;
+      let inComment = false;
       file.content.split('\n').forEach((line, index) => {
-        if (line.toLowerCase().includes(needle) && results.length < 100)
+        const lower = line.toLowerCase();
+        // Skip HTML comment blocks (seed templates) entirely.
+        if (inComment) {
+          if (lower.includes('-->')) inComment = false;
+          return;
+        }
+        if (lower.trim().startsWith('<!--')) {
+          if (!lower.includes('-->')) inComment = true;
+          return;
+        }
+        if (!lower.trim()) return;
+        let score = lower.includes(needle) ? 10 : 0;
+        for (const token of tokens) if (lower.includes(token)) score += 1;
+        // Any token hit qualifies; ranking puts multi-hit and
+        // exact-phrase lines first. (A single CJK bigram like 团团
+        // is often the whole signal.)
+        if (score >= 1)
           results.push({
             scope: file.scope,
             kind: file.kind,
@@ -240,10 +275,11 @@ export class PersonaMemoryStore {
             label: file.label,
             line: index + 1,
             text: line.trim().slice(0, 300),
+            score,
           });
       });
     }
-    return results;
+    return results.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 
   /**
@@ -253,9 +289,10 @@ export class PersonaMemoryStore {
    * (system gets room for the bundled default) and in total so a huge
    * file cannot blow up the request.
    */
-  async contextMessages(projectId) {
+  async contextMessages(projectId, queryText = '') {
     const messages = [];
     let total = 0;
+    let memoryTruncated = false;
     for (const spec of PERSONA_FILES) {
       let file;
       try {
@@ -266,18 +303,61 @@ export class PersonaMemoryStore {
       let body = stripComments(file.content);
       if (!body) continue;
       const sectionCap = INJECT_SECTION_MAX_CHARS[spec.kind] ?? 8_000;
-      if (body.length > sectionCap)
-        body = `${body.slice(0, sectionCap)}\n[${spec.label}过长，注入已截断]`;
+      if (body.length > sectionCap) {
+        if (spec.kind === 'memory') {
+          // Memories append at the end: head-only truncation would
+          // keep the oldest and drop the newest. Keep both ends.
+          memoryTruncated = true;
+          const head = Math.floor(sectionCap / 3);
+          const tail = sectionCap - head;
+          body =
+            `${body.slice(0, head)}\n[${spec.label}过长，中间已省略，完整内容在 ${spec.filename}]\n` +
+            body.slice(body.length - tail);
+        } else {
+          body = `${body.slice(0, sectionCap)}\n[${spec.label}过长，注入已截断]`;
+        }
+      }
       if (total + body.length > INJECT_TOTAL_MAX_CHARS) {
         const room = INJECT_TOTAL_MAX_CHARS - total;
         if (room <= 0) break;
-        body = `${body.slice(0, room)}\n[人设记忆注入总量已达上限，后续已截断]`;
+        if (spec.kind === 'memory') {
+          // Same head+tail rule under the total cap, and mark
+          // truncation so relevant-memory recall kicks in.
+          memoryTruncated = true;
+          const head = Math.floor(room / 3);
+          body =
+            `${body.slice(0, head)}\n[人设记忆注入总量已达上限，中间已省略]\n` +
+            body.slice(body.length - (room - head));
+        } else {
+          body = `${body.slice(0, room)}\n[人设记忆注入总量已达上限，后续已截断]`;
+        }
       }
       total += body.length;
       messages.push({
         role: 'system',
         content: `[${spec.label} · ${spec.filename}]\n${body}`,
       });
+    }
+    // Recall (3.3.7): when memory was truncated, pull the lines most
+    // relevant to the current user message back in, so important
+    // facts survive the cap. Skipped when memory fit whole (already
+    // injected above — no duplication).
+    if (memoryTruncated && typeof queryText === 'string' && queryText.trim()) {
+      try {
+        const hits = await this.search(queryText, projectId, { kinds: ['memory'], limit: 8 });
+        if (hits.length) {
+          const lines = hits
+            .map((hit) => hit.text)
+            .join('\n')
+            .slice(0, 3_000);
+          messages.push({
+            role: 'system',
+            content: `[相关记忆 · 按当前消息召回]\n${lines}`,
+          });
+        }
+      } catch {
+        // Recall is best-effort; chat must not break on it.
+      }
     }
     return messages;
   }
@@ -319,7 +399,8 @@ export function memoryToolDefinitions(store) {
     {
       id: 'memory.search',
       name: 'memory_search',
-      description: '在人设与记忆文件中按关键词搜索，返回命中的行。',
+      description:
+        '在人设与记忆文件中按关键词搜索（多词/中文均可），按相关度返回命中的行。重要事记在记忆里、用时先搜这里。',
       sideEffects: 'none',
       risk: 'read',
       inputSchema: {
@@ -352,7 +433,13 @@ export function memoryToolDefinitions(store) {
       outputSchema: { type: 'object' },
       async execute(args, context) {
         const file = await store.appendMemory(scopeOf(args), context.projectId, args.text);
-        return { scope: file.scope, filename: file.filename, bytes: file.bytes, appended: true };
+        return {
+          scope: file.scope,
+          filename: file.filename,
+          bytes: file.bytes,
+          appended: !file.deduped,
+          ...(file.deduped ? { deduped: true, note: '已有相同记忆，未重复写入' } : {}),
+        };
       },
     },
     {

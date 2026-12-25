@@ -33,6 +33,8 @@ import {
   updateToolSettings,
   type InferenceChannel,
   SUBAGENT_LIMIT_OPTIONS,
+  SUMMARY_EVERY_OPTIONS,
+  SUMMARY_KEEP_OPTIONS,
   TOOL_ROUND_LIMIT_OPTIONS,
   type ToolSettings,
 } from '../tools-runtime';
@@ -700,6 +702,47 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                     onClick={() => void save({ subagentLimit: id }, `子代理并发上限「${label}」`)}
                   >
                     {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="setting-row approval-mode-row">
+              <div className="setting-description">
+                <h3>滚动摘要</h3>
+                <p>
+                  每满若干轮把旧对话压成一段摘要（决定/事实/待办/纠正），最近几轮永远原文携带，原文不删、点提示可看可撤销。未摘要内容超 3
+                  万字会提前压。
+                </p>
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="每几轮总结">
+                {SUMMARY_EVERY_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={label}
+                    role="radio"
+                    aria-checked={settings.summaryEveryRounds === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.summaryEveryRounds === id ? 'selected' : ''}`}
+                    onClick={() => void save({ summaryEveryRounds: id }, `每 ${label}总结`)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="ui-scale-options" role="radiogroup" aria-label="保留最近几轮原文">
+                {SUMMARY_KEEP_OPTIONS.map(({ id, label }) => (
+                  <button
+                    type="button"
+                    key={label}
+                    role="radio"
+                    aria-checked={settings.summaryKeepRecentRounds === id}
+                    disabled={saving}
+                    className={`ui-scale-option ${settings.summaryKeepRecentRounds === id ? 'selected' : ''}`}
+                    onClick={() =>
+                      void save({ summaryKeepRecentRounds: id }, `保留最近 ${label}原文`)
+                    }
+                  >
+                    留{label}
                   </button>
                 ))}
               </div>

@@ -285,6 +285,7 @@ export function StatusPage({
   const [error, setError] = useState('');
   const [files, setFiles] = useState<PersonaFile[]>([]);
   const [selected, setSelected] = useState('global:soul');
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [draft, setDraft] = useState('');
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -374,7 +375,6 @@ export function StatusPage({
   }, [tab, load]);
 
   const current = files.find((file) => `${file.scope}:${file.kind}` === selected);
-  const [selectedScope, selectedKind] = selected.split(':');
   function selectPersonaFile(scope: string, kind: string) {
     const file = files.find((item) => item.scope === scope && item.kind === kind);
     if (!file) return;
@@ -1685,112 +1685,93 @@ export function StatusPage({
               ))}
             </div>
           )}
-          {tab === 'memory' && (
-            <>
-              <div className="persona-switch">
-                <div
-                  className="persona-segmented persona-segmented-kind"
-                  role="tablist"
-                  aria-label="文件类型"
-                >
-                  {PERSONA_KINDS.map(({ kind, label }) => {
-                    const active = selectedKind === kind;
-                    const injectable = files.some(
-                      (file) =>
-                        file.kind === kind && file.scope === selectedScope && file.injectable,
-                    );
-                    return (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        aria-label={label}
-                        key={kind}
-                        className={active ? 'active' : ''}
-                        onClick={() => selectPersonaFile(selectedScope, kind)}
-                      >
-                        {label}
-                        {injectable && <span className="persona-dot" aria-hidden="true" />}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div
-                  className="persona-segmented persona-segmented-scope"
-                  role="tablist"
-                  aria-label="文件范围"
-                >
-                  {PERSONA_SCOPES.map(({ scope, label }) => {
-                    const active = selectedScope === scope;
-                    const injectable = files.some(
-                      (file) =>
-                        file.scope === scope && file.kind === selectedKind && file.injectable,
-                    );
-                    return (
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        aria-label={label}
-                        key={scope}
-                        className={active ? 'active' : ''}
-                        onClick={() => selectPersonaFile(scope, selectedKind)}
-                      >
-                        {label}
-                        {injectable && <span className="persona-dot" aria-hidden="true" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-              {current && (
-                <div className="settings-card">
-                  <div className="setting-description">
-                    <h3>
-                      {current.label}（{current.filename}）
-                      <Badge tone={current.injectable ? 'green' : 'gray'}>
-                        {current.injectable ? '发送时注入' : '空白不注入'}
-                      </Badge>
-                    </h3>
-                    <p>
-                      {current.path} · {current.bytes} 字节 · 更新于{' '}
-                      {new Date(current.updatedAt).toLocaleString()}
-                    </p>
-                  </div>
-                  <textarea
-                    aria-label={`编辑${current.label}`}
-                    className="text-input form-textarea persona-editor"
-                    value={draft}
-                    onChange={(event) => {
-                      setDraft(event.target.value);
-                      setDirty(true);
+          {tab === 'memory' && !memoryOpen && (
+            <div className="memory-cards">
+              {files.map((file) => {
+                const kindLabel =
+                  PERSONA_KINDS.find((entry) => entry.kind === file.kind)?.label ?? file.kind;
+                const scopeLabel =
+                  PERSONA_SCOPES.find((entry) => entry.scope === file.scope)?.label ?? file.scope;
+                return (
+                  <button
+                    type="button"
+                    key={`${file.scope}:${file.kind}`}
+                    className={`memory-card memory-card-${file.kind}`}
+                    aria-label={`打开${file.label}`}
+                    onClick={() => {
+                      selectPersonaFile(file.scope, file.kind);
+                      setMemoryOpen(true);
                     }}
-                    rows={14}
-                  />
-                  <div className="modal-actions">
-                    {current.hasDefault && !current.isDefault && (
-                      <button
-                        type="button"
-                        className="button button-secondary"
-                        disabled={saving}
-                        onClick={() => void restoreDefault()}
-                      >
-                        {confirmRestore ? '确认恢复默认？覆盖当前编辑' : '恢复默认'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      disabled={!dirty || saving}
-                      onClick={() => void save()}
-                    >
-                      <Save size={15} />
-                      {saving ? '保存中…' : '保存'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
+                  >
+                    <span className="memory-card-title">
+                      {kindLabel}
+                      <small>{scopeLabel}</small>
+                    </span>
+                    <span className="memory-card-sub">
+                      {file.filename} · 请谨慎访问
+                      {file.injectable ? ' · 发送时注入' : ' · 空白不注入'}
+                    </span>
+                    <span className="memory-card-date">
+                      {new Date(file.updatedAt).toLocaleDateString('zh-CN')}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {tab === 'memory' && memoryOpen && current && (
+            <div className="settings-card">
+              <button
+                type="button"
+                className="button button-secondary button-small memory-back"
+                onClick={() => setMemoryOpen(false)}
+              >
+                ← 返回卡片
+              </button>
+              <div className="setting-description">
+                <h3>
+                  {current.label}（{current.filename}）
+                  <Badge tone={current.injectable ? 'green' : 'gray'}>
+                    {current.injectable ? '发送时注入' : '空白不注入'}
+                  </Badge>
+                </h3>
+                <p>
+                  {current.path} · {current.bytes} 字节 · 更新于{' '}
+                  {new Date(current.updatedAt).toLocaleString()}
+                </p>
+              </div>
+              <textarea
+                aria-label={`编辑${current.label}`}
+                className="text-input form-textarea persona-editor"
+                value={draft}
+                onChange={(event) => {
+                  setDraft(event.target.value);
+                  setDirty(true);
+                }}
+                rows={14}
+              />
+              <div className="modal-actions">
+                {current.hasDefault && !current.isDefault && (
+                  <button
+                    type="button"
+                    className="button button-secondary"
+                    disabled={saving}
+                    onClick={() => void restoreDefault()}
+                  >
+                    {confirmRestore ? '确认恢复默认？覆盖当前编辑' : '恢复默认'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button button-primary"
+                  disabled={!dirty || saving}
+                  onClick={() => void save()}
+                >
+                  <Save size={15} />
+                  {saving ? '保存中…' : '保存'}
+                </button>
+              </div>
+            </div>
           )}
         </div>
       )}

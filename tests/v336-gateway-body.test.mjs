@@ -128,7 +128,7 @@ test('3.3.6 错误透出：超限说清、上游原因带上', async (t) => {
 test('3.3.6 钉：版本同步、网关上限独立', async () => {
   const root = new URL('..', import.meta.url);
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
-  assert.equal(pkg.version, '3.3.6');
+  assert.equal(pkg.version, '3.3.8');
   const runtime = await readFile(new URL('apps/server/magpie-runtime.mjs', root), 'utf8');
   assert.match(runtime, /MAX_GATEWAY_REQUEST_BYTES = 64 \* 1024 \* 1024/);
   assert.match(runtime, /gateway \? MAX_GATEWAY_REQUEST_BYTES : MAX_REQUEST_BYTES/);

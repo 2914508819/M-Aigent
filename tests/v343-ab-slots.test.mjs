@@ -51,23 +51,23 @@ test('健康确认核对运行版本，不只服务名', async () => {
   const probe = await host('ServiceProbe.kt');
   assert.match(probe, /fun health\(serviceUrl: String\): Health\?/);
   assert.match(probe, /json\.optString\("service"\) != "m-aigent"/);
-  assert.match(probe, /health\.version == expectedVersion/);
+  assert.match(probe, /health\.version != expectedVersion/);
   const pull = await host('SourcePull.kt');
   assert.match(pull, /fun expectedBootVersion\(context: Context\): String\?/);
-  assert.match(pull, /fun markBootSuccess\(context: Context, runningVersion: String\? = null\): Boolean/);
-  assert.match(pull, /runningVersion != expected/);
+  assert.match(pull, /fun markBootSuccess\(context: Context, health: ServiceProbe\.Health\?\): Boolean/);
+  assert.match(pull, /health\.version != expectedVersion/);
   // Both confirmation paths pass the running version.
-  assert.match(await host('HostService.kt'), /markBootSuccess\(this, health\?\.version\)/);
-  assert.match(await host('MainActivity.kt'), /markBootSuccess\(this, health\.version\)/);
+  assert.match(await host('HostService.kt'), /markBootSuccess\(this, health\)/);
+  assert.match(await host('MainActivity.kt'), /markBootSuccess\(this, health\)/);
   // Server health really reports its version.
   assert.match(await read('apps/server/app.mjs'), /service: 'm-aigent',\n\s+bootId,\n\s+rootDirectory: adapter\.rootDirectory,\n\s+version: APP_VERSION,/);
 });
 
-test('版本钉 3.4.3 / 343', async () => {
+test('版本钉 3.4.5 / 345', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.3');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 343/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.4\.3"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="343"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3\.4\.3"/);
+  assert.equal(pkg.version, '3.4.5');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 345/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.5"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="345"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.5"/);
 });

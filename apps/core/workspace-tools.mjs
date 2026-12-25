@@ -77,7 +77,31 @@ export const displayPath = (root, target) => path.relative(root, target) || '.';
  * resolveProjectDirectory(projectId) -> absolute directory (host-resolved
  * from the session; the model never supplies it).
  */
-export function workspaceToolDefinitions(resolveProjectDirectory) {
+
+/**
+ * 3.4.5: on Android there is no node executable (W^X); a plain
+ * `node ...` shell command is routed to the host's independent
+ * Node process (host.node.exec) instead of /system/bin/sh.
+ * Only a single simple command qualifies — shell metacharacters
+ * mean it is a real shell pipeline and stays with sh (where node
+ * honestly will not be found). Returns argv after `node`, or null.
+ */
+export function parseNodeCommand(command) {
+  if (typeof command !== 'string') return null;
+  const text = command.trim();
+  if (!/^node(\s|$)/.test(text)) return null;
+  if (/[|;&<>$`\n]/.test(text.replace(/'[^']*'|"[^"]*"/g, ''))) return null;
+  const argv = [];
+  const re = /'([^']*)'|"((?:\\.|[^"\\])*)"|(\S+)/g;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    argv.push(match[1] ?? (match[2] !== undefined ? match[2].replace(/\\(.)/g, '$1') : match[3]));
+  }
+  if (argv[0] !== 'node') return null;
+  return argv.slice(1);
+}
+
+export function workspaceToolDefinitions(resolveProjectDirectory, options = {}) {
   return [
     {
       id: 'file.read',
@@ -244,7 +268,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
       id: 'shell.exec',
       name: 'shell_exec',
       description:
-        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。生成的媒体文件在回复里用 ![说明](相对路径) 引用展示。',
+        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。Android 上 `node <脚本/--test/-e ...>` 走宿主独立 Node 进程（.js/.mjs/.cjs/.ts、node --test 均可），不影响当前服务。生成的媒体文件在回复里用 ![说明](相对路径) 引用展示。',
       sideEffects: 'execute',
       risk: 'execute',
       inputSchema: {
@@ -264,6 +288,13 @@ export function workspaceToolDefinitions(resolveProjectDirectory) {
       async execute(args, context) {
         const root = await projectRoot(resolveProjectDirectory, context);
         const timeoutMs = args.timeoutMs ?? SHELL_DEFAULT_TIMEOUT_MS;
+        // Android: `node ...` runs in the host's independent Node
+        // process (3.4.5), never in the service process.
+        const nodeArgv = options.nodeExec ? parseNodeCommand(args.command) : null;
+        if (nodeArgv) {
+          const result = await options.nodeExec(nodeArgv, root, timeoutMs, context);
+          return { command: args.command, cwd: root, projectRoot: root, ...result };
+        }
         const windows = process.platform === 'win32';
         const env = windows
           ? {

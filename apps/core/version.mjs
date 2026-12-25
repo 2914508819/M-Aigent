@@ -39,3 +39,26 @@ export const CLIENT_IDENTITY_HEADERS = {
   'X-Title': 'M-Aigent',
   'X-Client': 'M-Aigent',
 };
+
+/**
+ * Build identity (3.4.5): every slot install stamps a unique
+ * buildId into .maigent-build.json at the slot root (host writes
+ * it on promote / local update). Health echoes it so the host
+ * confirms version AND build — a same-version rebuild (the
+ * self-repair case) can no longer pass as the pending slot.
+ * Desktop/dev trees have no stamp: buildId is null there.
+ */
+function readBuildId() {
+  if (process.env.MAIGENT_BUILD_ID) return process.env.MAIGENT_BUILD_ID;
+  try {
+    const stamp = JSON.parse(
+      readFileSync(new URL('../../.maigent-build.json', import.meta.url), 'utf8'),
+    );
+    if (typeof stamp?.buildId === 'string' && stamp.buildId) return stamp.buildId;
+  } catch {
+    // No stamp (desktop/dev): null, health reports it as such.
+  }
+  return null;
+}
+
+export const BUILD_ID = readBuildId();

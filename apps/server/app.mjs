@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
 import { fields } from '../core/validation.mjs';
-import { APP_VERSION } from '../core/version.mjs';
+import { APP_VERSION, BUILD_ID } from '../core/version.mjs';
 import { ApprovalRegistry, runAgentLoop } from './agent-loop.mjs';
 import {
   applyRollingSummary,
@@ -468,6 +468,18 @@ export async function createApp(options = {}) {
     throw error;
   }
   const bootId = randomUUID();
+  // A/B slot boot-instance nonce (3.4.4): the Android host generates
+  // one per pending-slot flip, passes it via MAIGENT_BOOT_NONCE when
+  // starting the new slot, and only confirms the slot when /api/health
+  // echoes it back. Version alone cannot tell a same-version rebuild
+  // (self-repair without a version bump) from a still-running old
+  // process. M-Aigent's own identifier; absent on desktop/normal
+  // starts, where health reports null.
+  const bootNonce =
+    typeof process.env.MAIGENT_BOOT_NONCE === 'string' &&
+    /^[A-Za-z0-9-]{8,128}$/.test(process.env.MAIGENT_BOOT_NONCE)
+      ? process.env.MAIGENT_BOOT_NONCE
+      : null;
   let appRef = null;
   // Self-restart is only enabled when the process was started as the real
   // server (server.mjs main / launcher). Embedded/test instances must never
@@ -2012,6 +2024,8 @@ export async function createApp(options = {}) {
             bootId,
             rootDirectory: adapter.rootDirectory,
             version: APP_VERSION,
+            buildId: BUILD_ID,
+            bootNonce,
           });
         } else if (pathname === '/api/about') {
           allowMethod(request, response, ['GET']);

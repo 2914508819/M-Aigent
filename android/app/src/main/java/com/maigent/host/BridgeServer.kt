@@ -13,6 +13,8 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
+import java.io.File
+import java.util.UUID
 
 /**
  * Own-bridge host channel server: loopback-only HTTP on 127.0.0.1:3190.
@@ -30,6 +32,8 @@ class BridgeServer(private val context: Context) {
     @Volatile private var running = false
     private var socket: ServerSocket? = null
     private val pool = Executors.newCachedThreadPool()
+    private val nodeExecLock = Any()
+    @Volatile private var nodeExecBusy = false
 
     val implemented = Capabilities.implemented
     val pendingAuthorization = Capabilities.pendingAuthorization
@@ -220,6 +224,10 @@ class BridgeServer(private val context: Context) {
             "host.clipboard.write" -> clipboardWrite(args)
             "host.app.launch" -> appLaunch(args)
             "host.root.exec" -> rootExec(args)
+            "host.node.exec" -> nodeExec(args)
+            "host.local_update.inspect" -> localUpdateInspect(args)
+            "host.local_update.install" -> localUpdateInstall(args)
+            "host.local_update.status" -> ok("本地更新状态", LocalUpdate.status(context))
             in Capabilities.vscreen -> VScreenEngine.invoke(context, capability, args)
             in Capabilities.browser -> BrowserEngine.invoke(context, capability, args)
             in Capabilities.accessibility -> ui(capability, args)
@@ -229,6 +237,120 @@ class BridgeServer(private val context: Context) {
             )
             else -> fail("CAPABILITY_NOT_FOUND", "宿主未声明能力 $capability。")
         }
+    }
+
+
+    /**
+     * host.node.exec (3.4.5): one `node ...` command in the
+     * independent :nodeexec process. Serialized — Node starts once
+     * per process and parallel test runs would fight over ports /
+     * files; a second caller gets an honest busy error.
+     */
+    private fun nodeExec(args: JSONObject): JSONObject {
+        val argv = args.optJSONArray("argv") ?: return fail("INVALID_ARGUMENT", "node.exec 需要 argv 数组。")
+        if (argv.length() > 64) return fail("INVALID_ARGUMENT", "argv 太长。")
+        val cwdRaw = args.optString("cwd")
+        val cwd = try {
+            File(cwdRaw).canonicalFile
+        } catch (_: Exception) {
+            return fail("INVALID_ARGUMENT", "cwd 无效。")
+        }
+        val base = context.filesDir.canonicalFile
+        if (cwd.path != base.path && !cwd.path.startsWith(base.path + File.separator)) {
+            return fail("PATH_OUTSIDE_PROJECT", "cwd 必须在 App 数据目录内。")
+        }
+        if (!Components.runtimeReady(context)) {
+            return fail("RUNTIME_MISSING", "Node 运行时未下载，先在宿主首页下载运行组件。")
+        }
+        val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 300_000)
+        synchronized(nodeExecLock) {
+            if (nodeExecBusy) return fail("NODE_EXEC_BUSY", "已有独立 Node 任务在跑，等它结束再试。")
+            nodeExecBusy = true
+        }
+        val jobId = UUID.randomUUID().toString().take(12)
+        val dir = NodeExecService.jobDir(context, jobId)
+        try {
+            dir.mkdirs()
+            val intent = android.content.Intent(context, NodeExecService::class.java)
+                .putExtra(NodeExecService.EXTRA_ARGV, argv.toString())
+                .putExtra(NodeExecService.EXTRA_CWD, cwd.absolutePath)
+                .putExtra(NodeExecService.EXTRA_JOB, jobId)
+            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+            else context.startService(intent)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var timedOut = false
+            var exitCode: Int? = null
+            while (true) {
+                val result = File(dir, "result.json")
+                if (result.isFile) {
+                    exitCode = try {
+                        JSONObject(result.readText()).optInt("exitCode", 1)
+                    } catch (_: Exception) { 1 }
+                    break
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    timedOut = true
+                    context.stopService(
+                        android.content.Intent(context, NodeExecService::class.java),
+                    )
+                    Thread.sleep(500)
+                    break
+                }
+                Thread.sleep(200)
+            }
+            fun tail(name: String): Pair<String, Boolean> {
+                val file = File(dir, name)
+                if (!file.isFile) return "" to false
+                val bytes = file.readBytes()
+                val capped = bytes.size > 64 * 1024
+                val slice = if (capped) bytes.copyOfRange(bytes.size - 64 * 1024, bytes.size) else bytes
+                return String(slice, Charsets.UTF_8) to capped
+            }
+            val (stdout, outTrunc) = tail("stdout.txt")
+            val (stderr, errTrunc) = tail("stderr.txt")
+            val value = JSONObject()
+                .put("exitCode", exitCode ?: JSONObject.NULL)
+                .put("signal", if (timedOut) "SIGTERM" else JSONObject.NULL)
+                .put("stdout", stdout)
+                .put("stderr", stderr)
+                .put("truncated", outTrunc || errTrunc)
+                .put("timedOut", timedOut)
+                .put("nodeVersion", "26")
+            return ok(
+                if (timedOut) "Node 命令超时已终止" else "Node 命令退出码 $exitCode",
+                value,
+            )
+        } catch (error: Exception) {
+            return fail("NODE_EXEC_FAILED", "独立 Node 执行失败：${error.message}")
+        } finally {
+            synchronized(nodeExecLock) { nodeExecBusy = false }
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun localUpdateInspect(args: JSONObject): JSONObject = try {
+        ok("更新包检查完成", LocalUpdate.inspect(context, args.optString("path")))
+    } catch (error: Exception) {
+        fail("LOCAL_UPDATE_INSPECT_FAILED", error.message ?: "检查失败")
+    }
+
+    private fun localUpdateInstall(args: JSONObject): JSONObject = try {
+        val meta = JSONObject()
+            .put("conversationId", args.optString("conversationId"))
+            .put("projectId", args.optString("projectId"))
+            .put("taskNote", args.optString("taskNote"))
+        ok(
+            "本地更新已装入备用槽，服务重启确认中",
+            LocalUpdate.install(
+                context,
+                args.optString("path"),
+                args.optString("sha256"),
+                restart = true,
+                meta = meta,
+            ),
+        )
+    } catch (error: Exception) {
+        fail("LOCAL_UPDATE_INSTALL_FAILED", error.message ?: "安装失败")
     }
 
     /** host.root.exec (3.1.5): resident su shell, revived on use. */

@@ -6,6 +6,7 @@ import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 
@@ -99,6 +100,29 @@ object SourcePull {
     fun slotVersion(context: Context, slot: String): String? =
         versionOf(slotDir(context, slot)).ifBlank { null }
 
+    // ---------- build identity (3.4.5) ----------
+    // Every promote stamps a unique buildId into the slot root;
+    // health must echo version AND buildId to confirm, so a
+    // same-version rebuild cannot pass as the pending slot.
+    fun slotBuildId(context: Context, slot: String): String? = try {
+        JSONObject(File(slotDir(context, slot), ".maigent-build.json").readText())
+            .optString("buildId").ifBlank { null }
+    } catch (_: Exception) { null }
+
+    fun stampBuildId(dir: File): String {
+        val buildId = "b" + System.currentTimeMillis().toString(36) + "-" +
+            UUID.randomUUID().toString().take(8)
+        try {
+            File(dir, ".maigent-build.json").writeText(
+                JSONObject().put("buildId", buildId)
+                    .put("version", versionOf(dir))
+                    .put("stampedAt", System.currentTimeMillis()).toString(),
+            )
+        } catch (_: Exception) {
+        }
+        return buildId
+    }
+
     fun slotReady(context: Context, slot: String): Boolean {
         val dir = slotDir(context, slot)
         return File(dir, "apps/server/server.mjs").isFile &&
@@ -134,6 +158,16 @@ object SourcePull {
      * deadline clock. Called from every Node start path; only the
      * first call after a flip stamps, retries keep the original
      * stamp so the 120s deadline still fires.
+     *
+     * Also records the bootId of whatever process is answering
+     * health right now, before the new slot's Node is launched
+     * (3.4.4): that process cannot be the new slot's, so its
+     * bootId is excluded from confirmation. This covers pending
+     * slots whose code predates the boot nonce (manual switch /
+     * snapshot rollback to an old slot), where version alone
+     * cannot tell a same-version old process apart. Callers run
+     * on IO/scheduler threads; a failed probe just records
+     * nothing and the nonce check still guards >= 3.4.4 slots.
      */
     @Synchronized
     fun markPendingBootStarted(context: Context) {
@@ -142,12 +176,91 @@ object SourcePull {
         if (state.optBoolean("pendingStarted", false)) return
         state.put("pendingStarted", true)
         state.put("pendingSince", System.currentTimeMillis())
+        // Pending state written by a pre-3.4.4 host has no nonce;
+        // mint one now so the first start under this host carries it.
+        if (state.optString("pendingNonce").isBlank()) {
+            state.put("pendingNonce", UUID.randomUUID().toString())
+        }
+        val staleBootId = ServiceProbe.health(Prefs.serviceUrl(context))?.bootId
+        if (!staleBootId.isNullOrBlank()) state.put("staleBootId", staleBootId)
         writeSlotState(context, state)
     }
 
     /** Version the running service must report to confirm the pending slot. */
     fun expectedBootVersion(context: Context): String? =
         if (pendingBoot(context)) slotVersion(context, activeSlot(context)) else null
+
+    /** True when [version] is >= 3.4.4, i.e. its server echoes the boot nonce. */
+    private fun supportsBootNonce(version: String?): Boolean {
+        val parts = version?.split('.')?.map { it.toIntOrNull() ?: return false }
+            ?: return false
+        val want = listOf(3, 4, 4)
+        for (i in want.indices) {
+            val part = parts.getOrElse(i) { 0 }
+            if (part != want[i]) return part > want[i]
+        }
+        return true
+    }
+
+    /**
+     * Boot-instance nonce the pending slot's process must echo in
+     * /api/health to confirm (3.4.4), or null when no nonce check
+     * applies: no slot pending, or the pending slot's code predates
+     * the nonce (manual switch / rollback to a < 3.4.4 slot — those
+     * confirm by version + stale-bootId exclusion instead, so
+     * rescue to an old slot keeps working). A nonce-capable slot
+     * with no nonce minted yet (pending state from a pre-3.4.4
+     * host, not yet started under this one) returns "" — a value
+     * no process can echo — so an old process cannot confirm the
+     * slot in the window before its first start mints one.
+     */
+    fun expectedBootNonce(context: Context): String? {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return null
+        if (!supportsBootNonce(slotVersion(context, state.optString("active", "a")))) {
+            return null
+        }
+        return state.optString("pendingNonce")
+    }
+
+    /**
+     * Nonce NodeService hands the next Node start via
+     * MAIGENT_BOOT_NONCE: the pending slot's nonce, or null on a
+     * normal start (the server then reports bootNonce null).
+     */
+    fun pendingBootNonce(context: Context): String? {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return null
+        return state.optString("pendingNonce").ifBlank { null }
+    }
+
+    /**
+     * Whether [health] proves the pending slot's own process is
+     * the one answering: version must match the slot (3.4.3), the
+     * boot nonce must match this flip's nonce when the slot
+     * supports it (3.4.4 — a same-version old process carries a
+     * different or no nonce), and the answering bootId must not
+     * be the process that was already answering before the new
+     * slot's first start. True when no slot is pending.
+     */
+    fun confirmMatches(context: Context, health: ServiceProbe.Health): Boolean {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return true
+        val expectedVersion = slotVersion(context, state.optString("active", "a"))
+        if (expectedVersion != null && health.version != expectedVersion) return false
+        val expectedNonce = expectedBootNonce(context)
+        if (expectedNonce != null && health.bootNonce != expectedNonce) return false
+        // buildId (3.4.5): when the pending slot carries a stamp,
+        // the answering process must echo it. Slots stamped by a
+        // pre-3.4.5 promote have no stamp; nonce+version guard
+        // those. A >=3.4.5 slot always has a stamp (promote writes
+        // it), so same-version rebuilds are told apart.
+        val expectedBuildId = slotBuildId(context, state.optString("active", "a"))
+        if (expectedBuildId != null && health.buildId != expectedBuildId) return false
+        val staleBootId = state.optString("staleBootId")
+        if (staleBootId.isNotBlank() && health.bootId == staleBootId) return false
+        return true
+    }
 
     /**
      * Guard for writes into the inactive slot (update promote,
@@ -181,6 +294,11 @@ object SourcePull {
         // Deadline clock starts at first actual start, not at flip.
         state.put("pendingStarted", false)
         state.put("pendingSince", 0L)
+        // Fresh boot-instance nonce per flip (3.4.4): only a process
+        // started for this pending slot carries it, so a still-running
+        // old process — even a same-version rebuild — cannot confirm.
+        state.put("pendingNonce", if (pending) UUID.randomUUID().toString() else "")
+        state.put("staleBootId", "")
         writeSlotState(context, state)
         BootLog.append(
             context,
@@ -191,26 +309,31 @@ object SourcePull {
 
     /**
      * Health check passed: active slot becomes the last good one.
-     * When [runningVersion] is given it must match the pending
-     * slot's own version (3.4.3): a still-running old process
-     * answering /api/health must not confirm the new slot.
+     * [health] must prove the pending slot's own process is
+     * answering (see [confirmMatches]): version match (3.4.3),
+     * boot-nonce match (3.4.4), and not the pre-start process.
+     * A still-running old process answering /api/health — even at
+     * the same version — must not confirm the new slot.
      * Returns true when the slot was confirmed.
      */
     @Synchronized
-    fun markBootSuccess(context: Context, runningVersion: String? = null): Boolean {
+    fun markBootSuccess(context: Context, health: ServiceProbe.Health?): Boolean {
         val state = readSlotState(context)
         if (!state.optBoolean("pendingBoot", false)) return false
-        val expected = slotVersion(context, state.optString("active", "a"))
-        if (runningVersion != null && expected != null && runningVersion != expected) {
+        if (health == null || !confirmMatches(context, health)) {
             BootLog.append(
                 context,
-                "健康检查版本 $runningVersion 与待确认槽位版本 $expected 不一致，不确认（可能还是旧进程）。",
+                "健康检查与待确认槽位不一致（运行版本 ${health?.version}，槽位版本 " +
+                    "${slotVersion(context, state.optString("active", "a"))}，启动标识未对上），" +
+                    "不确认（可能还是旧进程）。",
             )
             return false
         }
         state.put("pendingBoot", false)
         state.put("pendingStarted", false)
         state.put("pendingSince", 0L)
+        state.put("pendingNonce", "")
+        state.put("staleBootId", "")
         state.put("lastGood", state.optString("active", "a"))
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
@@ -233,6 +356,8 @@ object SourcePull {
         state.put("pendingBoot", false)
         state.put("pendingStarted", false)
         state.put("pendingSince", 0L)
+        state.put("pendingNonce", "")
+        state.put("staleBootId", "")
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
         BootLog.append(
@@ -266,6 +391,7 @@ object SourcePull {
         val active = activeSlot(context)
         fun line(slot: String) =
             "槽位 ${slot.uppercase()}：${slotVersion(context, slot) ?: "空"}" +
+                (slotBuildId(context, slot)?.let { " · $it" } ?: "") +
                 if (slot == active) "（当前启动${if (pendingBoot(context)) "，待确认" else ""}）" else ""
         return line("a") + "\n" + line("b")
     }
@@ -457,7 +583,29 @@ object SourcePull {
         return staging
     }
 
-    private fun findSourceRoot(dir: File): File? {
+    /**
+     * Stage a local update archive (3.4.5) into source/next with
+     * the same unpack + root normalization as a pulled archive.
+     * Zip-slip safe via unpackArchive/safeOut. Returns staging.
+     */
+    fun stageLocalArchive(context: Context, archive: File): File {
+        val staging = nextDir(context)
+        staging.deleteRecursively()
+        staging.mkdirs()
+        unpackArchive(archive, staging)
+        val root = findSourceRoot(staging)
+            ?: error("归档里找不到 package.json + apps/server/server.mjs，不是 M-Aigent 源码包")
+        if (root != staging) {
+            val flattened = File(sourceRoot(context), "next-flat")
+            flattened.deleteRecursively()
+            check(root.renameTo(flattened)) { "无法整理解包目录" }
+            staging.deleteRecursively()
+            check(flattened.renameTo(staging)) { "无法整理解包目录" }
+        }
+        return staging
+    }
+
+    fun findSourceRoot(dir: File): File? {
         fun isRoot(candidate: File) =
             File(candidate, "package.json").isFile &&
                 File(candidate, "apps/server/server.mjs").isFile
@@ -493,7 +641,7 @@ object SourcePull {
         val createdAt: Long, val dir: File,
     )
 
-    private fun versionOf(dir: File): String = try {
+    fun versionOf(dir: File): String = try {
         JSONObject(File(dir, "package.json").readText()).optString("version")
     } catch (_: Exception) { "" }
 
@@ -567,6 +715,7 @@ object SourcePull {
         dir.mkdirs()
         copyTree(snapshot.dir, dir)
         File(dir, ".maigent-snapshot.json").delete()
+        stampBuildId(dir)
         setActiveSlot(context, target)
         BootLog.append(context, "已回滚到快照 ${snapshot.label}（${snapshot.version}），写入槽位 ${target.uppercase()}。")
     }
@@ -620,7 +769,9 @@ object SourcePull {
         val dir = slotDir(context, target)
         dir.deleteRecursively()
         check(staging.renameTo(dir)) { "无法写入槽位 ${target.uppercase()}" }
+        val buildId = stampBuildId(dir)
         setActiveSlot(context, target)
+        BootLog.append(context, "构建标识 buildId=$buildId。")
         BootLog.append(
             context,
             "新版本 ${pulledVersion(context) ?: ""} 已写入槽位 ${target.uppercase()}，旧槽位保留可退回。",
@@ -629,7 +780,7 @@ object SourcePull {
 
     // ---------- archive unpacking (zip + tar.gz, zip-slip safe) ----------
 
-    private fun unpackArchive(archive: File, target: File) {
+    fun unpackArchive(archive: File, target: File) {
         val magic = archive.inputStream().use { input ->
             val head = ByteArray(4)
             val read = input.read(head)

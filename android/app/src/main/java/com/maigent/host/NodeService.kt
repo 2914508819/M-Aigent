@@ -126,6 +126,18 @@ class NodeService : Service() {
             // this the server treats bridge tools (host_*/browser_*) as
             // unconfigured and never hands them to the model.
             env("MAIGENT_BRIDGE_URL", "http://127.0.0.1:3190")
+            // Pending-slot boot-instance nonce (3.4.4): the server
+            // echoes it in /api/health and the host only confirms
+            // the new slot when it matches this flip's nonce, so a
+            // same-version old process cannot confirm it. Empty on
+            // a normal start (health then reports bootNonce null).
+            env("MAIGENT_BOOT_NONCE", SourcePull.pendingBootNonce(this) ?: "")
+            // Build identity (3.4.5): health echoes it; host
+            // confirms version + buildId for the pending slot.
+            env(
+                "MAIGENT_BUILD_ID",
+                SourcePull.slotBuildId(this, SourcePull.activeSlot(this)) ?: "",
+            )
 
             BootLog.append(
                 this,

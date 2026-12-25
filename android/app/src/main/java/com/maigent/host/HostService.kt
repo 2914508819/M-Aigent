@@ -89,11 +89,11 @@ class HostService : Service() {
     private fun probe() {
         val desired = Prefs.serviceDesired(this)
         // Pending slot confirmation must see the new slot's own
-        // version answering, not a still-running old process.
-        val expectedVersion = SourcePull.expectedBootVersion(this)
+        // process answering — version + boot nonce + not the
+        // pre-start process (3.4.4) — not a still-running old one,
+        // even at the same version.
         val health = if (desired) ServiceProbe.health(Prefs.serviceUrl(this)) else null
-        val healthy = health != null &&
-            (expectedVersion == null || health.version == expectedVersion)
+        val healthy = health != null && SourcePull.confirmMatches(this, health)
         if (!desired) {
             // Manual stop disarms: a later app-open / sticky restart
             // must not bring the service back on its own.
@@ -106,8 +106,8 @@ class HostService : Service() {
             unhealthyStreak = 0
         } else if (healthy) {
             unhealthyStreak = 0
-            // A/B slot proved itself (version already matched above).
-            SourcePull.markBootSuccess(this, health?.version)
+            // A/B slot proved itself (confirmMatches already passed).
+            SourcePull.markBootSuccess(this, health)
         } else {
             unhealthyStreak += 1
             // Give a fresh Node process time to unpack/boot before judging;

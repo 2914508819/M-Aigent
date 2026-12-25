@@ -129,9 +129,9 @@ test('3.2.5: 岛展开不跳 App、BigPicture 不降级、强制态粘性、dump
   assert.match(main, /cloudStale/);
   assert.match(main, /云端缓存延迟/);
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.3');
+  assert.equal(pkg.version, '3.4.5');
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3.4.3"/);
+  assert.match(comps, /APP_VERSION = "3.4.5"/);
 });
 
 test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐源头', async () => {

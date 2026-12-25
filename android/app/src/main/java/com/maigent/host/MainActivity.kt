@@ -491,6 +491,13 @@ class MainActivity : Activity() {
             ghostButton("开发分支") { showBranchDialog() },
             buttonParams(12),
         )
+        // Local update package (3.4.5): pick .tar.gz/.tgz/.zip,
+        // inspect dialog (version/diff/sha256), confirm to install
+        // into the inactive slot; manual start afterwards.
+        rescueCard.addView(
+            ghostButton("本地更新包") { pickLocalUpdate() },
+            buttonParams(12),
+        )
         page.addView(rescueCard, cardParams())
 
         // 启动日志卡片：黑底等宽、实时滚动、时间戳行
@@ -985,18 +992,19 @@ class MainActivity : Activity() {
     /** Poll until healthy or ~90s; updates `healthy`. IO thread only. */
     private fun waitHealthy() {
         val url = Prefs.serviceUrl(this)
-        // Confirming a pending slot requires its own version
-        // answering, not a still-running old process (3.4.3).
+        // Confirming a pending slot requires its own process
+        // answering — version + boot nonce + not the pre-start
+        // process (3.4.4) — not a still-running old one, even at
+        // the same version.
         fun probe(): ServiceProbe.Health? {
             val health = ServiceProbe.health(url) ?: return null
-            val expected = SourcePull.expectedBootVersion(this)
-            return if (expected == null || health.version == expected) health else null
+            return if (SourcePull.confirmMatches(this, health)) health else null
         }
         for (attempt in 0 until 90) {
             val health = probe()
             if (health != null) {
                 healthy = true
-                SourcePull.markBootSuccess(this, health.version)
+                SourcePull.markBootSuccess(this, health)
                 runOnUiThread { refreshHome() }
                 return
             }
@@ -1006,7 +1014,7 @@ class MainActivity : Activity() {
         val finalHealth = probe()
         healthy = finalHealth != null
         if (healthy) {
-            SourcePull.markBootSuccess(this, finalHealth?.version)
+            SourcePull.markBootSuccess(this, finalHealth)
             return
         }
         // A/B: new slot failed first boot -> flip back, boot old.
@@ -1162,6 +1170,77 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+
+    private fun pickLocalUpdate() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .setType("*/*")
+            .addCategory(Intent.CATEGORY_OPENABLE)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, 45)
+        } catch (_: Exception) {
+            toast("打不开文件选择")
+        }
+    }
+
+    private fun inspectLocalUpdate(uri: android.net.Uri) {
+        io.execute {
+            try {
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "update.tar.gz"
+                val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val dir = java.io.File(filesDir, "local-update").apply { mkdirs() }
+                val file = java.io.File(dir, safeName)
+                contentResolver.openInputStream(uri)?.use { input ->
+                    file.outputStream().use { input.copyTo(it) }
+                } ?: error("读不到所选文件")
+                val info = LocalUpdate.inspect(this, file.absolutePath)
+                runOnUiThread {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("本地更新包")
+                        .setMessage(
+                            "当前 ${info.optString("currentVersion")} → 目标 ${info.optString("targetVersion")}\n" +
+                                "SHA-256 ${info.optString("sha256").take(16)}…\n" +
+                                info.optString("diffSummary"),
+                        )
+                        .setPositiveButton("安装到备用槽") { _, _ ->
+                            installLocalUpdate(file.absolutePath, info.optString("sha256"))
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            } catch (error: Exception) {
+                runOnUiThread { toast("更新包检查失败：${error.message}") }
+            }
+        }
+    }
+
+    private fun installLocalUpdate(path: String, sha256: String) {
+        if (pulling || downloading) return
+        pulling = true
+        beginLoading("正在安装本地更新包")
+        refreshHome()
+        io.execute {
+            try {
+                LocalUpdate.install(this, path, sha256, restart = false)
+                Prefs.setServiceDesired(this, false)
+                healthy = false
+                endLoading()
+                runOnUiThread {
+                    pulling = false
+                    refreshHome()
+                    toast("本地更新已装入备用槽，点「启动 M-Aigent」确认")
+                }
+            } catch (error: Exception) {
+                endLoading()
+                runOnUiThread {
+                    pulling = false
+                    refreshHome()
+                    toast("本地更新失败：${error.message}")
+                }
+            }
+        }
     }
 
     private fun pullAndBuild() {
@@ -2468,6 +2547,10 @@ class MainActivity : Activity() {
                         runOnUiThread { toast(if (ok) "日志已保存" else "日志保存失败") }
                     }
                 }
+            }
+            45 -> {
+                val uri = if (resultCode == RESULT_OK) data?.data else null
+                if (uri != null) inspectLocalUpdate(uri)
             }
             43 -> toast(
                 if (resultCode == RESULT_OK) "录屏已授权（本次）" else "录屏未授权",

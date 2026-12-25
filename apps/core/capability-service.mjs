@@ -13,6 +13,7 @@ import { SkillRegistry } from './skills.mjs';
 import { createSkillImporter } from './skill-import.mjs';
 import { McpConnections } from './mcp-client.mjs';
 import { workspaceToolDefinitions } from './workspace-tools.mjs';
+import { localUpdateToolDefinitions } from './local-update-tools.mjs';
 import { computeToolDefinitions } from './compute-tools.mjs';
 import { PersonaMemoryStore, memoryToolDefinitions } from './persona-memory.mjs';
 import { ToolSettingsStore, publicToolSettings } from './tool-settings.mjs';
@@ -268,7 +269,34 @@ export async function createCapabilityService(options) {
         outputSchema: { type: 'object' },
         execute: (args) => skillImporter.importSkill(args),
       });
-    for (const definition of workspaceToolDefinitions(resolveProjectDirectory))
+    for (const definition of workspaceToolDefinitions(resolveProjectDirectory, {
+      // Android only: shell_exec `node ...` -> host independent
+      // Node process (3.4.5). Desktop keeps the real shell/node.
+      nodeExec:
+        process.env.MAIGENT_EMBEDDED_ANDROID === '1'
+          ? async (argv, cwd, timeoutMs, context) => {
+              const envelope = await ownBridgeClient.invoke(
+                'host.node.exec',
+                { argv, cwd, timeoutMs },
+                { signal: context.signal, operationId: context.callId },
+              );
+              if (!envelope?.ok)
+                throw new AppError(
+                  502,
+                  envelope?.code ?? 'NODE_EXEC_FAILED',
+                  envelope?.output ?? '独立 Node 进程执行失败。',
+                  { knownFailure: true },
+                );
+              return envelope.value;
+            }
+          : null,
+    }))
+      runtime.registerBuiltin(definition);
+    for (const definition of localUpdateToolDefinitions({
+      client: ownBridgeClient,
+      dataDirectory,
+      resolveProjectDirectory,
+    }))
       runtime.registerBuiltin(definition);
     // Compute tools (http/json/script/sqlite): registered capabilities
     // instead of bundled native binaries — Android SELinux W^X forbids

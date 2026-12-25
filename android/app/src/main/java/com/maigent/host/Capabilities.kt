@@ -53,6 +53,10 @@ object Capabilities {
         Spec("host.browser.push", "推送网页", "把网页卡片推送到对话，用户点卡片默认内建浏览器打开", false),
         Spec("host.browser.external", "外部浏览器", "内建浏览器菜单里用系统浏览器打开网页", false),
         Spec("host.browser.preview", "网页实时预览", "对话网页卡片实时显示内建浏览器当前画面", false),
+        Spec("host.node.exec", "独立 Node 执行", "宿主独立进程跑 node 命令（测试/构建/脚本），不影响服务", false),
+        Spec("host.local_update.inspect", "检查本地更新包", "查更新包版本/差异/SHA-256，不安装", false),
+        Spec("host.local_update.install", "安装本地更新包", "本地包装入备用槽并重启确认，失败自动退回（需用户确认）", false),
+        Spec("host.local_update.status", "本地更新状态", "查槽位版本/buildId 与上次更新结果", false),
         Spec("host.ask", "询问用户", "弹窗向用户提问（需授权）", true),
         Spec("host.location", "定位", "读取当前位置（需定位授权）", true),
     )

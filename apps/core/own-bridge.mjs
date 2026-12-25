@@ -283,6 +283,45 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 15_000,
   },
   {
+    // Independent Node process (3.4.5): host runs argv with the
+    // embedded Node 26 in its own :nodeexec process. No model tool
+    // spec — shell_exec `node ...` routes here; approval is
+    // shell_exec's own execute approval.
+    capability: 'host.node.exec',
+    tool: 'host_node_exec',
+    risk: 'execute',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 330_000,
+  },
+  {
+    capability: 'host.local_update.inspect',
+    tool: 'host_local_update_inspect',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 120_000,
+  },
+  {
+    // Install flips the A/B slot and restarts the service; the
+    // model-facing local_update_install tool carries the approval
+    // card (user confirmation), this is its bridge leg.
+    capability: 'host.local_update.install',
+    tool: 'host_local_update_install',
+    risk: 'execute',
+    sideEffects: 'unknown',
+    requiresApproval: true,
+    timeoutMs: 1_260_000,
+  },
+  {
+    capability: 'host.local_update.status',
+    tool: 'host_local_update_status',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 15_000,
+  },
+  {
     capability: 'host.ask',
     tool: 'host_ask',
     risk: 'read',

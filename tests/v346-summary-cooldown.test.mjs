@@ -69,13 +69,13 @@ test('摘要走流式路径且失败熔断（源码钉）', async () => {
   assert.match(app, /summaryFailure/);
 });
 
-test('版本钉 3.4.9 / 349', async () => {
+test('版本钉 3.5.2 / 352', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '3.4.9');
+  assert.equal(pkg.version, '3.5.2');
   const gradle = await readFile(
     new URL('../android/app/build.gradle.kts', import.meta.url),
     'utf8',
   );
-  assert.match(gradle, /versionCode = 349/);
-  assert.match(gradle, /versionName = "3.4.9"/);
+  assert.match(gradle, /versionCode = 352/);
+  assert.match(gradle, /versionName = "3.5.2"/);
 });

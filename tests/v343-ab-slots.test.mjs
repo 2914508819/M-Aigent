@@ -65,11 +65,11 @@ test('健康确认核对运行版本，不只服务名', async () => {
   assert.match(await read('apps/server/app.mjs'), /service: 'm-aigent',\n\s+bootId,\n\s+rootDirectory: adapter\.rootDirectory,\n\s+version: APP_VERSION,/);
 });
 
-test('版本钉 3.4.9 / 349', async () => {
+test('版本钉 3.5.2 / 352', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.9');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 349/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.9"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="349"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.9"/);
+  assert.equal(pkg.version, '3.5.2');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 352/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.5.2"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="352"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.5.2"/);
 });

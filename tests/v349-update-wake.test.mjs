@@ -16,7 +16,7 @@ import {
 const read = (p) => readFile(new URL(`../${p}`, import.meta.url), 'utf8');
 
 test('claimUpdateWake: installing record claimed exactly once', async () => {
-  const data = await mkdtemp(path.join(tmpdir(), 'mai349-'));
+  const data = await mkdtemp(path.join(tmpdir(), 'mai352-'));
   await writeFile(
     updateStateFile(data),
     JSON.stringify({
@@ -35,7 +35,7 @@ test('claimUpdateWake: installing record claimed exactly once', async () => {
 });
 
 test('claimUpdateWake: stale / failed / absent records never wake', async () => {
-  const data = await mkdtemp(path.join(tmpdir(), 'mai349-'));
+  const data = await mkdtemp(path.join(tmpdir(), 'mai352-'));
   assert.equal(await claimUpdateWake(data), null);
   await writeFile(
     updateStateFile(data),
@@ -59,8 +59,8 @@ test('claimUpdateWake: stale / failed / absent records never wake', async () => 
 });
 
 test('install failure before restart leaves failed, not installing', async () => {
-  const data = await mkdtemp(path.join(tmpdir(), 'mai349-'));
-  const project = await mkdtemp(path.join(tmpdir(), 'mai349-proj-'));
+  const data = await mkdtemp(path.join(tmpdir(), 'mai352-'));
+  const project = await mkdtemp(path.join(tmpdir(), 'mai352-proj-'));
   await writeFile(path.join(project, 'update.tar.gz'), 'fake');
   const tools = localUpdateToolDefinitions({
     client: {
@@ -94,7 +94,7 @@ test('boot wake + version timestamp wired', async () => {
 });
 
 test('retry version shows its own createdAt + stats, not first version', async (t) => {
-  const temporary = await mkdtemp(path.join(tmpdir(), 'mai349-store-'));
+  const temporary = await mkdtemp(path.join(tmpdir(), 'mai352-store-'));
   const rootDirectory = path.join(temporary, 'root');
   await mkdir(rootDirectory);
   const store = new ChatStore({
@@ -133,13 +133,13 @@ test('retry version shows its own createdAt + stats, not first version', async (
   assert.equal(old.stats.durationMs, 316_000);
 });
 
-test('版本钉 3.4.9 / 349', async () => {
+test('版本钉 3.5.2 / 352', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.9');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 349/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="349"/);
+  assert.equal(pkg.version, '3.5.2');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 352/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="352"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.4\.9"/,
+    /APP_VERSION = "3\.5\.2"/,
   );
 });

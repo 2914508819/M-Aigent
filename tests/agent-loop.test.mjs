@@ -801,9 +801,11 @@ test('工具被上游拒绝（502 forbidden）自动回退纯聊天一次并小�
   assert.equal(assistant.text, '纯聊天回复');
   assert.equal(assistant.status, 'completed');
   assert.equal(assistant.note, '该模型不支持工具，已回退纯聊天');
-  assert.equal(f.requests.length, 2, 'exactly one fallback retry');
+  // 3.5.2: tools attempt + alt-channel tools retry + plain fallback.
+  assert.equal(f.requests.length, 3, 'tools + alt-channel retry + plain fallback');
   assert.ok(f.requests[0].tools?.length, 'first request carried tools');
-  assert.equal(f.requests[1].tools, undefined, 'fallback request has no tools');
+  assert.ok(f.requests[1].tools?.length, 'alt-channel retry still carried tools');
+  assert.equal(f.requests[2].tools, undefined, 'fallback request has no tools');
 });
 
 test('工具回退也失败才报错，且只回退一次不无限重试', async (t) => {
@@ -811,7 +813,7 @@ test('工具回退也失败才报错，且只回退一次不无限重试', async
     handler: () => ({ __status: 502, __body: { error: { message: 'Upstream access forbidden' } } }),
   });
   const events = await f.sendStream({ id: 'msg-t2', text: '看看', toolsEnabled: true });
-  assert.equal(f.requests.length, 2, 'tools attempt + one plain fallback, no loop');
+  assert.equal(f.requests.length, 3, 'tools + alt-channel retry + plain fallback, no loop');
   const error = events.find((entry) => entry.event === 'error')?.data;
   assert.ok(error, JSON.stringify(events));
   assert.equal(error.conversation.messages.at(-1).status, 'failed');
@@ -848,11 +850,11 @@ test('chat 协议发送与重新生成都回退：带 tools 502、无 tools 成�
   assert.equal(done.toolsFallback, true);
   assert.equal(done.conversation.messages.at(-1).text, '纯聊天回复');
   assert.equal(done.conversation.messages.at(-1).note, '该模型不支持工具，已回退纯聊天');
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
   // Slim tools schema: no additionalProperties/strict extras for relays.
   const schemaText = JSON.stringify(f.requests[0].tools);
   assert.doesNotMatch(schemaText, /additionalProperties|"\$schema"|"strict"/);
-  assert.equal(f.requests[1].tools, undefined);
+  assert.equal(f.requests[2].tools, undefined);
 
   // Regenerate path falls back too, as a new version of the same row.
   const assistant = done.conversation.messages.at(-1);
@@ -866,8 +868,8 @@ test('chat 协议发送与重新生成都回退：带 tools 502、无 tools 成�
   assert.ok(regen, 'regenerate fallback succeeds');
   assert.equal(regen.toolsFallback, true);
   assert.equal(regen.conversation.messages.at(-1).versionCount, 2);
-  assert.equal(f.requests.length, 4, 'regenerate: tools attempt + one plain fallback');
-  assert.equal(f.requests[3].tools, undefined);
+  assert.equal(f.requests.length, 6, 'regenerate: tools + alt-channel retry + plain fallback');
+  assert.equal(f.requests[5].tools, undefined);
 });
 
 test('流式空白增量后报错仍回退（真实中转常见形态）', async (t) => {
@@ -886,7 +888,7 @@ test('流式空白增量后报错仍回退（真实中转常见形态）', async
   assert.ok(done, JSON.stringify(events));
   assert.equal(done.toolsFallback, true);
   assert.equal(done.conversation.messages.at(-1).text, '回退成功');
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
 });
 
 test('授权四档：仅可查看拒绝写、只读自动，告诉 AI 只读模式', async (t) => {

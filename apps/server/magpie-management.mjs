@@ -973,7 +973,15 @@ export class EmbeddedMagpieManagement {
   }
 
   #chatInput(value) {
-    inputObject(value, ['model', 'messages', 'tools', 'channel', 'reasoningEffort', 'fastMode']);
+    inputObject(value, [
+      'model',
+      'messages',
+      'tools',
+      'channel',
+      'reasoningEffort',
+      'fastMode',
+      'toolsFallback',
+    ]);
     // 3.2.7: a long tool loop must not die whole-round on one
     // oversize/control-char message (device: MAGPIE_INVALID_INPUT
     // after 28 steps — tool output with ANSI/control bytes, a
@@ -1082,7 +1090,26 @@ export class EmbeddedMagpieManagement {
         ? null
         : choice(value.reasoningEffort, ['off', 'low', 'medium', 'high', 'max']);
     if (value.fastMode !== undefined && typeof value.fastMode !== 'boolean') throw invalidInput();
-    return { messages, model, tools, channel, reasoningEffort, fastMode: value.fastMode === true };
+    // 'throw' lets the agent loop own the fallback (try the other
+    // channel with tools first); default 'plain' keeps plain-chat
+    // retry for callers that cannot act on a tools rejection.
+    const toolsFallback =
+      value.toolsFallback === undefined || value.toolsFallback === 'plain'
+        ? 'plain'
+        : value.toolsFallback === 'throw'
+          ? 'throw'
+          : (() => {
+              throw invalidInput();
+            })();
+    return {
+      messages,
+      model,
+      tools,
+      channel,
+      reasoningEffort,
+      fastMode: value.fastMode === true,
+      toolsFallback,
+    };
   }
 
   // Failure text names the inference channel actually used, so a gateway
@@ -1146,7 +1173,8 @@ export class EmbeddedMagpieManagement {
 
   async chat(value = {}, { signal } = {}) {
     if (signal?.aborted) throw stopped();
-    const { messages, tools, channel, reasoningEffort, fastMode } = this.#chatInput(value);
+    const { messages, tools, channel, reasoningEffort, fastMode, toolsFallback } =
+      this.#chatInput(value);
     let model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     // Direct inference first: Magpie manages the provider, chat goes
     // straight to it. Only providers saved since direct config existed
@@ -1190,9 +1218,13 @@ export class EmbeddedMagpieManagement {
     // responses-only upstream can hang; /v1/responses is the native path.
     // Tools ride along in responses format; if the gateway/upstream
     // rejects them we retry once as plain chat and mark toolsFallback so
-    // the caller can surface it instead of pretending tools ran.
-    const gatewayCall = async (withTools) => {
-      const plain = withTools
+    // the caller can surface it instead of pretending tools ran. Only
+    // tool-suspect rejections fall back (3.5.2): a transient 503/429/504
+    // or an empty reply is not evidence tools are unsupported, and
+    // replaying it as plain chat killed the tool loop for the turn
+    // while mislabelling the cause.
+    const gatewayCall = async (withTools, plainNote = null) => {
+      const flattened = withTools
         ? messages
         : messages.flatMap((message) => {
             if (message.role === 'tool')
@@ -1213,6 +1245,9 @@ export class EmbeddedMagpieManagement {
               ];
             return [message];
           });
+      const plain = plainNote
+        ? [...flattened, { role: 'system', content: plainNote }]
+        : flattened;
       const body = await this.#request(
         generation,
         '/v1/responses',
@@ -1278,8 +1313,35 @@ export class EmbeddedMagpieManagement {
           )
         )
           throw error;
-        const reply = await gatewayCall(false);
-        return { ...reply, toolsFallback: true };
+        const statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
+        const upstreamStatus = Number(
+          error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
+        );
+        const toolSuspect =
+          [400, 403, 404, 422, 502].includes(upstreamStatus) &&
+          error?.code !== 'MODEL_EMPTY_RESPONSE';
+        // Transient upstream failure (503 billing, 429, 504, timeout):
+        // surface it as-is so retry/user sees the real cause instead
+        // of a plain-chat reply that silently abandons the tool task.
+        if (!toolSuspect) throw error;
+        const reason = `网关/上游拒绝工具参数（HTTP ${upstreamStatus}）：${String(error?.message ?? '').slice(0, 200)}`;
+        if (toolsFallback === 'throw') {
+          const rejected = failure(upstreamStatus, 'TOOLS_UNSUPPORTED', reason);
+          rejected.details = {
+            ...(error?.details ?? {}),
+            upstreamStatus,
+            toolsFallback: true,
+          };
+          rejected.toolsFallback = true;
+          throw rejected;
+        }
+        const reply = await gatewayCall(
+          false,
+          '[系统提示：本轮带工具的请求被网关/上游拒绝，已回退纯聊天，你现在没有任何工具可用。' +
+            '不要假装已执行、已查看或已修改任何东西；明确告诉用户本轮未执行工具、任务未完成，' +
+            '并建议换一个支持工具的模型，或切换直连/网关通道后重试。]',
+        );
+        return { ...reply, toolsFallback: true, toolsFallbackReason: reason };
       }
     } catch (error) {
       throw this.#channelError(error, gatewayLabel);

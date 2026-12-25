@@ -448,6 +448,11 @@ export async function runAgentLoop({
   const toolStepDetails = [];
   let toolsFallback = false;
   let mediaFallback = false;
+  // 3.5.2: when the configured channel rejects tools, try the other
+  // channel (direct <-> gateway) once with tools before giving up to
+  // plain chat; a successful switch sticks for the rest of the turn.
+  let activeChannel = inferenceChannel;
+  let altChannelTried = false;
   // Anti-runaway streaks, updated in executeCall's finish().
   let lastCallSignature = null;
   let repeatStreak = 0;
@@ -496,15 +501,17 @@ export async function runAgentLoop({
       roundText += text;
       emitDelta(text);
     };
-    const invoke = async (withTools, overrideMessages = null) => {
+    const invoke = async (withTools, overrideMessages = null, channelOverride = null) => {
       const input = {
-        channel: inferenceChannel,
+        channel: channelOverride ?? activeChannel,
         ...(model ? { model } : {}),
         ...(reasoningEffort && reasoningEffort !== 'auto' ? { reasoningEffort } : {}),
         ...(fastMode ? { fastMode: true } : {}),
         messages: compactToolOutputs(overrideMessages ?? messages, compactionOptions ?? {})
           .messages,
-        ...(withTools && toolDefinitions.length ? { tools: toolDefinitions } : {}),
+        ...(withTools && toolDefinitions.length
+          ? { tools: toolDefinitions, toolsFallback: 'throw' }
+          : {}),
       };
       if (typeof modelGateway.chatStream === 'function') {
         return modelGateway.chatStream(input, {
@@ -564,21 +571,66 @@ export async function runAgentLoop({
           !toolsFallback &&
           // Whitespace/reasoning-only increments before the error event
           // must not block the fallback (chat relays often stream a
-          // blank delta, then an error). Real partial text still does.
-          !content.trim() &&
+          // blank delta, then an error). Real partial text this round
+          // still does. Mid-loop rejections count too (3.5.2): tools
+          // already ran, then the gateway refuses the next round —
+          // previously that hard-failed the whole turn with no way
+          // forward.
           !roundText.trim() &&
-          toolSteps === 0 &&
           !signal?.aborted &&
-          [400, 403, 404, 422, 502].includes(upstreamStatus) &&
+          (error?.code === 'TOOLS_UNSUPPORTED' ||
+            [400, 403, 404, 422, 502].includes(upstreamStatus)) &&
           !['MODEL_NOT_CONFIGURED', 'MAGPIE_NOT_RUNNING', 'MODEL_STREAM_STOPPED'].includes(
             error?.code,
           );
         if (!toolsSuspect) throw error;
+        // First try the other channel with tools intact: gateway
+        // rejecting tools does not mean direct will (and vice versa).
+        // Only a clean tools reply counts; a plain-chat reply from the
+        // other channel (its own internal fallback) is accepted as the
+        // plain fallback instead of making a third call.
+        let altReply = null;
+        let altError = null;
+        if (toolDefinitions.length > 0 && !altChannelTried) {
+          altChannelTried = true;
+          const fromChannel = activeChannel;
+          const altChannel = activeChannel === 'gateway' ? 'direct' : 'gateway';
+          try {
+            altReply = await invoke(true, null, altChannel);
+            if (!altReply.toolsFallback) {
+              activeChannel = altChannel;
+              sendEvent('tools_fallback', {
+                reason: `当前通道不支持工具，已自动换到${altChannel === 'gateway' ? '网关' : '直连'}通道重试`,
+              });
+              await capabilities.recordToolLog({
+                conversationId,
+                tool: '(channel)',
+                kind: 'builtin',
+                status: 'succeeded',
+                durationMs: null,
+                argumentsSummary: '',
+                summary: `工具被${fromChannel === 'gateway' ? '网关' : '直连'}通道拒绝（HTTP ${upstreamStatus}），已自动换通道重试成功`,
+              });
+            }
+          } catch (caught) {
+            altError = caught;
+            if (signal?.aborted || caught?.code === 'MODEL_STREAM_STOPPED') throw stoppedError();
+          }
+        }
+        if (altReply && !altReply.toolsFallback) {
+          reply = altReply;
+        } else if (altReply?.toolsFallback) {
+          toolsFallback = true;
+          mediaFallback = imagesSuspect;
+          reply = { ...altReply, toolsFallback, mediaFallback };
+        } else {
         toolsFallback = toolDefinitions.length > 0;
         mediaFallback = imagesSuspect;
-        content = '';
+        if (toolSteps === 0) {
+          content = '';
+          segments.length = 0;
+        }
         roundText = '';
-        segments.length = 0;
         sendEvent('tools_fallback', {
           reason: mediaFallback
             ? '该模型可能不支持图片，已仅发送文本'
@@ -591,13 +643,21 @@ export async function runAgentLoop({
           status: 'failed',
           durationMs: null,
           argumentsSummary: '',
-          summary: `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}），已回退纯文本`,
+          summary:
+            `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}）` +
+            `${altError ? '，换通道重试也失败' : ''}，已回退纯文本`,
         });
         try {
-          reply = await invoke(
-            false,
-            cleanFallbackMessages(messages, { stripImages: mediaFallback }),
-          );
+          reply = await invoke(false, [
+            ...cleanFallbackMessages(messages, { stripImages: mediaFallback }),
+            {
+              role: 'system',
+              content:
+                '[系统提示：本轮带工具的请求被上游拒绝，换通道重试也未成功，已回退纯聊天，你现在没有任何工具可用。' +
+                '不要假装已执行、已查看或已修改任何东西；明确告诉用户本轮未执行工具、任务未完成（已完成的步骤可以如实汇报），' +
+                '并建议换一个支持工具的模型，或切换直连/网关通道后重试。]',
+            },
+          ]);
         } catch (fallbackError) {
           // Say the fallback already happened; a bare second 502 reads
           // as "fallback never ran" and invites blind retries.
@@ -611,6 +671,7 @@ export async function runAgentLoop({
           throw wrapped;
         }
         reply = { ...reply, toolsFallback, mediaFallback };
+        }
       }
     }
     if (!roundText && reply.content) roundDelta(reply.content);
@@ -631,7 +692,9 @@ export async function runAgentLoop({
         status: 'failed',
         durationMs: null,
         argumentsSummary: '',
-        summary: '网关不支持工具，已回退纯聊天',
+        summary: reply.toolsFallbackReason
+          ? `${reply.toolsFallbackReason}，已回退纯聊天`
+          : '网关不支持工具，已回退纯聊天',
       });
     }
     return { ...reply, roundText };

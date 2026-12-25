@@ -296,6 +296,12 @@ export const ROLLING = Object.freeze({
   // 远古摘要 keeping only 决定/事实.
   totalMaxChars: 12_000,
   segmentMaxChars: 4_000,
+  // After a summariser failure (e.g. upstream 503 Billing), do not
+  // retry on every following round: each retry is another doomed
+  // upstream call before the real reply, and the hint spams. The
+  // failure is persisted in the rolling state; rounds inside the
+  // cooldown send verbatim silently, then one retry is allowed.
+  failureCooldownMs: 5 * 60_000,
 });
 
 export const ROLLING_SUMMARY_SYSTEM_PROMPT =
@@ -357,7 +363,24 @@ export function normalizeRollingState(state) {
     chain.push(segment);
     through = segment.toRound;
   }
-  return { version: 1, segments: chain, throughRound: through };
+  const lastFailure =
+    state?.lastFailure &&
+    Number.isFinite(state.lastFailure.at) &&
+    state.lastFailure.at > 0
+      ? {
+          at: state.lastFailure.at,
+          message: String(state.lastFailure.message ?? '').slice(0, 200),
+          count: Number.isSafeInteger(state.lastFailure.count)
+            ? Math.max(1, state.lastFailure.count)
+            : 1,
+        }
+      : null;
+  return {
+    version: 1,
+    segments: chain,
+    throughRound: through,
+    ...(lastFailure ? { lastFailure } : {}),
+  };
 }
 
 export function rollingSummaryMessage(state) {
@@ -388,6 +411,7 @@ export function invalidateRollingFrom(state, fromRound) {
       version: 1,
       segments,
       throughRound: segments.length ? segments[segments.length - 1].toRound : 0,
+      ...(current.lastFailure ? { lastFailure: current.lastFailure } : {}),
     },
     invalidated: segments.length !== current.segments.length,
   };
@@ -420,11 +444,16 @@ export async function applyRollingSummary(messages, { summarize, state, ...optio
   // mismatch; report.invalidated tells the caller to persist.
   const invalidated = invalidateRollingFrom(state, Math.max(1, totalRounds));
   let current = totalRounds ? invalidated.state : normalizeRollingState(null);
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const cooldownMs = options.failureCooldownMs ?? ROLLING.failureCooldownMs;
+  const inCooldown =
+    current.lastFailure && cooldownMs > 0 && now - current.lastFailure.at < cooldownMs;
   const report = {
     applied: current.segments.length > 0,
     invalidated: invalidated.invalidated,
     newSegments: [],
     degraded: false,
+    summaryCooldown: Boolean(inCooldown),
     ancientMerged: false,
     throughRound: current.throughRound,
     totalRounds,
@@ -433,7 +462,9 @@ export async function applyRollingSummary(messages, { summarize, state, ...optio
   };
 
   // Extend: summarise compressible chunks while a trigger holds.
-  for (;;) {
+  // Inside the failure cooldown, skip summarising entirely (verbatim
+  // send, no hint spam); the first round after it retries once.
+  for (; !inCooldown;) {
     const compressibleEnd = totalRounds - keepRecentRounds;
     const pending = rounds.filter(
       (entry) => entry.round > current.throughRound && entry.round <= compressibleEnd,
@@ -468,9 +499,19 @@ export async function applyRollingSummary(messages, { summarize, state, ...optio
       };
       report.newSegments.push({ fromRound, toRound, text });
     } catch (error) {
-      // Honest degrade: chunk stays verbatim this round, retry next.
+      // Honest degrade: chunk stays verbatim this round. Record the
+      // failure so following rounds cool down instead of retrying a
+      // doomed upstream call (and re-hinting) every round.
       report.degraded = true;
       report.error = String(error?.message ?? error).slice(0, 200);
+      current = {
+        ...current,
+        lastFailure: {
+          at: now,
+          message: report.error,
+          count: (current.lastFailure?.count ?? 0) + 1,
+        },
+      };
       break;
     }
   }
@@ -478,7 +519,7 @@ export async function applyRollingSummary(messages, { summarize, state, ...optio
   // Merge oldest segments into a 远古摘要 when the total grows past
   // budget. Failure keeps the segments as they are — nothing lost.
   const totalSegmentChars = current.segments.reduce((sum, s) => sum + s.text.length, 0);
-  if (totalSegmentChars > ROLLING.totalMaxChars && current.segments.length > 2) {
+  if (!inCooldown && totalSegmentChars > ROLLING.totalMaxChars && current.segments.length > 2) {
     const mergeCount = current.segments.length - 1;
     const merging = current.segments.slice(0, mergeCount);
     try {
@@ -534,6 +575,7 @@ export function undoRollingSegment(state) {
       version: 1,
       segments,
       throughRound: segments.length ? segments[segments.length - 1].toRound : 0,
+      ...(current.lastFailure ? { lastFailure: current.lastFailure } : {}),
     },
     removed,
   };

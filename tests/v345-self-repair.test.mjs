@@ -1,4 +1,4 @@
-// 3.4.5 self-repair infrastructure: independent Node exec routing,
+// 3.4.6 self-repair infrastructure: independent Node exec routing,
 // local update tools, buildId health identity.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -92,13 +92,13 @@ test('host: node-exec process, local update, buildId confirm', async () => {
   assert.match(app, /buildId: BUILD_ID/);
 });
 
-test('version pin 3.4.5 / 345', async () => {
+test('version pin 3.4.6 / 346', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.5');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 345/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="345"/);
+  assert.equal(pkg.version, '3.4.6');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 346/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="346"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.4\.5"/,
+    /APP_VERSION = "3\.4\.6"/,
   );
 });

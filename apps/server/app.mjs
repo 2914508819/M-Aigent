@@ -3152,16 +3152,35 @@ export async function createApp(options = {}) {
                     : 'direct';
                 // Same rolling summary + compaction as the agent path.
                 const toolSettings = await capabilities.getToolSettings();
+                let summaryFailure = null;
                 const summarize = async (transcript, systemPrompt = SUMMARY_SYSTEM_PROMPT) => {
-                  const summaryReply = await modelGateway.chat({
+                  if (summaryFailure) throw summaryFailure;
+                  const input = {
                     channel,
                     ...(selectedModel ? { model: selectedModel } : {}),
+                    reasoningEffort: 'low',
                     messages: [
                       { role: 'system', content: systemPrompt },
                       { role: 'user', content: transcript },
                     ],
-                  });
-                  return summaryReply?.content ?? '';
+                  };
+                  try {
+                    if (typeof modelGateway.chatStream === 'function') {
+                      let text = '';
+                      const reply = await modelGateway.chatStream(input, {
+                        onDelta: (delta) => {
+                          text += delta;
+                        },
+                        onReasoning: () => {},
+                      });
+                      return text || reply?.content || '';
+                    }
+                    const summaryReply = await modelGateway.chat(input);
+                    return summaryReply?.content ?? '';
+                  } catch (error) {
+                    summaryFailure = error;
+                    throw error;
+                  }
                 };
                 const rollingProps = await rollingSummaryProps(id);
                 const rolling = await applyRollingSummary(
@@ -3173,7 +3192,7 @@ export async function createApp(options = {}) {
                     keepRecentRounds: toolSettings.summaryKeepRecentRounds,
                   },
                 );
-                if (rolling.report.newSegments.length || rolling.report.ancientMerged || rolling.report.invalidated)
+                if (rolling.report.newSegments.length || rolling.report.ancientMerged || rolling.report.invalidated || rolling.report.degraded)
                   await rollingProps
                     .onRollingSummaryState(rolling.state)
                     .catch(() => {});

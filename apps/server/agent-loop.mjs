@@ -330,32 +330,46 @@ export async function runAgentLoop({
   // summary + recent turns; summarisation failure degrades honestly
   // (tool-compressed history + explicit notice). Stored history and
   // the caller's array are never mutated.
+  // Summarise over the same streaming path as the main reply: the
+  // non-streaming chat() path was the odd one out (relays that serve
+  // the streamed main call fine kept failing the summary call, e.g.
+  // 503 Billing, round after round). One failure latches for the
+  // whole send so rolling + threshold compaction never make a second
+  // doomed call in the same round.
+  let summaryFailure = null;
   const summarize = async (transcript, systemPrompt = SUMMARY_SYSTEM_PROMPT) => {
     if (signal?.aborted) throw stoppedError();
+    if (summaryFailure) throw summaryFailure;
     const input = {
       channel: inferenceChannel,
       ...(model ? { model } : {}),
+      reasoningEffort: 'low',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: transcript },
       ],
     };
-    if (typeof modelGateway.chat === 'function') {
-      const reply = await modelGateway.chat(input, { signal });
-      return reply?.content ?? '';
+    try {
+      if (typeof modelGateway.chatStream === 'function') {
+        let text = '';
+        const reply = await modelGateway.chatStream(input, {
+          signal,
+          onDelta: (delta) => {
+            text += delta;
+          },
+          onReasoning: () => {},
+        });
+        return text || reply?.content || '';
+      }
+      if (typeof modelGateway.chat === 'function') {
+        const reply = await modelGateway.chat(input, { signal });
+        return reply?.content ?? '';
+      }
+      throw new Error('无可用摘要模型');
+    } catch (error) {
+      if (!signal?.aborted) summaryFailure = error;
+      throw error;
     }
-    if (typeof modelGateway.chatStream === 'function') {
-      let text = '';
-      const reply = await modelGateway.chatStream(input, {
-        signal,
-        onDelta: (delta) => {
-          text += delta;
-        },
-        onReasoning: () => {},
-      });
-      return text || reply?.content || '';
-    }
-    throw new Error('无可用摘要模型');
   };
   // Rolling summary first (3.3.8): segments replace older rounds in
   // the sent copy; the 3.3.7 threshold compaction below remains the
@@ -371,7 +385,10 @@ export async function runAgentLoop({
       : {}),
   });
   if (
-    (rolling.report.newSegments.length || rolling.report.ancientMerged || rolling.report.invalidated) &&
+    (rolling.report.newSegments.length ||
+      rolling.report.ancientMerged ||
+      rolling.report.invalidated ||
+      rolling.report.degraded) &&
     typeof onRollingSummaryState === 'function'
   ) {
     try {
@@ -397,7 +414,7 @@ export async function runAgentLoop({
         summarized: false,
         degraded: true,
         rolling: true,
-        message: '摘要失败，本轮带原文发送，下一轮自动重试',
+        message: `摘要失败${rolling.report.error ? `（${rolling.report.error.slice(0, 120)}）` : ''}，本轮带原文发送，5 分钟内不再重试`,
       });
     }
   }

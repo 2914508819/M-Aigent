@@ -270,7 +270,7 @@ test('3.2.9: 直连默认带 M-Aigent 自家标识头，自定义头逐个覆盖
     'm1',
     messages,
   );
-  assert.deepEqual(seen[0], { ua: 'M-Aigent/3.4.7', title: 'M-Aigent', client: 'M-Aigent' });
+  assert.deepEqual(seen[0], { ua: 'M-Aigent/3.4.9', title: 'M-Aigent', client: 'M-Aigent' });
   // Custom headers win individually; unset identity headers still fill in.
   assert.deepEqual(seen[1], { ua: 'custom-agent/1.0', title: 'Custom Title', client: 'M-Aigent' });
 });

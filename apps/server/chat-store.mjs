@@ -884,6 +884,14 @@ export class ChatStore {
         versionByAssistant.set(group.assistantMessageId, position);
         // Same group, second entry point under the user message.
         versionByAssistant.set(row.id, position);
+        // 3.4.9: the selected version's own timestamp. The row's
+        // created_at stays at the FIRST version, so a retry at
+        // 15:50 still displayed 15:45 next to its new 耗时 —
+        // time and duration looked like they belonged to
+        // different runs (they did).
+        const current = group.versions[group.currentIndex];
+        if (current?.createdAt && !current.createdAt.startsWith('1970-'))
+          versionByAssistant.set(`${group.assistantMessageId}:createdAt`, current.createdAt);
       }
     }
     const messages = rows.map((entry) => {
@@ -915,7 +923,10 @@ export class ChatStore {
         ...(hidden ? { hidden: true } : {}),
         status: entry.status,
         kind: entry.kind,
-        createdAt: entry.created_at,
+        createdAt:
+          (entry.role === 'assistant' &&
+            versionByAssistant.get(`${entry.id}:createdAt`)) ||
+          entry.created_at,
         updatedAt: entry.updated_at,
       };
     });

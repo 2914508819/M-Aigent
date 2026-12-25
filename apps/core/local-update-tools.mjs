@@ -32,6 +32,30 @@ async function writeUpdateState(dataDirectory, state) {
   await writeFile(updateStateFile(dataDirectory), JSON.stringify(state, null, 2));
 }
 
+// Boot wake claim (3.4.9): local_update_install stops the very
+// Node process running the agent turn, so the tool call NEVER
+// returns and nothing in the old process can schedule a wake.
+// The resume record written before install is the only thread
+// across the restart — the new boot claims it here (exactly
+// once: state flips to 'resumed' before the wake runs) and
+// wakes the conversation to check local_update_status and
+// continue. A record older than 2h (install build cap is
+// 20 min) is stale: mark it and do not wake late.
+const WAKE_MAX_AGE_MS = 2 * 60 * 60_000;
+export async function claimUpdateWake(dataDirectory, now = Date.now()) {
+  const saved = await readUpdateState(dataDirectory);
+  if (!saved || !['installing', 'installed-pending-boot'].includes(saved.state)) return null;
+  if (typeof saved.conversationId !== 'string' || !saved.conversationId) return null;
+  const startedAt = Date.parse(saved.startedAt ?? '');
+  if (!Number.isFinite(startedAt) || now - startedAt > WAKE_MAX_AGE_MS) {
+    await writeUpdateState(dataDirectory, { ...saved, state: 'stale' }).catch(() => {});
+    return null;
+  }
+  const claimed = { ...saved, state: 'resumed', wakeAt: new Date(now).toISOString() };
+  await writeUpdateState(dataDirectory, claimed);
+  return claimed;
+}
+
 function envelopeValue(envelope, what) {
   if (!envelope?.ok)
     throw known(
@@ -112,18 +136,45 @@ export function localUpdateToolDefinitions({ client, dataDirectory, resolveProje
           startedAt: new Date().toISOString(),
         };
         await writeUpdateState(dataDirectory, record);
-        const envelope = await client.invoke(
-          'host.local_update.install',
-          {
-            path: target,
-            sha256: record.sha256,
-            conversationId: context.conversationId,
-            projectId: context.projectId,
-            taskNote: record.taskNote,
-          },
-          { signal: context.signal, operationId: context.callId },
-        );
-        const value = envelopeValue(envelope, '安装更新包');
+        let envelope;
+        try {
+          envelope = await client.invoke(
+            'host.local_update.install',
+            {
+              path: target,
+              sha256: record.sha256,
+              conversationId: context.conversationId,
+              projectId: context.projectId,
+              taskNote: record.taskNote,
+            },
+            { signal: context.signal, operationId: context.callId },
+          );
+        } catch (error) {
+          // Host refused/failed before killing this process: the
+          // record must not stay 'installing', or the next boot
+          // would wake the conversation for an update that never
+          // restarted anything. (A successful install kills this
+          // process mid-invoke, so this catch never runs then.)
+          await writeUpdateState(dataDirectory, {
+            ...record,
+            state: 'failed',
+            error: String(error?.message ?? error).slice(0, 500),
+            finishedAt: new Date().toISOString(),
+          }).catch(() => {});
+          throw error;
+        }
+        let value;
+        try {
+          value = envelopeValue(envelope, '安装更新包');
+        } catch (error) {
+          await writeUpdateState(dataDirectory, {
+            ...record,
+            state: 'failed',
+            error: String(error?.message ?? error).slice(0, 500),
+            finishedAt: new Date().toISOString(),
+          }).catch(() => {});
+          throw error;
+        }
         await writeUpdateState(dataDirectory, {
           ...record,
           state: value.state ?? 'installed-pending-boot',

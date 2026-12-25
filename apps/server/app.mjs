@@ -14,6 +14,7 @@ import { ChatStore } from './chat-store.mjs';
 import { createAboutService } from './about-update.mjs';
 import { createGitOps } from './git-ops.mjs';
 import { scheduleSelfRestart, consumeRestartLock } from './restart.mjs';
+import { claimUpdateWake } from '../core/local-update-tools.mjs';
 import { randomUUID } from 'node:crypto';
 import { CHAT_LIMITS, ROOT_CONVERSATION_ID, ROOT_PROJECT_ID } from '../shared/chat-contract.mjs';
 import { createCapabilityService } from '../core/capability-service.mjs';
@@ -1565,6 +1566,34 @@ export async function createApp(options = {}) {
       );
       if (!saved.replayed)
         void wakeConversation(lock.conversationId, messageId, { kind: 'restart' });
+    }
+  } catch (error) {
+    (options.onError ?? console.error)(error);
+  }
+
+  // Local-update wake (3.4.9): local_update_install kills this
+  // process mid-tool-call, so the restart lock above never gets
+  // written on that path and the agent was never pulled back —
+  // the update landed, the conversation just sat on the old
+  // failed reply. Claim the pre-install resume record instead
+  // and wake the same conversation once, success or fallback.
+  try {
+    const resume = await claimUpdateWake(adapter.dataDirectory ?? dataDirectory);
+    if (resume?.conversationId) {
+      const messageId = `local-update-wake-${resume.sha256?.slice(0, 16) ?? 'x'}-${Date.parse(resume.startedAt ?? '') || 0}`;
+      const text =
+        `[本地更新唤醒] 服务已重启，当前运行版本 ${APP_VERSION}。` +
+        '你之前调用 local_update_install 安装本地更新包，安装过程重启了服务，那次工具调用没有返回。' +
+        '先调用 local_update_status 确认更新结果（confirmed / fell-back / 失败原因），再继续任务；' +
+        '不要重复安装同一个包，不要重复已完成的工具调用。' +
+        (resume.taskNote ? `你安装前留的任务说明：${resume.taskNote}` : '');
+      const saved = await chatStore.appendUserMessage(
+        resume.conversationId,
+        { id: messageId, text },
+        { hidden: true },
+      );
+      if (!saved.replayed)
+        void wakeConversation(resume.conversationId, messageId, { kind: 'restart' });
     }
   } catch (error) {
     (options.onError ?? console.error)(error);

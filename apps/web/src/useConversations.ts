@@ -1495,7 +1495,19 @@ export function useConversations({
           } catch {}
           if (alive.current) context.current.notify('已停止生成。');
         } else if (alive.current) {
-          context.current.notify(`重新生成失败：${(failure as Error).message}`);
+          // 3.4.9: a local-update install restarts the service
+          // mid-stream; the stream dies but the run may have
+          // landed (or the wake turn is coming). Refetch instead
+          // of leaving the old version + old 耗时 on screen.
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              apply([await getConversation(conversationId)]);
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+          }
+          context.current.notify(`重新生成连接中断：${(failure as Error).message}（已刷新会话状态）`);
         }
       } finally {
         inflight.current.delete(key);
@@ -1660,7 +1672,17 @@ export function useConversations({
           if (alive.current) context.current.notify('已停止生成。');
           return true;
         }
-        if (alive.current) context.current.notify(`编辑失败：${(failure as Error).message}`);
+        if (alive.current) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              apply([await getConversation(conversationId)], undefined, new Set([conversationId]));
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 3000));
+            }
+          }
+          context.current.notify(`编辑连接中断：${(failure as Error).message}（已刷新会话状态）`);
+        }
         return false;
       } finally {
         inflight.current.delete(key);

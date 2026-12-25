@@ -1,4 +1,4 @@
-// 3.4.7 slot auto-replace fix: a manually switched old slot must
+// 3.4.9 slot auto-replace fix: a manually switched old slot must
 // confirm and stay. Root cause: trees older than 3.4.5 promoted by
 // a newer host carry a buildId stamp their server cannot echo, so
 // confirmMatches never passed, the watchdog fell back to the
@@ -52,14 +52,14 @@ test('host UI: manual switch pins, pull pre-checks the pin', async () => {
   assert.match(local, /checkPromoteTargetWritable\(context\)/);
 });
 
-test('版本钉 3.4.7 / 347', async () => {
+test('版本钉 3.4.9 / 349', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.7');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 347/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.7"/);
+  assert.equal(pkg.version, '3.4.9');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 349/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.9"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionCode="347"/,
+    /android:versionCode="349"/,
   );
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.7"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.9"/);
 });

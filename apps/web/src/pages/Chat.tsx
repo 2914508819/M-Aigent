@@ -4,6 +4,7 @@ import {
   Suspense,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -196,9 +197,33 @@ export function formatFileSize(bytes: number) {
 }
 const formatCount = (value: number) => Math.round(value).toLocaleString('en-US');
 
+// Token estimate (3.4.2): module-level + bounded cache. It used to be
+// re-created per ChatPage render and re-scan every message character
+// by character on every streaming frame; history texts now hit the
+// cache, and a miss is one native regex pass instead of per-char tests.
+const estimateCache = new Map<string, number>();
+let estimateCacheChars = 0;
+export function estimateTokens(text: string): number {
+  const hit = estimateCache.get(text);
+  if (hit !== undefined) return hit;
+  const cjk = text.match(/[\u3400-\u9fff\uf900-\ufaff]/g)?.length ?? 0;
+  const value = Math.ceil(cjk + (text.length - cjk) / 4);
+  if (text.length <= 2_000_000) {
+    estimateCache.set(text, value);
+    estimateCacheChars += text.length;
+    while (estimateCacheChars > 2_000_000 && estimateCache.size > 1) {
+      const oldest = estimateCache.keys().next().value as string;
+      estimateCache.delete(oldest);
+      estimateCacheChars -= oldest.length;
+    }
+  }
+  return value;
+}
+
 /** Copy one message's text; clipboard API with a textarea fallback for
  * non-secure contexts (plain http on the phone). */
-function CopyMessageButton({ text, label }: { text: string; label: string }) {
+const CopyMessageButton = memo(CopyMessageButtonImpl);
+function CopyMessageButtonImpl({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
   if (!text) return null;
   async function copy() {
@@ -236,7 +261,8 @@ function formatPillDuration(ms: number) {
  * downward, no bounce animation), with model / token usage / cache /
  * tool steps. Tapping again, tapping outside, or Esc closes it. A
  * text estimate stands in only when the upstream reported no usage. */
-function MessageStatsPill({
+const MessageStatsPill = memo(MessageStatsPillImpl);
+function MessageStatsPillImpl({
   message,
   estimateTokens,
 }: {
@@ -368,7 +394,8 @@ function ToolStepIcon({ status }: { status: string }) {
 
 /** Collapsible tool-process area (turn-process style), shared by the
  * live stream and persisted history steps. */
-export function ToolStepsDetails({
+export const ToolStepsDetails = memo(ToolStepsDetailsImpl);
+function ToolStepsDetailsImpl({
   steps,
   live = false,
 }: {
@@ -570,7 +597,8 @@ export function ApprovalCard({
 
 /** Settled approval in history: compact line with status badge,
  * click to expand the request summary. */
-function ApprovalHistoryLine({
+const ApprovalHistoryLine = memo(ApprovalHistoryLineImpl);
+function ApprovalHistoryLineImpl({
   segment,
 }: {
   segment: Extract<ReplySegment, { type: 'approval' }>;
@@ -621,7 +649,8 @@ function ApprovalHistoryLine({
 
 /** One bubble's pieces: text inside a bubble, file/media cards sent
  * separately outside any bubble (2.7.2). */
-export function AssistantBubbleParts({
+export const AssistantBubbleParts = memo(AssistantBubblePartsImpl);
+function AssistantBubblePartsImpl({
   text,
   conversationId,
 }: {
@@ -658,7 +687,8 @@ export function AssistantBubbleParts({
 
 /** Rolling-summary note (3.3.8): tap to read the segment, undo to
  * bring its rounds back verbatim on the next send. */
-export function SummaryNote({
+export const SummaryNote = memo(SummaryNoteImpl);
+function SummaryNoteImpl({
   text,
   detail,
   rolling,
@@ -706,7 +736,8 @@ export function SummaryNote({
   );
 }
 
-export function AppendBubble({
+export const AppendBubble = memo(AppendBubbleImpl);
+function AppendBubbleImpl({
   text,
   attachments,
   conversationId,
@@ -748,7 +779,8 @@ export function AppendBubble({
   );
 }
 
-export function HistorySegments({
+export const HistorySegments = memo(HistorySegmentsImpl);
+function HistorySegmentsImpl({
   segments,
   conversationId,
   includeText = true,
@@ -1755,25 +1787,32 @@ export function ChatPage({
   // TPS = output tokens / cumulative model time, TTFT is averaged from
   // the server-measured first-delta time. Cache rows only appear when
   // the upstream actually reported cached tokens.
-  const estimateTokens = (text: string) => {
-    let cjk = 0;
-    for (const ch of text) if (/[\u3400-\u9fff\uf900-\ufaff]/u.test(ch)) cjk += 1;
-    return Math.ceil(cjk + (text.length - cjk) / 4);
-  };
-  const visibleMessages = conversation.messages.filter((m) => m.kind !== 'receipt' && !m.hidden);
-  const turns = visibleMessages.filter((m) => m.role === 'user').length;
-  // Steps = assistant messages + their tool steps (live ones included
-  // until the finished reply lands in history).
-  const steps =
-    visibleMessages.filter((m) => m.role === 'assistant').length +
-    visibleMessages.reduce((sum, m) => sum + (m.toolSteps?.length ?? 0), 0) +
-    (sending ? (streaming?.toolSteps?.length ?? 0) : 0);
-  const estimatedInput = visibleMessages
-    .filter((m) => m.role === 'user')
-    .reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
-  const estimatedOutput = visibleMessages
-    .filter((m) => m.role === 'assistant')
-    .reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
+  // History aggregates (3.4.2): one pass, memoized on the messages
+  // array. Streaming frames re-render ChatPage constantly; they must
+  // not re-filter/re-estimate the whole history each frame. Live tool
+  // steps join the step count via the length dep only.
+  const liveToolSteps = sending ? (streaming?.toolSteps?.length ?? 0) : 0;
+  const { turns, steps, estimatedInput, estimatedOutput, dialogueTokens } = useMemo(() => {
+    let turns = 0;
+    let steps = liveToolSteps;
+    let estimatedInput = 0;
+    let estimatedOutput = 0;
+    let dialogueTokens = 0;
+    for (const m of conversation.messages) {
+      if (m.kind === 'receipt' || m.hidden) continue;
+      const tokens = estimateTokens(m.text ?? '');
+      dialogueTokens += tokens;
+      steps += m.toolSteps?.length ?? 0;
+      if (m.role === 'user') {
+        turns += 1;
+        estimatedInput += tokens;
+      } else if (m.role === 'assistant') {
+        steps += 1;
+        estimatedOutput += tokens;
+      }
+    }
+    return { turns, steps, estimatedInput, estimatedOutput, dialogueTokens };
+  }, [conversation.messages, liveToolSteps]);
   const reported = !!usageStats?.reported;
   const inputTokens = reported ? usageStats.promptTokens : estimatedInput;
   const outputTokens = reported ? usageStats.completionTokens : estimatedOutput;
@@ -1789,7 +1828,6 @@ export function ChatPage({
   // Context-window ring: dialogue estimated from visible messages,
   // system/tools from the server estimate; window from the selected
   // model's declared contextWindow (unknown -> ring shows usage only).
-  const dialogueTokens = visibleMessages.reduce((sum, m) => sum + estimateTokens(m.text ?? ''), 0);
   const systemTokens = contextEstimate?.systemTokens ?? 0;
   const toolTokens = permissionMode === 'off' ? 0 : (contextEstimate?.toolTokens ?? 0);
   const contextUsed = systemTokens + toolTokens + dialogueTokens;
@@ -1939,6 +1977,26 @@ export function ChatPage({
     </>
   );
 
+  // Hoisted out of the message map (3.4.2): these used to re-scan the
+  // whole history for every message on every streaming frame.
+  const editAnchorIndex = streaming?.editingMessageId
+    ? conversation.messages.findIndex((entry) => entry.id === streaming.editingMessageId)
+    : -1;
+  const editKeepThrough =
+    editAnchorIndex >= 0
+      ? conversation.messages[editAnchorIndex + 1]?.role === 'assistant' &&
+        conversation.messages[editAnchorIndex + 1]?.kind !== 'receipt'
+        ? editAnchorIndex + 1
+        : editAnchorIndex
+      : -1;
+  const appendSegmentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of conversation.messages)
+      for (const segment of entry.segments ?? [])
+        if (segment.type === 'append' && segment.messageId) ids.add(segment.messageId);
+    return ids;
+  }, [conversation.messages]);
+
   return (
     <div className="chat-layout">
       {approvalPopupMode && waitingApprovals.length > 0 && (
@@ -1976,19 +2034,7 @@ export function ChatPage({
               // Edit in flight covers in place: everything after the
               // anchor's reply is being truncated server-side, so hide
               // it now instead of leaving it under the generating row.
-              const editAnchorIndex = streaming?.editingMessageId
-                ? conversation.messages.findIndex(
-                    (entry) => entry.id === streaming.editingMessageId,
-                  )
-                : -1;
-              if (editAnchorIndex >= 0) {
-                const next = conversation.messages[editAnchorIndex + 1];
-                const keepThrough =
-                  next && next.role === 'assistant' && next.kind !== 'receipt'
-                    ? editAnchorIndex + 1
-                    : editAnchorIndex;
-                if (messageIndex > keepThrough) return null;
-              }
+              if (editAnchorIndex >= 0 && messageIndex > editKeepThrough) return null;
               // Breakpoint appends render inside the reply (segments /
               // live timeline); hide the standalone row so the bubble
               // sits at the insertion point, not before the reply.
@@ -1998,12 +2044,7 @@ export function ChatPage({
               if (
                 message.role === 'user' &&
                 message.append &&
-                (sending ||
-                  conversation.messages.some((entry) =>
-                    entry.segments?.some(
-                      (segment) => segment.type === 'append' && segment.messageId === message.id,
-                    ),
-                  ))
+                (sending || appendSegmentIds.has(message.id))
               )
                 return null;
               const isEditingAnchor = sending && streaming?.editingMessageId === message.id;

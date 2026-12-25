@@ -10,7 +10,46 @@
 
 const markerRe = () => /<message_break\s*\/?>/gi;
 
+// Bounded result cache (3.4.2): history messages re-render on every
+// streaming frame, and re-splitting every bubble each frame made
+// long conversations jank while a reply streamed. Same text -> same
+// array reference, so memoized bubble components skip re-rendering.
+// Bounded by total key characters (streaming intermediate texts are
+// inserted too and must not accumulate); oldest entries evict first.
+// Callers must not mutate the returned arrays.
+const CACHE_CHAR_BUDGET = 2_000_000;
+function makeTextCache<T>() {
+  const map = new Map<string, T>();
+  let chars = 0;
+  return (text: string, compute: () => T): T => {
+    const hit = map.get(text);
+    if (hit !== undefined) {
+      // Refresh recency: history stays hot across a long stream.
+      map.delete(text);
+      map.set(text, hit);
+      return hit;
+    }
+    const value = compute();
+    if (text.length <= CACHE_CHAR_BUDGET) {
+      map.set(text, value);
+      chars += text.length;
+      while (chars > CACHE_CHAR_BUDGET && map.size > 1) {
+        const oldest = map.keys().next().value as string;
+        map.delete(oldest);
+        chars -= oldest.length;
+      }
+    }
+    return value;
+  };
+}
+const bubblesCache = makeTextCache<string[]>();
+const partsCache = makeTextCache<BubblePart[]>();
+
 export function splitMessageBubbles(text: string): string[] {
+  return bubblesCache(text, () => splitMessageBubblesUncached(text));
+}
+
+function splitMessageBubblesUncached(text: string): string[] {
   if (!text) return [];
   const bubbles: string[] = [];
   let current: string[] = [];
@@ -86,6 +125,10 @@ function isFileLink(href: string): boolean {
  * not become a card). Surrounding text keeps its order; empty text
  * pieces are dropped. */
 export function splitBubbleParts(text: string): BubblePart[] {
+  return partsCache(text, () => splitBubblePartsUncached(text));
+}
+
+function splitBubblePartsUncached(text: string): BubblePart[] {
   if (!text.trim()) return [];
   const parts: BubblePart[] = [];
   const pushText = (chunk: string) => {

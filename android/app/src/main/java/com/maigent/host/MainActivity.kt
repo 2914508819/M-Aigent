@@ -122,6 +122,7 @@ class MainActivity : Activity() {
     private lateinit var restartButton: Button
     private lateinit var downloadButton: Button
     private lateinit var sourceText: TextView
+    private lateinit var rescueText: TextView
     private lateinit var pullButton: Button
     private lateinit var progressBar: ProgressBar
 
@@ -457,11 +458,13 @@ class MainActivity : Activity() {
         // when Node will not start. Update auto-snapshots first.
         val rescueCard = card()
         rescueCard.addView(label("版本救援", 16f, textColor, bold = true))
-        rescueCard.addView(label(
-            "AB 槽位：更新写另一个槽，启动失败自动退回旧版。\n" +
-                SourcePull.slotSummary(this),
-            13f, secondary,
-        ).apply { setPadding(0, dp(8), 0, 0) })
+        // 3.4.1: keep a handle and refresh in refreshHome — the
+        // summary was baked at page build, so after a pull flipped
+        // slots the card still showed the pre-pull slot/version
+        // while the log already booted the new slot.
+        rescueText = label("", 13f, secondary)
+        rescueText.setPadding(0, dp(8), 0, 0)
+        rescueCard.addView(rescueText)
         val rescueRow = LinearLayout(this)
         rescueRow.orientation = LinearLayout.HORIZONTAL
         rescueRow.addView(
@@ -835,6 +838,11 @@ class MainActivity : Activity() {
                     append("\nAPK版本：${Components.APP_VERSION}（较源码旧，建议覆盖安装新版 APK）")
                 }
             }
+        }
+        if (::rescueText.isInitialized) {
+            rescueText.text =
+                "AB 槽位：更新写另一个槽，启动失败自动退回旧版。\n" +
+                    SourcePull.slotSummary(this)
         }
         pullButton.isEnabled = !pulling && !downloading && !busy
         pullButton.text = when {

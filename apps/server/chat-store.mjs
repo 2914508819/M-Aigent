@@ -1154,6 +1154,23 @@ export class ChatStore {
     });
   }
 
+  /** Titles for just these conversations (3.4.2): the status page
+   * polls every few seconds and only needs subagent node labels —
+   * listConversations() expanded every message of every conversation
+   * for that. Missing ids are simply absent from the map. */
+  conversationTitles(ids) {
+    return this._serialize(async () => {
+      const wanted = [...new Set((ids ?? []).filter((id) => typeof id === 'string' && id))];
+      if (!wanted.length) return { titles: {} };
+      const rows = this.db
+        .prepare(
+          `SELECT id, title FROM conversations WHERE id IN (${wanted.map(() => '?').join(',')})`,
+        )
+        .all(...wanted);
+      return { titles: Object.fromEntries(rows.map((row) => [row.id, row.title])) };
+    });
+  }
+
   getConversation(id) {
     return this._serialize(async () => {
       validateChatId(id, 'conversation.id');
@@ -1668,6 +1685,14 @@ export class ChatStore {
         const timestamp = new Date().toISOString();
         this._persistReplyGroup(anchorUserMessageId, group);
         this._mirrorReplyVersion(group, timestamp, anchorUserMessageId);
+        const anchorIndex = conversation.messages.findIndex(
+          (message) => message.id === anchorUserMessageId,
+        );
+        if (anchorIndex >= 0)
+          this._invalidateRollingSummaryFrom(
+            conversationId,
+            this._roundOfMessage(conversation.messages, anchorIndex),
+          );
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(timestamp, conversationId);
@@ -1787,6 +1812,59 @@ export class ChatStore {
     return index;
   }
 
+  // Round number (1-based, model-history numbering) of the message
+  // at `index`: rounds start at user messages among the messages
+  // modelHistory would keep (no receipts/failed/empty).
+  _roundOfMessage(messages, index) {
+    let round = 0;
+    for (let i = 0; i <= index && i < messages.length; i += 1) {
+      const message = messages[i];
+      if (
+        message.kind === 'receipt' ||
+        message.status === 'failed' ||
+        !(message.text?.trim() || message.attachments?.length)
+      )
+        continue;
+      if (message.role === 'user' || round === 0) round += 1;
+    }
+    return Math.max(1, round);
+  }
+
+  // Rolling-summary invalidation (3.4.2): history changed from
+  // `fromRound` on, so segments covering those rounds are stale and
+  // must not revive when the conversation regrows. Runs inside the
+  // caller's transaction.
+  _invalidateRollingSummaryFrom(id, fromRound) {
+    const row = this.db
+      .prepare('SELECT value FROM chat_metadata WHERE key = ?')
+      .get(`rolling_summary:${id}`);
+    if (!row) return;
+    let state;
+    try {
+      state = JSON.parse(row.value);
+    } catch {
+      return;
+    }
+    const segments = (Array.isArray(state?.segments) ? state.segments : []).filter(
+      (segment) => Number.isSafeInteger(segment?.toRound) && segment.toRound < fromRound,
+    );
+    if (segments.length === (state.segments?.length ?? 0)) return;
+    if (!segments.length) {
+      this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`rolling_summary:${id}`);
+      return;
+    }
+    this.db
+      .prepare('UPDATE chat_metadata SET value = ? WHERE key = ?')
+      .run(
+        JSON.stringify({
+          version: 1,
+          throughRound: segments[segments.length - 1].toRound,
+          segments,
+        }),
+        `rolling_summary:${id}`,
+      );
+  }
+
   _deleteConversationRows(id) {
     this._deleteMessageRows(
       this.db
@@ -1796,6 +1874,7 @@ export class ChatStore {
     );
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id);
+    this.db.prepare('DELETE FROM chat_metadata WHERE key = ?').run(`rolling_summary:${id}`);
     // Migration records reference conversation ids; keep them consistent so
     // a restart does not reject the database after a delete.
     for (const row of this.db.prepare('SELECT id, conversation_ids_json FROM migrations').all()) {
@@ -1905,6 +1984,7 @@ export class ChatStore {
       );
       return this._transaction(() => {
         this._deleteMessageRows(removed.map((message) => message.id));
+        this._invalidateRollingSummaryFrom(id, this._roundOfMessage(source.messages, index));
         this.db
           .prepare('UPDATE conversations SET updated_at = ? WHERE id = ?')
           .run(new Date().toISOString(), id);
@@ -1969,6 +2049,7 @@ export class ChatStore {
           this._persistReplyGroup(anchorUserMessageId, group);
         }
         this._deleteMessageRows(subsequent.map((message) => message.id));
+        this._invalidateRollingSummaryFrom(id, this._roundOfMessage(source.messages, index));
         this.db
           .prepare(
             'UPDATE messages SET text = ?, attachments_json = ?, payload_hash = ?, updated_at = ? WHERE id = ?',

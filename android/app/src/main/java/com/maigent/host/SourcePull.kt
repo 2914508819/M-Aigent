@@ -108,6 +108,27 @@ object SourcePull {
     fun pendingBoot(context: Context): Boolean =
         readSlotState(context).optBoolean("pendingBoot", false)
 
+    /**
+     * When the pending slot was flipped in (epoch ms), 0 when no slot
+     * is pending. The watchdog's boot-failure deadline must be measured
+     * from this stamp, NOT from the last Node (re)start: backoff
+     * restarts reset that clock every ~65s, so a 120s deadline based
+     * on it could never fire and a bad slot was relaunched forever
+     * (3.4.2). A pending state without a stamp (written before the
+     * stamp existed) is stamped now, so it still gets a deadline.
+     */
+    @Synchronized
+    fun pendingSince(context: Context): Long {
+        val state = readSlotState(context)
+        if (!state.optBoolean("pendingBoot", false)) return 0L
+        val since = state.optLong("pendingSince", 0L)
+        if (since > 0L) return since
+        val now = System.currentTimeMillis()
+        state.put("pendingSince", now)
+        writeSlotState(context, state)
+        return now
+    }
+
     /** Flip active slot. New slot must prove itself via health. */
     @Synchronized
     fun setActiveSlot(context: Context, slot: String, pending: Boolean = true) {
@@ -116,7 +137,7 @@ object SourcePull {
         state.put("active", slot)
         state.put("pendingBoot", pending)
         state.put("bootAttempts", 0)
-        state.put("pendingSince", System.currentTimeMillis())
+        state.put("pendingSince", if (pending) System.currentTimeMillis() else 0L)
         writeSlotState(context, state)
         BootLog.append(
             context,
@@ -131,6 +152,7 @@ object SourcePull {
         val state = readSlotState(context)
         if (!state.optBoolean("pendingBoot", false)) return
         state.put("pendingBoot", false)
+        state.put("pendingSince", 0L)
         state.put("lastGood", state.optString("active", "a"))
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
@@ -150,6 +172,7 @@ object SourcePull {
         if (lastGood == active || !slotReady(context, lastGood)) return false
         state.put("active", lastGood)
         state.put("pendingBoot", false)
+        state.put("pendingSince", 0L)
         state.put("bootAttempts", 0)
         writeSlotState(context, state)
         BootLog.append(

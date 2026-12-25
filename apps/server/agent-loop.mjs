@@ -371,7 +371,7 @@ export async function runAgentLoop({
       : {}),
   });
   if (
-    (rolling.report.newSegments.length || rolling.report.ancientMerged) &&
+    (rolling.report.newSegments.length || rolling.report.ancientMerged || rolling.report.invalidated) &&
     typeof onRollingSummaryState === 'function'
   ) {
     try {

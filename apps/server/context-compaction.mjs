@@ -374,6 +374,26 @@ export function rollingSummaryMessage(state) {
 }
 
 /**
+ * Drop every segment covering rounds from `fromRound` on (3.4.2).
+ * History edits/rollbacks/version switches change those rounds, so a
+ * segment summarising them would feed the model stale content — and
+ * when the edited round was the last summarised one, the summary
+ * swallowed the new question entirely (kept body was empty).
+ */
+export function invalidateRollingFrom(state, fromRound) {
+  const current = normalizeRollingState(state);
+  const segments = current.segments.filter((segment) => segment.toRound < fromRound);
+  return {
+    state: {
+      version: 1,
+      segments,
+      throughRound: segments.length ? segments[segments.length - 1].toRound : 0,
+    },
+    invalidated: segments.length !== current.segments.length,
+  };
+}
+
+/**
  * Apply + extend the rolling summary for one send.
  * `summarize(transcript, systemPrompt)` returns summary text or throws.
  * Returns { messages, state, report } — state is the (possibly new)
@@ -392,10 +412,17 @@ export async function applyRollingSummary(messages, { summarize, state, ...optio
   const body = messages.slice(systemEnd);
   const rounds = splitRounds(body);
   const totalRounds = rounds.length;
-  let current = normalizeRollingState(state);
-  if (current.throughRound > totalRounds) current = normalizeRollingState(null);
+  // The final round is the question being answered: a segment must
+  // never cover it. Edit/regenerate truncates history to that round,
+  // and throughRound == totalRounds used to keep the segment and
+  // send an empty kept body — the new question never reached the
+  // model (3.4.2). Dropping here also covers any state/history
+  // mismatch; report.invalidated tells the caller to persist.
+  const invalidated = invalidateRollingFrom(state, Math.max(1, totalRounds));
+  let current = totalRounds ? invalidated.state : normalizeRollingState(null);
   const report = {
     applied: current.segments.length > 0,
+    invalidated: invalidated.invalidated,
     newSegments: [],
     degraded: false,
     ancientMerged: false,

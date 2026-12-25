@@ -109,8 +109,14 @@ class HostService : Service() {
             val sinceStart = System.currentTimeMillis() - lastNodeStartAt
             val backoffMs = minOf(60_000L, 5_000L shl minOf(unhealthyStreak, 4))
             // A/B: pending slot never came up within 2 minutes of
-            // trying -> flip back to last good slot and boot that.
-            if (SourcePull.pendingBoot(this) && sinceStart > 120_000 &&
+            // being flipped in -> flip back to last good slot and
+            // boot that. The deadline runs from pendingSince, not
+            // sinceStart: the backoff restart below resets
+            // lastNodeStartAt every ~65s, so sinceStart could never
+            // pass 120s and this fallback never fired (3.4.2).
+            val pendingSince = SourcePull.pendingSince(this)
+            if (pendingSince > 0L &&
+                System.currentTimeMillis() - pendingSince > 120_000 &&
                 SourcePull.fallbackSlot(this)
             ) {
                 stopService(Intent(this, NodeService::class.java))

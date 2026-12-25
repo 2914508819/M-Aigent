@@ -2227,8 +2227,11 @@ export async function createApp(options = {}) {
                 // conversation titles, not raw ids.
                 let titles = new Map();
                 try {
-                  const { conversations } = await chatStore.listConversations();
-                  titles = new Map(conversations.map((c) => [c.id, c.title]));
+                  const ids = records.flatMap((item) =>
+                    [item.parentConversationId, item.conversationId].filter(Boolean),
+                  );
+                  const { titles: byId } = await chatStore.conversationTitles(ids);
+                  titles = new Map(Object.entries(byId));
                 } catch {}
                 return records.map((item) => ({
                   ...item,
@@ -2716,6 +2719,12 @@ export async function createApp(options = {}) {
           const [, , , conversationId, attachmentId] = pathname.split('/');
           const resolved = await attachmentStore.resolve(conversationId, attachmentId);
           if (!resolved) throw new AppError(404, 'ATTACHMENT_NOT_FOUND', '未找到该附件。');
+          if (resolved.lost)
+            throw new AppError(
+              410,
+              'ATTACHMENT_BODY_LOST',
+              '该 JSON 附件原文已被旧版本覆盖，请重新上传。',
+            );
           serveMediaFile(request, response, {
             file: resolved.file,
             size: resolved.size,
@@ -3150,7 +3159,7 @@ export async function createApp(options = {}) {
                     keepRecentRounds: toolSettings.summaryKeepRecentRounds,
                   },
                 );
-                if (rolling.report.newSegments.length || rolling.report.ancientMerged)
+                if (rolling.report.newSegments.length || rolling.report.ancientMerged || rolling.report.invalidated)
                   await rollingProps
                     .onRollingSummaryState(rolling.state)
                     .catch(() => {});

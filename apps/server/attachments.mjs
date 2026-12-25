@@ -6,7 +6,11 @@ import { AppError } from './errors.mjs';
 
 // Attachment store: uploaded bytes live under
 // <dataDirectory>/attachments/<conversationId>/<id><ext> with a JSON
-// sidecar. Messages only carry the reference {id,name,mime,size,kind}.
+// sidecar at <id>.meta.json — a disjoint namespace, because the old
+// <id>.json sidecar overwrote the body of .json uploads (3.4.2).
+// Legacy <id>.json sidecars still read; a legacy .json attachment
+// whose body was overwritten reports lost instead of serving the
+// metadata as the file. Messages only carry {id,name,mime,size,kind}.
 // Serving is read-only, whitelist-typed, and Range-capable so video
 // seeking works. Project media (tool-generated files) is served from
 // inside the conversation's project directory only.
@@ -169,18 +173,26 @@ export class AttachmentStore {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFile(path.join(dir, `${id}${ext}`), buffer, { mode: 0o600 });
     const ref = { id, name, mime: type.mime, size: buffer.length, kind: type.kind };
-    await writeFile(path.join(dir, `${id}.json`), JSON.stringify({ ...ref, ext }), {
+    await writeFile(path.join(dir, `${id}.meta.json`), JSON.stringify({ ...ref, ext }), {
       mode: 0o600,
     });
     return ref;
   }
 
-  async #meta(conversationId, id) {
+  /** Meta + on-disk layout ('meta' = <id>.meta.json, 'legacy' =
+   * <id>.json sidecar from before 3.4.2). */
+  async #metaEntry(conversationId, id) {
     if (!SAFE_ID.test(id)) return null;
-    try {
-      const meta = JSON.parse(
-        await readFile(path.join(this.#dir(conversationId), `${id}.json`), 'utf8'),
-      );
+    for (const [layout, fileName] of [
+      ['meta', `${id}.meta.json`],
+      ['legacy', `${id}.json`],
+    ]) {
+      let meta;
+      try {
+        meta = JSON.parse(await readFile(path.join(this.#dir(conversationId), fileName), 'utf8'));
+      } catch {
+        continue;
+      }
       // Whitelist types plus generic uploads (clean ext or none,
       // octet-stream / apk mime recorded at save time).
       const generic =
@@ -189,16 +201,24 @@ export class AttachmentStore {
           meta.mime,
         );
       if (meta.id !== id || (!ATTACHMENT_TYPES.has(meta.ext) && !generic)) return null;
-      return meta;
-    } catch {
-      return null;
+      return { meta, layout };
     }
+    return null;
+  }
+
+  async #meta(conversationId, id) {
+    return (await this.#metaEntry(conversationId, id))?.meta ?? null;
   }
 
   /** Absolute file path + ref, or null. Never escapes the store. */
   async resolve(conversationId, id) {
-    const meta = await this.#meta(conversationId, id);
-    if (!meta) return null;
+    const entry = await this.#metaEntry(conversationId, id);
+    if (!entry) return null;
+    const { meta, layout } = entry;
+    // Legacy .json upload: body and sidecar shared <id>.json, the
+    // sidecar write won, the original bytes are gone. Say so instead
+    // of serving metadata as the file.
+    if (layout === 'legacy' && meta.ext === '.json') return { lost: true, ref: meta };
     const file = path.join(this.#dir(conversationId), `${id}${meta.ext}`);
     if (!inside(this.root, file)) return null;
     try {
@@ -216,7 +236,7 @@ export class AttachmentStore {
   async readImage(conversationId, ref) {
     if (!ref || typeof ref !== 'object' || ref.kind !== 'image') return null;
     const resolved = await this.resolve(conversationId, ref.id);
-    if (!resolved) return null;
+    if (!resolved || resolved.lost) return null;
     if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(resolved.ref.mime))
       return null;
     const buffer = await readFile(resolved.file);
@@ -234,15 +254,20 @@ export class AttachmentStore {
     if (!SAFE_ID.test(sourceId) || !SAFE_ID.test(targetId) || !ids?.length) return;
     const targetDir = this.#dir(targetId);
     for (const id of ids) {
-      const meta = await this.#meta(sourceId, id);
-      if (!meta) continue;
+      const entry = await this.#metaEntry(sourceId, id);
+      if (!entry) continue;
+      const { meta, layout } = entry;
       await mkdir(targetDir, { recursive: true, mode: 0o700 });
-      await cp(
-        path.join(this.#dir(sourceId), `${id}${meta.ext}`),
-        path.join(targetDir, `${id}${meta.ext}`),
-        { force: false, errorOnExist: false },
-      ).catch(() => {});
-      await cp(path.join(this.#dir(sourceId), `${id}.json`), path.join(targetDir, `${id}.json`), {
+      // Legacy lost .json: only the sidecar exists; copying it as the
+      // body would resurrect metadata-as-file in the branch.
+      if (!(layout === 'legacy' && meta.ext === '.json'))
+        await cp(
+          path.join(this.#dir(sourceId), `${id}${meta.ext}`),
+          path.join(targetDir, `${id}${meta.ext}`),
+          { force: false, errorOnExist: false },
+        ).catch(() => {});
+      const metaName = layout === 'meta' ? `${id}.meta.json` : `${id}.json`;
+      await cp(path.join(this.#dir(sourceId), metaName), path.join(targetDir, metaName), {
         force: false,
         errorOnExist: false,
       }).catch(() => {});
@@ -262,7 +287,9 @@ export class AttachmentStore {
     }
     const wanted = new Set(ids);
     for (const name of names) {
-      const id = name.replace(/\.[^.]+$/, '');
+      const id = name.endsWith('.meta.json')
+        ? name.slice(0, -'.meta.json'.length)
+        : name.replace(/\.[^.]+$/, '');
       if (wanted.has(id)) await rm(path.join(dir, name), { force: true }).catch(() => {});
     }
   }

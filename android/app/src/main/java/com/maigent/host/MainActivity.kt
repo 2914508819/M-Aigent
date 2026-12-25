@@ -1130,7 +1130,7 @@ class MainActivity : Activity() {
             .setTitle("手动切换启动槽位")
             .setMessage(
                 SourcePull.slotSummary(this) +
-                    "\n\n切到槽位 ${other.uppercase()}（${SourcePull.slotVersion(this, other)}）？服务将停止，切换后手动启动；启动失败会自动退回。",
+                    "\n\n切到槽位 ${other.uppercase()}（${SourcePull.slotVersion(this, other)}）？服务将停止，切换后手动启动；启动失败会自动退回。该槽位会被手动保留，之后的更新不会覆盖它。",
             )
             .setPositiveButton("切换") { _, _ ->
                 io.execute {
@@ -1138,7 +1138,7 @@ class MainActivity : Activity() {
                     stopService(Intent(this, NodeService::class.java))
                     healthy = false
                     waitServiceStopped()
-                    SourcePull.setActiveSlot(this, other)
+                    SourcePull.setActiveSlot(this, other, manual = true)
                     runOnUiThread {
                         refreshHome()
                         toast("已切到槽位 ${other.uppercase()}，点启动")
@@ -1246,7 +1246,7 @@ class MainActivity : Activity() {
     private fun pullAndBuild() {
         if (pulling || downloading) return
         try {
-            SourcePull.checkInactiveSlotWritable(this)
+            SourcePull.checkPromoteTargetWritable(this)
         } catch (e: Exception) {
             toast(e.message ?: "新槽位尚未确认健康")
             BootLog.append(this, "拉取构建被拦：${e.message}")

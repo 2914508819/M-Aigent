@@ -36,7 +36,7 @@ const close = () => { gw.close(); ui.close(); setTimeout(() => process.exit(0), 
 process.on('SIGTERM', close); process.on('SIGINT', close);
 `;
 
-test('3.3.6 网关大请求体放行，管理请求仍限 1MB', async (t) => {
+test('3.3.6 网关大请求体放行，管理请求仍限 1MB', { skip: process.platform === 'android' ? '嵌入式 Node 无子进程 shebang 执行，桌面 CI 覆盖' : false }, async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'maigent-v336-'));
   const binary = path.join(root, 'fixture-node');
   await writeFile(binary, fixtureScript, { mode: 0o755 });
@@ -128,7 +128,7 @@ test('3.3.6 错误透出：超限说清、上游原因带上', async (t) => {
 test('3.3.6 钉：版本同步、网关上限独立', async () => {
   const root = new URL('..', import.meta.url);
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
-  assert.equal(pkg.version, '3.4.6');
+  assert.equal(pkg.version, '3.4.7');
   const runtime = await readFile(new URL('apps/server/magpie-runtime.mjs', root), 'utf8');
   assert.match(runtime, /MAX_GATEWAY_REQUEST_BYTES = 64 \* 1024 \* 1024/);
   assert.match(runtime, /gateway \? MAX_GATEWAY_REQUEST_BYTES : MAX_REQUEST_BYTES/);

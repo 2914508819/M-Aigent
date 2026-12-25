@@ -58,7 +58,7 @@ test('确认核对 nonce 与旧进程 bootId，不只版本号', async () => {
   // manual switch / rollback to an old slot can still confirm;
   // a nonce-capable slot with none minted yet matches nothing.
   assert.match(pull, /private fun supportsBootNonce\(version: String\?\): Boolean/);
-  assert.match(pull, /val want = listOf\(3, 4, 4\)/);
+  assert.match(pull, /versionAtLeast\(version, listOf\(3, 4, 4\)\)/);
   assert.match(pull, /return state\.optString\("pendingNonce"\)/);
 });
 
@@ -120,13 +120,13 @@ test('同版本号、标识不符的旧进程不能确认新槽；标识相符�
 
   for (const health of [oldWithOtherNonce, oldWithoutNonce, fresh]) {
     assert.equal(health.service, 'm-aigent');
-    assert.equal(health.version, '3.4.6');
+    assert.equal(health.version, '3.4.7');
   }
   assert.equal(oldWithoutNonce.bootNonce, null);
   assert.equal(fresh.bootNonce, expectedNonce);
 
   const expectation = {
-    expectedVersion: '3.4.6',
+    expectedVersion: '3.4.7',
     expectedNonce,
     staleBootId: oldWithOtherNonce.bootId,
   };
@@ -137,16 +137,16 @@ test('同版本号、标识不符的旧进程不能确认新槽；标识相符�
   assert.equal(confirmMatches(fresh, expectation), true);
   // Legacy pending slot (no nonce check): the pre-start process is
   // still excluded by bootId, a fresh process confirms by version.
-  const legacy = { expectedVersion: '3.4.6', expectedNonce: null, staleBootId: oldWithoutNonce.bootId };
+  const legacy = { expectedVersion: '3.4.7', expectedNonce: null, staleBootId: oldWithoutNonce.bootId };
   assert.equal(confirmMatches(oldWithoutNonce, legacy), false);
   assert.equal(confirmMatches(fresh, legacy), true);
 });
 
-test('版本钉 3.4.6 / 346', async () => {
+test('版本钉 3.4.7 / 347', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.6');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 346/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.6"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="346"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.6"/);
+  assert.equal(pkg.version, '3.4.7');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 347/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.7"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="347"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.7"/);
 });

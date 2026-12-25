@@ -190,17 +190,31 @@ object SourcePull {
     fun expectedBootVersion(context: Context): String? =
         if (pendingBoot(context)) slotVersion(context, activeSlot(context)) else null
 
-    /** True when [version] is >= 3.4.4, i.e. its server echoes the boot nonce. */
-    private fun supportsBootNonce(version: String?): Boolean {
+    private fun versionAtLeast(version: String?, want: List<Int>): Boolean {
         val parts = version?.split('.')?.map { it.toIntOrNull() ?: return false }
             ?: return false
-        val want = listOf(3, 4, 4)
         for (i in want.indices) {
             val part = parts.getOrElse(i) { 0 }
             if (part != want[i]) return part > want[i]
         }
         return true
     }
+
+    /** True when [version] is >= 3.4.4, i.e. its server echoes the boot nonce. */
+    private fun supportsBootNonce(version: String?): Boolean =
+        versionAtLeast(version, listOf(3, 4, 4))
+
+    /**
+     * True when [version] is >= 3.4.5, i.e. its server echoes the
+     * buildId stamp in /api/health. Older trees promoted by a
+     * >= 3.4.5 host carry a stamp their server cannot echo
+     * (3.4.7): requiring it made a manually switched / rolled
+     * back old slot unconfirmable, so the watchdog flipped back
+     * to the newest slot and the next update overwrote the old
+     * one — slots always ended up as the latest two versions.
+     */
+    private fun supportsBuildId(version: String?): Boolean =
+        versionAtLeast(version, listOf(3, 4, 5))
 
     /**
      * Boot-instance nonce the pending slot's process must echo in
@@ -250,12 +264,19 @@ object SourcePull {
         if (expectedVersion != null && health.version != expectedVersion) return false
         val expectedNonce = expectedBootNonce(context)
         if (expectedNonce != null && health.bootNonce != expectedNonce) return false
-        // buildId (3.4.5): when the pending slot carries a stamp,
-        // the answering process must echo it. Slots stamped by a
-        // pre-3.4.5 promote have no stamp; nonce+version guard
-        // those. A >=3.4.5 slot always has a stamp (promote writes
-        // it), so same-version rebuilds are told apart.
-        val expectedBuildId = slotBuildId(context, state.optString("active", "a"))
+        // buildId (3.4.5): when the pending slot carries a stamp
+        // AND its server can echo it (>= 3.4.5), the answering
+        // process must echo it, so same-version rebuilds are told
+        // apart. An older tree stamped by a newer host cannot
+        // echo it (3.4.7): version + stale-bootId exclusion guard
+        // those, like the boot nonce above — otherwise a manual
+        // switch to an old slot could never confirm and always
+        // fell back to the newest slot.
+        val expectedBuildId = if (supportsBuildId(expectedVersion)) {
+            slotBuildId(context, state.optString("active", "a"))
+        } else {
+            null
+        }
         if (expectedBuildId != null && health.buildId != expectedBuildId) return false
         val staleBootId = state.optString("staleBootId")
         if (staleBootId.isNotBlank() && health.bootId == staleBootId) return false
@@ -283,12 +304,49 @@ object SourcePull {
         )
     }
 
+    /**
+     * Slot the user manually switched to (3.4.7): an update must
+     * never overwrite it. Without this, A/B rotation alone meant
+     * two updates after a manual switch replaced the chosen slot,
+     * so the slots always locked onto the latest two versions.
+     * The pin moves when the user manually switches again.
+     */
+    fun pinnedSlot(context: Context): String? =
+        readSlotState(context).optString("pinnedSlot")
+            .takeIf { it == "a" || it == "b" }
+
+    /**
+     * Guard for update writes (pull promote, local update): the
+     * inactive-slot guard above, plus the manually pinned slot
+     * is never the overwrite target. Snapshot rollback is an
+     * explicit manual rescue and stays exempt.
+     */
+    fun checkPromoteTargetWritable(context: Context) {
+        checkInactiveSlotWritable(context)
+        val target = otherSlot(activeSlot(context))
+        if (pinnedSlot(context) == target) {
+            error(
+                "槽位 ${target.uppercase()}（${slotVersion(context, target) ?: ""}）是手动切换保留的，" +
+                    "更新不能覆盖它。先手动切回该槽位再更新（新版写另一槽），" +
+                    "或手动切到另一槽位解除保留。",
+            )
+        }
+    }
+
     /** Flip active slot. New slot must prove itself via health. */
     @Synchronized
-    fun setActiveSlot(context: Context, slot: String, pending: Boolean = true) {
+    fun setActiveSlot(
+        context: Context,
+        slot: String,
+        pending: Boolean = true,
+        manual: Boolean = false,
+    ) {
         ensureSlots(context)
         val state = readSlotState(context)
         state.put("active", slot)
+        // Manual switch pins the chosen slot (3.4.7): updates
+        // write the other slot and must not replace this one.
+        if (manual) state.put("pinnedSlot", slot)
         state.put("pendingBoot", pending)
         state.put("bootAttempts", 0)
         // Deadline clock starts at first actual start, not at flip.
@@ -389,10 +447,12 @@ object SourcePull {
 
     fun slotSummary(context: Context): String {
         val active = activeSlot(context)
+        val pinned = pinnedSlot(context)
         fun line(slot: String) =
             "槽位 ${slot.uppercase()}：${slotVersion(context, slot) ?: "空"}" +
                 (slotBuildId(context, slot)?.let { " · $it" } ?: "") +
-                if (slot == active) "（当前启动${if (pendingBoot(context)) "，待确认" else ""}）" else ""
+                (if (slot == active) "（当前启动${if (pendingBoot(context)) "，待确认" else ""}）" else "") +
+                if (slot == pinned) "（手动保留）" else ""
         return line("a") + "\n" + line("b")
     }
 
@@ -760,7 +820,7 @@ object SourcePull {
     fun promote(context: Context) {
         val staging = nextDir(context)
         check(File(staging, "apps/server/server.mjs").isFile) { "暂存源码不完整" }
-        checkInactiveSlotWritable(context)
+        checkPromoteTargetWritable(context)
         // 3.4.0 A/B: auto snapshot, write inactive slot, flip.
         // The running slot is never overwritten; if the new slot
         // fails its first health check, watchdog flips back.

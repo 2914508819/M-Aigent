@@ -106,7 +106,7 @@ object LocalUpdate {
         check(hash.equals(expectedSha256.trim(), ignoreCase = true)) {
             "SHA-256 不一致（包可能被换过），先重新 inspect"
         }
-        SourcePull.checkInactiveSlotWritable(context)
+        SourcePull.checkPromoteTargetWritable(context)
         val record = JSONObject()
             .put("state", "installing")
             .put("archive", archive.absolutePath)

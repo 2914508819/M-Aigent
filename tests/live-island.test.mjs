@@ -129,9 +129,9 @@ test('3.2.5: 岛展开不跳 App、BigPicture 不降级、强制态粘性、dump
   assert.match(main, /cloudStale/);
   assert.match(main, /云端缓存延迟/);
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.6');
+  assert.equal(pkg.version, '3.4.7');
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3.4.6"/);
+  assert.match(comps, /APP_VERSION = "3.4.7"/);
 });
 
 test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐源头', async () => {
@@ -155,7 +155,7 @@ test('3.2.6: 岛退步兼容——状态可见、点开预览小窗、闪屏掐�
   assert.match(preview, /onPause/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
   assert.match(manifest, /VScreenPreviewActivity/);
-  assert.match(manifest, /android:versionCode="343"/);
+  assert.match(manifest, /android:versionCode="347"/);
   const bar = await read('android/app/src/main/java/com/maigent/host/FloatingBar.kt');
   assert.doesNotMatch(bar, /updateViewLayout\(view, layout\)\s*\n\s*else/);
   assert.match(bar, /BAR_UPDATE_MS = 4_000L/);

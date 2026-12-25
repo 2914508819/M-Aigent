@@ -38,13 +38,15 @@ test('新槽未确认健康前禁止更新/回滚覆盖保底槽', async () => {
   assert.match(pull, /if \(lastGood == active \|\| !slotReady\(context, lastGood\)\) return/);
   // Both inactive-slot writers are guarded.
   const promote = pull.slice(pull.indexOf('fun promote('));
-  assert.match(promote, /checkInactiveSlotWritable\(context\)/);
+  // 3.4.7: promote guard = inactive guard + manual-pin guard.
+  assert.match(promote, /checkPromoteTargetWritable\(context\)/);
+  assert.match(pull, /fun checkPromoteTargetWritable[\s\S]*?checkInactiveSlotWritable\(context\)/);
   const rollback = pull.slice(pull.indexOf('fun rollbackTo('), pull.indexOf('fun diffSummary('));
   assert.match(rollback, /checkInactiveSlotWritable\(context\)/);
   // UI refuses before wasting a download.
   const main = await host('MainActivity.kt');
   const pullBuild = main.slice(main.indexOf('private fun pullAndBuild()'));
-  assert.match(pullBuild, /SourcePull\.checkInactiveSlotWritable\(this\)/);
+  assert.match(pullBuild, /SourcePull\.checkPromoteTargetWritable\(this\)/);
 });
 
 test('健康确认核对运行版本，不只服务名', async () => {
@@ -63,11 +65,11 @@ test('健康确认核对运行版本，不只服务名', async () => {
   assert.match(await read('apps/server/app.mjs'), /service: 'm-aigent',\n\s+bootId,\n\s+rootDirectory: adapter\.rootDirectory,\n\s+version: APP_VERSION,/);
 });
 
-test('版本钉 3.4.6 / 346', async () => {
+test('版本钉 3.4.7 / 347', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.4.6');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 346/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.6"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="346"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.6"/);
+  assert.equal(pkg.version, '3.4.7');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 347/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.4.7"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="347"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.4.7"/);
 });

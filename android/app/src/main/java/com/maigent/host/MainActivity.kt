@@ -40,7 +40,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -2017,7 +2016,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { leftMargin = dp(12) })
         appCard.addView(phoneControlRow)
-        // 定位模式三档滑动开关 (3.5.5): 控件树 | 自动 | OCR识别,
+        // 定位模式三档 (3.5.5 滑动开关，3.5.8 改三按钮): 控件树 | 自动 | OCR识别,
         // default 自动. Only the user switches; AI cannot.
         val locateTexts = LinearLayout(this)
         locateTexts.orientation = LinearLayout.VERTICAL
@@ -2033,42 +2032,33 @@ class MainActivity : Activity() {
             "自动（默认）：先控件树匹配，找不到自动用 ML Kit OCR 文字框兜底（OCR 为下载组件，未下载时如实报错）。",
             "OCR识别：只用 ML Kit OCR 文字框定位，不查控件树。适合控件树读不到的界面（需先拉取 OCR 组件）。",
         )
-        val locateLabelRow = LinearLayout(this)
-        locateLabelRow.orientation = LinearLayout.HORIZONTAL
-        val locateLabelViews = locateLabels.map { name ->
-            label(name, 13f, secondary, bold = true).apply {
-                gravity = Gravity.CENTER
-            }.also {
-                locateLabelRow.addView(it, LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            }
-        }
+        // 定位模式三档按钮 (3.5.8): segmented buttons replace the
+        // 3.5.5 slider — tap a档 to switch, current档 highlighted.
+        val locateButtonRow = LinearLayout(this)
+        locateButtonRow.orientation = LinearLayout.HORIZONTAL
+        val locateButtons = mutableListOf<Button>()
         fun refreshLocate(mode: Int) {
             locateDesc.text = locateDescs[mode]
-            locateLabelViews.forEachIndexed { index, view ->
-                view.setTextColor(if (index == mode) textColor else secondary)
+            locateButtons.forEachIndexed { index, button ->
+                button.background = rounded(if (index == mode) purple else inset, 12)
+                button.setTextColor(if (index == mode) Color.WHITE else purple)
             }
         }
-        val locateSlider = SeekBar(this).apply {
-            max = 2
-            progress = Prefs.locateMode(this@MainActivity)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        Prefs.setLocateMode(this@MainActivity, value)
-                        refreshLocate(value)
-                    }
-                }
-                override fun onStartTrackingTouch(bar: SeekBar?) {}
-                override fun onStopTrackingTouch(bar: SeekBar?) {
-                    toast("定位模式：${locateLabels[Prefs.locateMode(this@MainActivity)]}")
-                }
+        locateLabels.forEachIndexed { index, name ->
+            val button = ghostButton(name) {
+                Prefs.setLocateMode(this@MainActivity, index)
+                refreshLocate(index)
+                toast("定位模式：${locateLabels[index]}")
+            }
+            locateButtons.add(button)
+            locateButtonRow.addView(button, buttonParams(0, 1f).apply {
+                if (index > 0) leftMargin = dp(6)
+                if (index < locateLabels.lastIndex) rightMargin = dp(6)
             })
         }
-        appCard.addView(locateSlider, LinearLayout.LayoutParams(
+        appCard.addView(locateButtonRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(4) })
-        appCard.addView(locateLabelRow)
+        ).apply { topMargin = dp(8) })
         refreshLocate(Prefs.locateMode(this))
         appCard.addView(label("服务地址", 13f, secondary)
             .apply { setPadding(0, dp(12), 0, dp(6)) })

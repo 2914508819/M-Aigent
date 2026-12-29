@@ -24,6 +24,7 @@ import {
   ownBridgeToolDefinitions,
 } from './own-bridge.mjs';
 import { subagentToolDefinitions } from './subagent-tools.mjs';
+import { ConnectorStore, githubToolDefinitions } from './connectors.mjs';
 import {
   SYSTEM_BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
@@ -92,14 +93,10 @@ export async function createCapabilityService(options) {
       ? createSkillImporter({ dataDirectory, fetchImpl: options.skillImportFetch })
       : null);
   const skills = new SkillRegistry({
-    roots:
-      options.skillRoots ??
-      [
-        ...(config.skills ?? [{ id: 'bundled', directory: bundledSkills }]),
-        ...(skillImporter
-          ? [{ id: 'imported', directory: skillImporter.importedDirectory }]
-          : []),
-      ],
+    roots: options.skillRoots ?? [
+      ...(config.skills ?? [{ id: 'bundled', directory: bundledSkills }]),
+      ...(skillImporter ? [{ id: 'imported', directory: skillImporter.importedDirectory }] : []),
+    ],
   });
   const mcp = new McpConnections();
   const journal = options.journal ?? new ToolJournal({ dataDirectory });
@@ -135,6 +132,9 @@ export async function createCapabilityService(options) {
     };
   };
   const toolSettings = options.toolSettings ?? new ToolSettingsStore(dataDirectory);
+  // Connector framework (3.5.8): external services behind a
+  // per-connector switch + local-only credentials. GitHub first.
+  const connectors = options.connectors ?? new ConnectorStore(dataDirectory);
   // Host-side project directory resolution for workspace tools. The model
   // only ever supplies paths relative to this directory.
   const resolveProjectDirectory = async (projectId) => {
@@ -366,6 +366,18 @@ export async function createCapabilityService(options) {
         runtime.registerBuiltin(definition);
     for (const definition of ownBridgeToolDefinitions(ownBridgeClient))
       runtime.registerBuiltin(definition);
+    for (const definition of githubToolDefinitions({
+      store: connectors,
+      resolveProjectDirectory,
+      fetchImpl: options.connectorFetch,
+      ...(options.connectorRunTests ? { runTests: options.connectorRunTests } : {}),
+      // Connector activity is island-visible via host notify;
+      // desktop/no-host runs skip silently.
+      notifyActivity: async (text) => {
+        await ownBridgeClient.invoke('host.notify', { title: '连接器活动', text });
+      },
+    }))
+      runtime.registerBuiltin(definition);
     for (const server of options.mcpServers ?? config.mcpServers ?? []) {
       try {
         await mcp.connect(server);
@@ -395,6 +407,9 @@ export async function createCapabilityService(options) {
       process.env.MAIGENT_BRIDGE_TOKEN_FILE ||
       process.env.MAIGENT_EMBEDDED_ANDROID === '1',
     );
+    const connectorGates = {};
+    for (const entry of await connectors.publicList())
+      connectorGates[entry.id] = { enabled: entry.enabled, configured: entry.configured };
     return (await runtime.listTools()).map((tool) => {
       const definition = tool.definition ?? {};
       const isMcp = tool.reference.kind === 'mcp';
@@ -427,17 +442,40 @@ export async function createCapabilityService(options) {
         ...(definition.approvalPrompt ? { approvalPrompt: definition.approvalPrompt } : {}),
         // Own-bridge tools are unavailable until the host is configured;
         // the stored enable preference is preserved separately for the UI.
-        available: isBridge ? ownBridgeConfigured : true,
+        ...(definition.connector ? { connector: definition.connector } : {}),
+        available: isBridge
+          ? ownBridgeConfigured
+          : definition.connector
+            ? Boolean(
+                connectorGates[definition.connector]?.enabled &&
+                connectorGates[definition.connector]?.configured,
+              )
+            : true,
         ...(isBridge && !ownBridgeConfigured
           ? {
               unavailableReason:
                 '自有桥宿主尚未接入：真机能力待宿主 App，配置宿主地址与 token 后检测。',
             }
-          : {}),
+          : definition.connector &&
+              !(
+                connectorGates[definition.connector]?.enabled &&
+                connectorGates[definition.connector]?.configured
+              )
+            ? {
+                unavailableReason: connectorGates[definition.connector]?.configured
+                  ? '连接器开关是关的，AI 不能自己打开；请用户在设置页「连接器」里打开。'
+                  : '连接器未连接：请用户在设置页「连接器」里填写凭据并打开开关。',
+              }
+            : {}),
         enabledPreference: settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true,
         enabled:
           (settings.tools[key]?.enabled ?? definition.defaultEnabled ?? true) &&
-          (!isBridge || ownBridgeConfigured),
+          (!isBridge || ownBridgeConfigured) &&
+          (!definition.connector ||
+            Boolean(
+              connectorGates[definition.connector]?.enabled &&
+              connectorGates[definition.connector]?.configured,
+            )),
       };
     });
   }
@@ -448,7 +486,7 @@ export async function createCapabilityService(options) {
     // Keep overrides for tools that are not currently registered (e.g. an
     // MCP server that is offline) so re-enabling later is not lost.
     for (const [key, value] of Object.entries(settings.tools)) tools[key] ??= value;
-    return { ...publicToolSettings(settings), tools };
+    return { ...publicToolSettings(settings), tools, connectors: await connectors.publicList() };
   }
   return {
     runtime,
@@ -458,6 +496,7 @@ export async function createCapabilityService(options) {
     mcp,
     journal,
     toolSettings,
+    connectors,
     personaMemory,
     resolveContext,
     resolveProjectDirectory,
@@ -478,7 +517,18 @@ export async function createCapabilityService(options) {
       return mergedToolSettings();
     },
     async updateToolSettings(patch) {
-      await toolSettings.update(patch);
+      const { connectors: connectorPatches, ...rest } = patch ?? {};
+      if (connectorPatches !== undefined) {
+        if (
+          !connectorPatches ||
+          typeof connectorPatches !== 'object' ||
+          Array.isArray(connectorPatches)
+        )
+          throw new AppError(400, 'INVALID_CONNECTOR_PATCH', 'connectors 应为对象。');
+        for (const [id, connectorPatch] of Object.entries(connectorPatches))
+          await connectors.update(id, connectorPatch);
+      }
+      if (Object.keys(rest).length) await toolSettings.update(rest);
       return mergedToolSettings();
     },
     ownBridgeStatus(force = false) {
@@ -562,6 +612,7 @@ export async function createCapabilityService(options) {
         mcpConnections: mcp.listConnections(),
         diagnostics: failures,
         ownBridge: publicToolSettings(settings).ownBridge,
+        connectors: await connectors.publicList(),
         approvalMode: settings.approvalMode,
         permissionMode: settings.permissionMode,
         toolsEnabledDefault: settings.toolsEnabledDefault,

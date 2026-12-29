@@ -27,10 +27,17 @@ test('定位模式三档，默认自动', async () => {
 test('phoneOps 覆盖点按/滑动/输入/按键/启动/root/虚拟屏动作', async () => {
   const caps = await host('Capabilities.kt');
   for (const id of [
-    'host.ui.tap', 'host.ui.swipe', 'host.ui.input', 'host.ui.key',
-    'host.app.launch', 'host.root.exec', 'host.vscreen.tap',
-    'host.vscreen.type', 'host.vscreen.launch',
-  ]) assert.ok(caps.includes(`"${id}"`), id);
+    'host.ui.tap',
+    'host.ui.swipe',
+    'host.ui.input',
+    'host.ui.key',
+    'host.app.launch',
+    'host.root.exec',
+    'host.vscreen.tap',
+    'host.vscreen.type',
+    'host.vscreen.launch',
+  ])
+    assert.ok(caps.includes(`"${id}"`), id);
   const phoneOps = caps.slice(caps.indexOf('val phoneOps'));
   // Read-only looking must stay outside the gate.
   for (const id of ['host.ui.dump', 'host.ui.screenshot', 'host.ui.ocr', 'host.ui.locate'])
@@ -41,9 +48,7 @@ test('桥 invoke 总闸拦截在分发之前，health 暴露开关真相', async
   const bridge = await host('BridgeServer.kt');
   assert.match(bridge, /capability in Capabilities\.phoneOps/);
   assert.match(bridge, /PHONE_CONTROL_DISABLED/);
-  assert.ok(
-    bridge.indexOf('PHONE_CONTROL_DISABLED') < bridge.indexOf('return when (capability)'),
-  );
+  assert.ok(bridge.indexOf('PHONE_CONTROL_DISABLED') < bridge.indexOf('return when (capability)'));
   assert.match(bridge, /put\("phoneControlEnabled", Prefs\.phoneControlEnabled\(context\)\)/);
   assert.match(bridge, /put\("locateMode", Prefs\.locateMode\(context\)\)/);
 });
@@ -71,12 +76,13 @@ test('定位链路按档位：控件树不跑 OCR，OCR档不查树，自动兜�
   assert.match(svc, /fun tapByTextLocate/);
 });
 
-test('设置页：总闸开关 + 三档滑动选择器', async () => {
+test('设置页：总闸开关 + 三档选择器（3.5.8 三按钮）', async () => {
   const main = await host('MainActivity.kt');
   assert.match(main, /允许操作手机/);
   assert.match(main, /Prefs\.setPhoneControlEnabled/);
   assert.match(main, /listOf\("控件树", "自动", "OCR识别"\)/);
-  assert.match(main, /SeekBar/);
+  assert.match(main, /locateButtonRow/);
+  assert.doesNotMatch(main, /SeekBar/);
   assert.match(main, /Prefs\.setLocateMode/);
 });
 
@@ -92,12 +98,12 @@ test('Node 工具：host_ocr/host_locate 注册，总闸语义进描述，岛上
   assert.match(bg, /'host_locate',/);
 });
 
-test('版本单一源 3.5.7 / versionCode 357', async () => {
+test('版本单一源 3.5.8 / versionCode 358', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.7');
+  assert.equal(pkg.version, '3.5.8');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 357/);
-  assert.match(gradle, /versionName = "3\.5\.7"/);
+  assert.match(gradle, /versionCode = 358/);
+  assert.match(gradle, /versionName = "3\.5\.8"/);
   const components = await host('Components.kt');
-  assert.match(components, /APP_VERSION = "3\.5\.7"/);
+  assert.match(components, /APP_VERSION = "3\.5\.8"/);
 });

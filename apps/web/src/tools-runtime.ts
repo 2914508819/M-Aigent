@@ -129,6 +129,17 @@ export interface Capabilities {
   agentLoopConnected: boolean;
   ownBridge?: OwnBridgeSettings;
 }
+export interface ConnectorInfo {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  configured: boolean;
+  config: Record<string, string>;
+  credentialFields: Array<{ key: string; label: string; secret: boolean; configured: boolean }>;
+  configFields: Array<{ key: string; label: string; default: string }>;
+  tools: Array<{ name: string; label: string; risk: string }>;
+}
 export interface ToolSettings {
   permissionMode: PermissionMode;
   approvalMode: ApprovalMode;
@@ -142,6 +153,7 @@ export interface ToolSettings {
   summaryKeepRecentRounds: SummaryKeepRecentRounds;
   tools: Record<string, { enabled: boolean }>;
   ownBridge: OwnBridgeSettings;
+  connectors: ConnectorInfo[];
 }
 export interface ToolLogEntry {
   id: string;
@@ -307,6 +319,42 @@ function bridgeSettings(value: unknown, fallback = 'http://127.0.0.1:3190'): Own
   };
 }
 
+function connectorList(value: unknown): ConnectorInfo[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(record).map((raw) => ({
+    id: typeof raw.id === 'string' ? raw.id : '',
+    name: typeof raw.name === 'string' ? raw.name : '',
+    description: typeof raw.description === 'string' ? raw.description : '',
+    enabled: raw.enabled === true,
+    configured: raw.configured === true,
+    config: record(raw.config)
+      ? (Object.fromEntries(
+          Object.entries(raw.config).filter(([, v]) => typeof v === 'string'),
+        ) as Record<string, string>)
+      : {},
+    credentialFields: (Array.isArray(raw.credentialFields) ? raw.credentialFields : [])
+      .filter(record)
+      .map((field) => ({
+        key: String(field.key ?? ''),
+        label: String(field.label ?? ''),
+        secret: field.secret === true,
+        configured: field.configured === true,
+      })),
+    configFields: (Array.isArray(raw.configFields) ? raw.configFields : [])
+      .filter(record)
+      .map((field) => ({
+        key: String(field.key ?? ''),
+        label: String(field.label ?? ''),
+        default: String(field.default ?? ''),
+      })),
+    tools: (Array.isArray(raw.tools) ? raw.tools : []).filter(record).map((tool) => ({
+      name: String(tool.name ?? ''),
+      label: String(tool.label ?? ''),
+      risk: String(tool.risk ?? ''),
+    })),
+  }));
+}
+
 function toolSettings(result: unknown): ToolSettings {
   if (!record(result)) throw new ApiError('工具设置返回的数据格式有误。');
   const tools: Record<string, { enabled: boolean }> = {};
@@ -326,6 +374,7 @@ function toolSettings(result: unknown): ToolSettings {
     summaryKeepRecentRounds: summaryKeepRecentRounds(result.summaryKeepRecentRounds),
     tools,
     ownBridge: bridgeSettings(result.ownBridge),
+    connectors: connectorList(result.connectors),
   };
 }
 
@@ -347,6 +396,14 @@ export async function updateToolSettings(
     summaryKeepRecentRounds: SummaryKeepRecentRounds;
     tools: Record<string, { enabled: boolean }>;
     ownBridge: { baseUrl?: string; token?: string | null; tokenFile?: string | null };
+    connectors: Record<
+      string,
+      {
+        enabled?: boolean;
+        config?: Record<string, string>;
+        credentials?: Record<string, string | null>;
+      }
+    >;
   }>,
 ): Promise<ToolSettings> {
   return toolSettings(

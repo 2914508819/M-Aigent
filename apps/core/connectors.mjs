@@ -1,0 +1,493 @@
+import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { AppError } from '../server/errors.mjs';
+import { APP_VERSION } from './version.mjs';
+
+// Connector framework (3.5.8): the uniform layer for external
+// services. The framework owns registration, credentials, the
+// per-connector switch and tool exposure; a concrete connector
+// only owns its API. GitHub is the first connector (self-repair
+// source push); mail/calendar/drive later just add a declaration
+// plus tool definitions here, no foundation changes.
+//
+// Credential semantics follow the Secure Vault model: values live
+// only in a private local file (0600), the public view never
+// echoes them, the AI only ever sees "configured or not", and the
+// real value is injected at call time inside this module — never
+// in logs, conversation, tool arguments or pushed source.
+
+const STORE_FILE = 'connectors.json';
+const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const failure = (status, code, message, details) => new AppError(status, code, message, details);
+
+/**
+ * Connector declarations. credentialFields/configFields drive the
+ * settings UI; tools carry the risk grade the approval layer uses
+ * (read = automatic, write = approval / full-permission semantics).
+ */
+export const CONNECTOR_DECLARATIONS = Object.freeze([
+  Object.freeze({
+    id: 'github',
+    name: 'GitHub',
+    description:
+      '自修复源码直推 main：改完、测试过、直推仓库，用户拉取构建拿最新版。' +
+      'token 建议只给目标仓库 contents 写权限。',
+    credentialFields: Object.freeze([
+      Object.freeze({ key: 'token', label: '访问 token', secret: true }),
+    ]),
+    configFields: Object.freeze([
+      Object.freeze({ key: 'repo', label: '仓库（owner/name）', default: '2914508819/M-Aigent' }),
+    ]),
+    tools: Object.freeze([
+      Object.freeze({ name: 'github_status', label: 'GitHub 仓库状态', risk: 'read' }),
+      Object.freeze({ name: 'github_push', label: '推送源码到 GitHub', risk: 'write' }),
+    ]),
+  }),
+]);
+
+const DECLARATION_BY_ID = new Map(CONNECTOR_DECLARATIONS.map((entry) => [entry.id, entry]));
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function defaultState(declaration) {
+  return {
+    enabled: false,
+    config: Object.fromEntries(declaration.configFields.map((field) => [field.key, field.default])),
+    credentials: {},
+  };
+}
+
+export class ConnectorStore {
+  #directory;
+  #state = null;
+  #queue = Promise.resolve();
+
+  constructor(dataDirectory) {
+    this.#directory = dataDirectory;
+  }
+
+  #serialize(task) {
+    const next = this.#queue.then(task, task);
+    this.#queue = next.catch(() => {});
+    return next;
+  }
+
+  async #load() {
+    if (this.#state) return this.#state;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(await readFile(path.join(this.#directory, STORE_FILE), 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT')
+        throw failure(500, 'CONNECTORS_INVALID', '连接器存储文件损坏，请检查数据目录。');
+    }
+    const state = {};
+    for (const declaration of CONNECTOR_DECLARATIONS) {
+      const entry = defaultState(declaration);
+      const raw = record(parsed?.connectors?.[declaration.id])
+        ? parsed.connectors[declaration.id]
+        : {};
+      entry.enabled = raw.enabled === true;
+      for (const field of declaration.configFields) {
+        const value = raw.config?.[field.key];
+        if (typeof value === 'string' && value && value.length <= 256)
+          entry.config[field.key] = value;
+      }
+      for (const field of declaration.credentialFields) {
+        const value = raw.credentials?.[field.key];
+        if (typeof value === 'string' && value) entry.credentials[field.key] = value.slice(0, 1024);
+      }
+      state[declaration.id] = entry;
+    }
+    this.#state = state;
+    return state;
+  }
+
+  async #persist(state) {
+    await mkdir(this.#directory, { recursive: true, mode: 0o700 });
+    const target = path.join(this.#directory, STORE_FILE);
+    const tmp = `${target}.tmp-${randomBytes(6).toString('hex')}`;
+    try {
+      await writeFile(tmp, `${JSON.stringify({ connectors: state }, null, 2)}\n`, { mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, target);
+      await chmod(target, 0o600);
+    } catch {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw failure(500, 'CONNECTORS_WRITE_FAILED', '连接器设置保存失败，请重试。');
+    }
+  }
+
+  /** Public view: declarations + switch/config/configured flags. Never secret values. */
+  async publicList() {
+    const state = await this.#load();
+    return CONNECTOR_DECLARATIONS.map((declaration) => {
+      const entry = state[declaration.id];
+      const configured = declaration.credentialFields.every((field) =>
+        Boolean(entry.credentials[field.key]),
+      );
+      return {
+        id: declaration.id,
+        name: declaration.name,
+        description: declaration.description,
+        enabled: entry.enabled,
+        configured,
+        config: { ...entry.config },
+        credentialFields: declaration.credentialFields.map((field) => ({
+          key: field.key,
+          label: field.label,
+          secret: field.secret,
+          configured: Boolean(entry.credentials[field.key]),
+        })),
+        configFields: declaration.configFields.map((field) => ({ ...field })),
+        tools: declaration.tools.map((tool) => ({ ...tool })),
+      };
+    });
+  }
+
+  /** { enabled, configured } for catalog exposure decisions. */
+  async gateState(id) {
+    const state = await this.#load();
+    const declaration = DECLARATION_BY_ID.get(id);
+    const entry = state[id];
+    return {
+      enabled: entry?.enabled === true,
+      configured: declaration
+        ? declaration.credentialFields.every((field) => Boolean(entry.credentials[field.key]))
+        : false,
+    };
+  }
+
+  /**
+   * User-side update only (settings UI). Patch per connector:
+   * { enabled?, config?: {repo}, credentials?: {token: string|null} }.
+   * Empty-string credential = keep; null = clear (deleting the
+   * credential also drops the connector back to 未连接).
+   */
+  async update(id, patch) {
+    const declaration = DECLARATION_BY_ID.get(id);
+    if (!declaration) throw failure(404, 'CONNECTOR_NOT_FOUND', `没有 ${id} 这个连接器。`);
+    if (!record(patch)) throw failure(400, 'INVALID_CONNECTOR_PATCH', '连接器设置应为对象。');
+    for (const key of Object.keys(patch)) {
+      if (!['enabled', 'config', 'credentials'].includes(key))
+        throw failure(400, 'INVALID_CONNECTOR_PATCH', `连接器设置不接受 ${key} 字段。`);
+    }
+    if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean')
+      throw failure(400, 'INVALID_CONNECTOR_PATCH', 'enabled 应为布尔值。');
+    if (patch.config !== undefined) {
+      if (!record(patch.config)) throw failure(400, 'INVALID_CONNECTOR_PATCH', 'config 应为对象。');
+      for (const [key, value] of Object.entries(patch.config)) {
+        if (!declaration.configFields.some((field) => field.key === key))
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', `config 不接受 ${key} 字段。`);
+        if (typeof value !== 'string' || value.length > 256)
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', `config.${key} 应为字符串。`);
+        if (key === 'repo' && value && !REPO_RE.test(value.trim()))
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', '仓库应为 owner/name 格式。');
+      }
+    }
+    if (patch.credentials !== undefined) {
+      if (!record(patch.credentials))
+        throw failure(400, 'INVALID_CONNECTOR_PATCH', 'credentials 应为对象。');
+      for (const [key, value] of Object.entries(patch.credentials)) {
+        if (!declaration.credentialFields.some((field) => field.key === key))
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', `credentials 不接受 ${key} 字段。`);
+        if (value !== null && (typeof value !== 'string' || value.length > 1024))
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', `credentials.${key} 应为字符串或 null。`);
+      }
+    }
+    return this.#serialize(async () => {
+      const state = structuredClone(await this.#load());
+      const entry = state[id];
+      if (patch.enabled !== undefined) entry.enabled = patch.enabled;
+      for (const [key, value] of Object.entries(patch.config ?? {})) {
+        const field = declaration.configFields.find((item) => item.key === key);
+        entry.config[key] = value.trim() || field.default;
+      }
+      for (const [key, value] of Object.entries(patch.credentials ?? {})) {
+        if (value === null) delete entry.credentials[key];
+        else if (value.trim()) entry.credentials[key] = value.trim();
+      }
+      await this.#persist(state);
+      this.#state = state;
+      return this.publicList();
+    });
+  }
+
+  /**
+   * Runtime gate + credential injection. Throws honestly when the
+   * switch is off or credentials are missing — the AI cannot open
+   * the switch itself, and full-permission mode does not override
+   * a closed connector switch. Returns config + credentials for
+   * immediate use inside the connector implementation only.
+   */
+  async require(id) {
+    const declaration = DECLARATION_BY_ID.get(id);
+    if (!declaration) throw failure(404, 'CONNECTOR_NOT_FOUND', `没有 ${id} 这个连接器。`);
+    const state = await this.#load();
+    const entry = state[id];
+    if (!entry.enabled)
+      throw failure(
+        403,
+        'CONNECTOR_DISABLED',
+        `${declaration.name} 连接器开关是关的，已拒绝。AI 不能自己打开；请用户在设置页「连接器」里打开。不要重试绕过。`,
+        { knownFailure: true },
+      );
+    const missing = declaration.credentialFields.filter((field) => !entry.credentials[field.key]);
+    if (missing.length)
+      throw failure(
+        409,
+        'CONNECTOR_NOT_CONFIGURED',
+        `${declaration.name} 连接器未连接：缺 ${missing.map((field) => field.label).join('、')}。请用户在设置页「连接器」里填写。`,
+        { knownFailure: true },
+      );
+    return { config: { ...entry.config }, credentials: { ...entry.credentials } };
+  }
+}
+
+// --- GitHub connector -------------------------------------------------
+
+// Likely-secret shapes scanned in pushed content before anything
+// leaves the device. The connector's own token is checked too.
+const SECRET_SCAN = [
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/,
+];
+
+export function scanForSecrets(files, ownSecrets = []) {
+  const hits = [];
+  for (const file of files) {
+    const content = String(file.content ?? '');
+    if (ownSecrets.some((secret) => secret && content.includes(secret)))
+      hits.push({ path: file.path, reason: '包含连接器自身凭据' });
+    else if (SECRET_SCAN.some((pattern) => pattern.test(content)))
+      hits.push({ path: file.path, reason: '疑似密钥/token' });
+    if (/(^|\/)\.env(\.|$)/.test(file.path) || /(^|\/)(credentials|secrets?)\./i.test(file.path))
+      hits.push({ path: file.path, reason: '疑似凭据文件' });
+  }
+  return hits;
+}
+
+function defaultRunTests(cwd) {
+  return new Promise((resolve) => {
+    const child = spawn('npm', ['test'], { cwd, shell: false });
+    let output = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 600_000);
+    child.stdout.on('data', (chunk) => {
+      output = (output + chunk).slice(-8000);
+    });
+    child.stderr.on('data', (chunk) => {
+      output = (output + chunk).slice(-8000);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, output: `测试无法启动：${error.message}` });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ ok: code === 0, output });
+    });
+  });
+}
+
+const PATH_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[A-Za-z0-9._\-/]+$/;
+
+export function githubToolDefinitions({
+  store,
+  resolveProjectDirectory,
+  fetchImpl = fetch,
+  runTests = defaultRunTests,
+  notifyActivity = null,
+  apiBase = 'https://api.github.com',
+} = {}) {
+  async function api(token, method, pathname, body) {
+    let response;
+    try {
+      response = await fetchImpl(`${apiBase}${pathname}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': `M-Aigent/${APP_VERSION}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch (error) {
+      throw failure(
+        502,
+        'GITHUB_NETWORK_FAILED',
+        `连不上 GitHub（${error?.cause?.code ?? error?.message ?? '网络错误'}），未推送。`,
+        { knownFailure: true },
+      );
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw failure(
+        response.status === 401 || response.status === 403 ? 403 : 502,
+        'GITHUB_API_FAILED',
+        `GitHub 接口返回 ${response.status}：${String(data?.message ?? '未知错误').slice(0, 200)}。未完成，未假装成功。`,
+        { knownFailure: true },
+      );
+    return data;
+  }
+
+  async function announce(text) {
+    // Island visibility for connector activity: best-effort host
+    // notification; a desktop run without the host bridge skips.
+    try {
+      await notifyActivity?.(text);
+    } catch {
+      /* visibility must never break the operation itself */
+    }
+  }
+
+  return [
+    {
+      id: 'github.status',
+      name: 'github_status',
+      connector: 'github',
+      sideEffects: 'none',
+      risk: 'read',
+      description:
+        '只读查看 GitHub 连接器目标仓库与 main 分支最新提交。连接器开关关或未填 token 时如实报错。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      outputSchema: { type: 'object' },
+      async execute() {
+        const { config, credentials } = await store.require('github');
+        const repo = config.repo;
+        const info = await api(credentials.token, 'GET', `/repos/${repo}`);
+        const head = await api(credentials.token, 'GET', `/repos/${repo}/commits/main`);
+        return {
+          repo,
+          defaultBranch: info.default_branch,
+          private: info.private === true,
+          head: {
+            sha: head.sha,
+            shortSha: String(head.sha).slice(0, 7),
+            message: String(head.commit?.message ?? '')
+              .split('\n')[0]
+              .slice(0, 200),
+            date: head.commit?.committer?.date ?? null,
+          },
+        };
+      },
+    },
+    {
+      id: 'github.push',
+      name: 'github_push',
+      connector: 'github',
+      sideEffects: 'unknown',
+      risk: 'write',
+      description:
+        '把文件变更直推 GitHub 仓库 main（自修复更新）。推送前自动跑项目测试，挂了不推；' +
+        '推送前扫疑似密钥并拦截。连接器开关关或未填 token 时如实报错，AI 不能自己打开开关。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', minLength: 1, maxLength: 200 },
+          files: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string', minLength: 1, maxLength: 512 },
+                content: { type: 'string', maxLength: 2_000_000 },
+              },
+              required: ['path', 'content'],
+              additionalProperties: false,
+            },
+          },
+          deletions: {
+            type: 'array',
+            maxItems: 100,
+            items: { type: 'string', minLength: 1, maxLength: 512 },
+          },
+        },
+        required: ['message', 'files'],
+        additionalProperties: false,
+      },
+      outputSchema: { type: 'object' },
+      async execute(args, context) {
+        const { config, credentials } = await store.require('github');
+        const repo = config.repo;
+        const files = args.files ?? [];
+        const deletions = args.deletions ?? [];
+        for (const file of [...files.map((item) => item.path), ...deletions]) {
+          if (!PATH_RE.test(file))
+            throw failure(400, 'GITHUB_BAD_PATH', `路径不合法：${file}`, { knownFailure: true });
+        }
+        const hits = scanForSecrets(files, [credentials.token]);
+        if (hits.length)
+          throw failure(
+            403,
+            'GITHUB_SECRET_BLOCKED',
+            `推送已拦截，疑似密钥：${hits.map((hit) => `${hit.path}（${hit.reason}）`).join('、')}。先清掉再推。`,
+            { knownFailure: true },
+          );
+        // Test gate: a red suite never reaches main.
+        const directory = await resolveProjectDirectory?.(context.projectId);
+        if (directory) {
+          const result = await runTests(directory);
+          if (!result.ok)
+            throw failure(
+              409,
+              'GITHUB_TESTS_FAILED',
+              `测试未通过，已取消推送。测试输出尾部：\n${String(result.output ?? '').slice(-2000)}`,
+              { knownFailure: true },
+            );
+        }
+        await announce(`GitHub 连接器：正在推送 ${files.length} 个文件到 ${repo} main`);
+        const ref = await api(credentials.token, 'GET', `/repos/${repo}/git/ref/heads/main`);
+        const baseSha = ref.object.sha;
+        const baseCommit = await api(
+          credentials.token,
+          'GET',
+          `/repos/${repo}/git/commits/${baseSha}`,
+        );
+        const tree = [];
+        for (const file of files) {
+          const blob = await api(credentials.token, 'POST', `/repos/${repo}/git/blobs`, {
+            content: Buffer.from(file.content, 'utf8').toString('base64'),
+            encoding: 'base64',
+          });
+          tree.push({ path: file.path, mode: '100644', type: 'blob', sha: blob.sha });
+        }
+        for (const pathToDelete of deletions)
+          tree.push({ path: pathToDelete, mode: '100644', type: 'blob', sha: null });
+        const newTree = await api(credentials.token, 'POST', `/repos/${repo}/git/trees`, {
+          base_tree: baseCommit.tree.sha,
+          tree,
+        });
+        const commitMessage = `[self-fix] v${APP_VERSION} ${String(args.message).trim().slice(0, 180)}`;
+        const commit = await api(credentials.token, 'POST', `/repos/${repo}/git/commits`, {
+          message: commitMessage,
+          tree: newTree.sha,
+          parents: [baseSha],
+        });
+        await api(credentials.token, 'PATCH', `/repos/${repo}/git/refs/heads/main`, {
+          sha: commit.sha,
+          force: false,
+        });
+        await announce(`GitHub 连接器：已直推 main ${String(commit.sha).slice(0, 7)}`);
+        return {
+          repo,
+          branch: 'main',
+          commit: commit.sha,
+          shortCommit: String(commit.sha).slice(0, 7),
+          message: commitMessage,
+          files: files.map((file) => file.path),
+          deletions,
+          testsRun: Boolean(directory),
+        };
+      },
+    },
+  ];
+}

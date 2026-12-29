@@ -174,6 +174,31 @@ function cleanFallbackMessages(messages, { stripImages = false } = {}) {
 
 export const historyHasImages = (messages) => messages.some((message) => message.images?.length);
 
+// 3.5.9: only the latest user turn's images ride along. Older history
+// images were resent every turn; a vision-less model/channel then
+// rejected EVERY later turn, the rejection was misread as "tools
+// unsupported", and the whole turn degraded to plain chat forever
+// (device report 2026-12-30: no tools + spurious image note each
+// round). Stale images become a text placeholder in the sent copy;
+// stored history is untouched.
+export function stripStaleImages(messages) {
+  let lastUser = -1;
+  messages.forEach((message, index) => {
+    if (message.role === 'user') lastUser = index;
+  });
+  return messages.map((message, index) => {
+    if (!message.images?.length || index >= lastUser) return message;
+    const { images, ...rest } = message;
+    return {
+      ...rest,
+      content: `${message.content ?? ''}\n[历史图片附件已省略发送（共 ${images.length} 张），如需查看请重新发送]`,
+    };
+  });
+}
+
+const upstreamReason = (error, status) =>
+  `HTTP ${status}：${String(error?.message ?? '上游拒绝').replace(/\s+/gu, ' ').slice(0, 200)}`;
+
 function resultSummary(name, value, status) {
   if (status === 'denied') return '已拒绝执行';
   if (status === 'timeout') return '执行超时';
@@ -422,7 +447,7 @@ export async function runAgentLoop({
     summarize,
     ...(compactionOptions ?? {}),
   });
-  const messages = compacted.messages;
+  const messages = stripStaleImages(compacted.messages);
   if (compacted.report.triggered && typeof sendEvent === 'function') {
     const r = compacted.report;
     sendEvent('context_compacted', {
@@ -448,6 +473,7 @@ export async function runAgentLoop({
   const toolStepDetails = [];
   let toolsFallback = false;
   let mediaFallback = false;
+  let fallbackReason = null;
   // 3.5.2: when the configured channel rejects tools, try the other
   // channel (direct <-> gateway) once with tools before giving up to
   // plain chat; a successful switch sticks for the rest of the turn.
@@ -537,23 +563,25 @@ export async function runAgentLoop({
       // Status may arrive as details.upstreamStatus (direct path), as
       // the AppError status, or only inside the message text when an
       // intermediate layer wrapped the error and dropped details.
-      const statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
-      const upstreamStatus = Number(
+      let statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
+      let upstreamStatus = Number(
         error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
       );
-      const imagesSuspect = historyHasImages(messages) && !mediaFallback;
-      // Mid-loop screenshot images (3.2.1): a model without vision
-      // rejects the round after tools already ran, so the first-round
-      // fallback below (toolSteps === 0) never fires. Strip the
-      // images, note it in place, and retry this round with tools.
+      let imagesSuspect = historyHasImages(messages) && !mediaFallback;
+      // 3.5.9: a rejection while images ride along is ambiguous —
+      // vision-less model vs tools refused. Disambiguate first:
+      // strip the images and retry WITH tools on the same channel.
+      // Only if that also fails is it really the tools. (Before, the
+      // first round went straight to plain chat and every later
+      // turn repeated it because history images were resent.)
       if (
         imagesSuspect &&
-        toolSteps > 0 &&
         !roundText.trim() &&
         !signal?.aborted &&
         [400, 403, 404, 422, 502].includes(upstreamStatus)
       ) {
         mediaFallback = true;
+        fallbackReason = `图片被上游拒绝（${upstreamReason(error, upstreamStatus)}），已移除图片带工具重试`;
         for (const message of messages) {
           if (message.images?.length) {
             delete message.images;
@@ -562,10 +590,23 @@ export async function runAgentLoop({
               '请改用节点树/文本信息判断，不要声称看到了图]';
           }
         }
-        sendEvent('tools_fallback', { reason: '该模型可能不支持图片，已仅发送文本' });
-        reply = await invoke(true);
-        reply = { ...reply, mediaFallback };
-      } else {
+        try {
+          reply = await invoke(true);
+          reply = { ...reply, mediaFallback };
+          sendEvent('tools_fallback', { reason: fallbackReason });
+        } catch (retryError) {
+          if (signal?.aborted || retryError?.code === 'MODEL_STREAM_STOPPED')
+            throw stoppedError();
+          error = retryError;
+          statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
+          upstreamStatus = Number(
+            error?.details?.upstreamStatus ?? statusFromMessage ?? error?.status,
+          );
+          imagesSuspect = false;
+          roundText = '';
+        }
+      }
+      if (!reply) {
         const toolsSuspect =
           (toolDefinitions.length > 0 || imagesSuspect) &&
           !toolsFallback &&
@@ -621,21 +662,22 @@ export async function runAgentLoop({
           reply = altReply;
         } else if (altReply?.toolsFallback) {
           toolsFallback = true;
-          mediaFallback = imagesSuspect;
+          fallbackReason =
+            altReply.toolsFallbackReason ??
+            `带工具请求被上游拒绝（${upstreamReason(error, upstreamStatus)}），已回退纯聊天`;
           reply = { ...altReply, toolsFallback, mediaFallback };
         } else {
         toolsFallback = toolDefinitions.length > 0;
-        mediaFallback = imagesSuspect;
         if (toolSteps === 0) {
           content = '';
           segments.length = 0;
         }
         roundText = '';
-        sendEvent('tools_fallback', {
-          reason: mediaFallback
-            ? '该模型可能不支持图片，已仅发送文本'
-            : '该模型不支持工具，已回退纯聊天',
-        });
+        fallbackReason =
+          `带工具请求被上游拒绝（${upstreamReason(error, upstreamStatus)}）` +
+          `${altError ? `，换通道重试也失败（${upstreamReason(altError, Number(altError?.details?.upstreamStatus ?? altError?.status))}）` : ''}` +
+          '，已回退纯聊天';
+        sendEvent('tools_fallback', { reason: fallbackReason });
         await capabilities.recordToolLog({
           conversationId,
           tool: '(upstream)',
@@ -643,9 +685,7 @@ export async function runAgentLoop({
           status: 'failed',
           durationMs: null,
           argumentsSummary: '',
-          summary:
-            `上游拒绝${mediaFallback ? '图片/工具' : '工具'}参数（HTTP ${upstreamStatus}）` +
-            `${altError ? '，换通道重试也失败' : ''}，已回退纯文本`,
+          summary: fallbackReason,
         });
         try {
           reply = await invoke(false, [
@@ -653,7 +693,7 @@ export async function runAgentLoop({
             {
               role: 'system',
               content:
-                '[系统提示：本轮带工具的请求被上游拒绝，换通道重试也未成功，已回退纯聊天，你现在没有任何工具可用。' +
+                `[系统提示：本轮带工具的请求被上游拒绝（${upstreamReason(error, upstreamStatus)}），换通道重试也未成功，已回退纯聊天，你现在没有任何工具可用。把这个上游原因如实告诉用户。` +
                 '不要假装已执行、已查看或已修改任何东西；明确告诉用户本轮未执行工具、任务未完成（已完成的步骤可以如实汇报），' +
                 '并建议换一个支持工具的模型，或切换直连/网关通道后重试。]',
             },
@@ -682,9 +722,9 @@ export async function runAgentLoop({
     }
     if (reply.toolsFallback && !toolsFallback) {
       toolsFallback = true;
-      sendEvent('tools_fallback', {
-        reason: '该模型不支持工具，已回退纯聊天',
-      });
+      fallbackReason =
+        reply.toolsFallbackReason ?? '网关拒绝带工具请求，已回退纯聊天';
+      sendEvent('tools_fallback', { reason: fallbackReason });
       await capabilities.recordToolLog({
         conversationId,
         tool: '(gateway)',
@@ -1273,5 +1313,6 @@ export async function runAgentLoop({
     ...(browserAssist ? { browserAssist } : {}),
     toolsFallback,
     mediaFallback,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }

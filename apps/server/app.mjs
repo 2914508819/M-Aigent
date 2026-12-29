@@ -801,7 +801,7 @@ export async function createApp(options = {}) {
         text: reply.content || '（模型没有返回文本）',
         toolSteps: reply.toolStepDetails,
         segments: reply.segments,
-        ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+        ...(reply.toolsFallback ? { note: reply.fallbackReason || '该模型不支持工具，已回退纯聊天' } : {}),
         stats: {
           model: reply.model ?? task.model,
           durationMs: Date.now() - startedAt,
@@ -1089,7 +1089,7 @@ export async function createApp(options = {}) {
           text: reply.content || '（模型没有返回文本）',
           toolSteps: reply.toolStepDetails,
           segments: reply.segments,
-          ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+          ...(reply.toolsFallback ? { note: reply.fallbackReason || '该模型不支持工具，已回退纯聊天' } : {}),
           stats: {
             model: reply.model ?? null,
             durationMs: Date.now() - startedAt,
@@ -1373,7 +1373,7 @@ export async function createApp(options = {}) {
           text: lastContent,
           toolSteps: reply.toolStepDetails,
           segments: reply.segments,
-          ...(reply.toolsFallback ? { note: '该模型不支持工具，已回退纯聊天' } : {}),
+          ...(reply.toolsFallback ? { note: reply.fallbackReason || '该模型不支持工具，已回退纯聊天' } : {}),
           stats: {
             model: reply.model ?? item.model,
             durationMs: Date.now() - startedAt,
@@ -1827,11 +1827,15 @@ export async function createApp(options = {}) {
               status: 'completed',
               toolSteps: entry.reply.toolStepDetails,
               segments: entry.reply.segments,
-              ...(entry.reply.mediaFallback
-                ? { note: '该模型可能不支持图片，已仅发送文本' }
-                : entry.reply.toolsFallback
-                  ? { note: '该模型不支持工具，已回退纯聊天' }
-                  : {}),
+              ...(entry.reply.toolsFallback || entry.reply.mediaFallback
+                ? {
+                    note:
+                      entry.reply.fallbackReason ||
+                      (entry.reply.toolsFallback
+                        ? '该模型不支持工具，已回退纯聊天'
+                        : '该模型可能不支持图片，已仅发送文本'),
+                  }
+                : {}),
               stats: {
                 model: entry.reply.model ?? model,
                 durationMs: Date.now() - startedAt,

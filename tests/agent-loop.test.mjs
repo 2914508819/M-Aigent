@@ -793,14 +793,14 @@ test('工具被上游拒绝（502 forbidden）自动回退纯聊天一次并小�
   });
   const events = await f.sendStream({ id: 'msg-t1', text: '看看技能工具', toolsEnabled: true });
   const fallback = events.find((entry) => entry.event === 'tools_fallback');
-  assert.equal(fallback?.data.reason, '该模型不支持工具，已回退纯聊天');
+  assert.match(fallback?.data.reason ?? '', /Upstream access forbidden/);
   const done = doneOf(events);
   assert.ok(done, JSON.stringify(events));
   assert.equal(done.toolsFallback, true);
   const assistant = done.conversation.messages.at(-1);
   assert.equal(assistant.text, '纯聊天回复');
   assert.equal(assistant.status, 'completed');
-  assert.equal(assistant.note, '该模型不支持工具，已回退纯聊天');
+  assert.match(assistant.note, /Upstream access forbidden/);
   // 3.5.5: tools attempt + alt-channel tools retry + plain fallback.
   assert.equal(f.requests.length, 3, 'tools + alt-channel retry + plain fallback');
   assert.ok(f.requests[0].tools?.length, 'first request carried tools');
@@ -849,7 +849,7 @@ test('chat 协议发送与重新生成都回退：带 tools 502、无 tools 成�
   assert.ok(done, JSON.stringify(events));
   assert.equal(done.toolsFallback, true);
   assert.equal(done.conversation.messages.at(-1).text, '纯聊天回复');
-  assert.equal(done.conversation.messages.at(-1).note, '该模型不支持工具，已回退纯聊天');
+  assert.match(done.conversation.messages.at(-1).note, /Upstream access forbidden/);
   assert.equal(f.requests.length, 3);
   // Slim tools schema: no additionalProperties/strict extras for relays.
   const schemaText = JSON.stringify(f.requests[0].tools);

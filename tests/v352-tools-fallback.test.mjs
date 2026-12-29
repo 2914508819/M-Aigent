@@ -210,14 +210,14 @@ test('两通道都拒绝工具：纯聊天明说未执行，不假装完成', as
   assert.match(JSON.stringify(seen[2].messages), /未执行工具、任务未完成/);
 });
 
-test('版本钉 3.5.7 / 357', async () => {
+test('版本钉 3.5.9 / 359', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.7');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 357/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.5.7"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="357"/);
+  assert.equal(pkg.version, '3.5.9');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 359/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.5.9"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="359"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3.5.7"/,
+    /APP_VERSION = "3.5.9"/,
   );
 });

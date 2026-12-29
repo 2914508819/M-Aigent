@@ -104,7 +104,7 @@ test('github_push direct-pushes main with self-fix versioned message', async () 
   );
   assert.equal(result.branch, 'main');
   assert.equal(result.shortCommit, 'fffffff');
-  assert.match(result.message, /^\[self-fix\] v3\.5\.8 fix thing$/);
+  assert.match(result.message, /^\[self-fix\] v3\.5\.9 fix thing$/);
   const patch = calls.find((call) => call.method === 'PATCH');
   assert.ok(patch.url.includes('/git/refs/heads/main'));
   assert.equal(JSON.parse(patch.body).force, false);

@@ -76,7 +76,7 @@ test('定位链路按档位：控件树不跑 OCR，OCR档不查树，自动兜�
   assert.match(svc, /fun tapByTextLocate/);
 });
 
-test('设置页：总闸开关 + 三档选择器（3.5.8 三按钮）', async () => {
+test('设置页：总闸开关 + 三档选择器（3.5.9 三按钮）', async () => {
   const main = await host('MainActivity.kt');
   assert.match(main, /允许操作手机/);
   assert.match(main, /Prefs\.setPhoneControlEnabled/);
@@ -98,12 +98,12 @@ test('Node 工具：host_ocr/host_locate 注册，总闸语义进描述，岛上
   assert.match(bg, /'host_locate',/);
 });
 
-test('版本单一源 3.5.8 / versionCode 358', async () => {
+test('版本单一源 3.5.9 / versionCode 359', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.8');
+  assert.equal(pkg.version, '3.5.9');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 358/);
-  assert.match(gradle, /versionName = "3\.5\.8"/);
+  assert.match(gradle, /versionCode = 359/);
+  assert.match(gradle, /versionName = "3\.5\.9"/);
   const components = await host('Components.kt');
-  assert.match(components, /APP_VERSION = "3\.5\.8"/);
+  assert.match(components, /APP_VERSION = "3\.5\.9"/);
 });

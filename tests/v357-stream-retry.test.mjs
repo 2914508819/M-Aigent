@@ -1,4 +1,4 @@
-// 3.5.8: stream-retry merged from the phone-side 3.5.3 slot (3.4.8
+// 3.5.9: stream-retry merged from the phone-side 3.5.3 slot (3.4.8
 // self-written rule) so a pull-build no longer loses it. Upstream
 // streaming 503 before any output: retry at most twice, backoff
 // 1s/2s, retry-after > 10s means no retry, any emitted output
@@ -270,18 +270,18 @@ test('直连 503 的 Retry-After 头透传到 error.details', async (t) => {
   );
 });
 
-test('版本钉 3.5.8 / 358', async () => {
+test('版本钉 3.5.9 / 359', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.8');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 358/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.5\.8"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="358"/);
+  assert.equal(pkg.version, '3.5.9');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 359/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.5\.9"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="359"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionName="3\.5\.8"/,
+    /android:versionName="3\.5\.9"/,
   );
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.5\.8"/,
+    /APP_VERSION = "3\.5\.9"/,
   );
 });

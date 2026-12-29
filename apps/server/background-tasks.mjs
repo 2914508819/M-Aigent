@@ -111,6 +111,10 @@ function toolContent(step) {
       return '截屏看手机';
     case 'host_ui_dump':
       return '看手机界面';
+    case 'host_ocr':
+      return 'OCR 识别屏幕文字';
+    case 'host_locate':
+      return '定位屏幕文字';
     case 'host_ask': {
       const question = argValue(summary, 'question');
       return question ? clipHead(`提问：${question}`, 72) : '向你提问';
@@ -131,6 +135,10 @@ function toolContent(step) {
 const SCREEN_TOOLS = new Set([
   'host_screenshot',
   'host_ui_dump',
+  'host_ocr',
+  'host_locate',
+  'host.ui.ocr',
+  'host.ui.locate',
   'browser_screenshot',
   'host.ui.screenshot',
   'host.ui.dump',

@@ -21,7 +21,7 @@ object Components {
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
     const val VERSION = "0.2.5.4" // Magpie TLS alignment fix; must redownload
-    const val APP_VERSION = "3.5.2"
+    const val APP_VERSION = "3.5.7"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 
@@ -42,6 +42,13 @@ object Components {
         Spec("magpie", "Magpie 模型管理 (arm64)", "magpie-arm64.zip", "约 40 MB", false) {
             magpieFile(it).isFile
         },
+        // ML Kit 中文 OCR (3.5.6): same download channel as Node/
+        // Magpie, optional — only the 自动/OCR识别 locate modes
+        // need it. Payload zip (dex + model assets) + native lib,
+        // dynamically loaded by OcrEngine; never bundled in the APK.
+        Spec("ocr", "ML Kit 中文 OCR (arm64)", "mlkit-ocr-arm64.zip", "约 7 MB", false) {
+            ocrPayload(it).isFile && ocrNativeLib(it).isFile
+        },
     )
 
     fun baseDir(context: Context) = File(context.filesDir, "components")
@@ -50,6 +57,12 @@ object Components {
     fun serverDir(context: Context) = SourcePull.activeDir(context)
     fun serverEntry(context: Context) = File(serverDir(context), "apps/server/server.mjs")
     fun magpieFile(context: Context) = File(baseDir(context), "magpie/magpie")
+    fun ocrDir(context: Context) = File(baseDir(context), "ocr")
+    /** Dex + ML Kit model assets; loaded read-only (Android 14 W^X). */
+    fun ocrPayload(context: Context) = File(ocrDir(context), "payload.zip")
+    fun ocrNativeLibDir(context: Context) = File(ocrDir(context), "lib/arm64-v8a")
+    fun ocrNativeLib(context: Context) =
+        File(ocrNativeLibDir(context), "libmlkit_google_ocr_pipeline.so")
     fun dataDir(context: Context) = File(context.filesDir, "data")
     fun workspaceDir(context: Context) = File(context.filesDir, "workspace")
     fun logFile(context: Context) = BootLog.currentFile(context)
@@ -73,6 +86,8 @@ object Components {
             nodeDir(context).resolve("libc++_shared.so"),
             serverEntry(context),
             magpieFile(context),
+            ocrPayload(context),
+            ocrNativeLib(context),
         )
         return files.joinToString("\n") { file ->
             "${file.absolutePath} exists=${file.isFile} size=${if (file.isFile) file.length() else -1}"
@@ -186,11 +201,15 @@ object Components {
         }
         val target = when (spec.id) {
             "node" -> nodeDir(context)
+            "ocr" -> ocrDir(context)
             else -> File(baseDir(context), "magpie")
         }
         unpack(tmp, target)
         tmp.delete()
         if (spec.id == "magpie") magpieFile(context).setExecutable(true, false)
+        // Android 14+ (targetSdk 34) refuses writable dex: the OCR
+        // payload must be read-only before DexClassLoader touches it.
+        if (spec.id == "ocr") ocrPayload(context).setReadOnly()
         check(spec.check(context)) { "解包后缺文件：${spec.title}" }
     }
 

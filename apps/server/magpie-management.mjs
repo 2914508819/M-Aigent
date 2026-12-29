@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { AppError } from './errors.mjs';
+import { AppError, parseRetryAfterSec } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
 import {
   DirectProviderStore,
@@ -23,6 +23,59 @@ const invalidResponse = () =>
 const changed = () => failure(409, 'MAGPIE_CONNECTION_CHANGED', 'Magpie 私有实例已停止或更换。');
 const stopped = () => failure(499, 'MODEL_STREAM_STOPPED', '已停止生成。');
 const now = () => new Date().toISOString();
+
+// Stream-retry (3.5.7, merged from the phone-side 3.5.3 slot; the
+// 3.4.8 self-written rule): an upstream streaming request that fails
+// with 503 before any output is retried at most twice, backing off
+// 1s then 2s. Retry-After over 10s means do not retry at all. Any
+// output already emitted (answer or reasoning) forbids a retry, so a
+// replay can never duplicate visible text. 503 never takes the
+// tools-fallback path (3.5.2) — it comes here instead.
+export const STREAM_RETRY_DELAYS_MS = Object.freeze([1_000, 2_000]);
+export const STREAM_RETRY_AFTER_MAX_SEC = 10;
+// Local 503s are not upstream failures: retrying them as if the model
+// provider blinked would just spin against a closed/busy gateway.
+const LOCAL_503_CODES = new Set([
+  'MAGPIE_BUSY',
+  'MAGPIE_UNAVAILABLE',
+  'MAGPIE_MANAGEMENT_CLOSED',
+  'MAGPIE_RUNTIME_CLOSED',
+  'MAGPIE_NOT_RUNNING',
+  'MODEL_STREAM_STOPPED',
+]);
+
+export function streamRetryable503(error) {
+  if (!error || LOCAL_503_CODES.has(error.code)) return false;
+  const statusFromMessage = /HTTP\s+(\d{3})/u.exec(error?.message ?? '')?.[1];
+  const upstreamStatus = Number(
+    error?.details?.upstreamStatus ??
+      error?.upstreamStatus ??
+      statusFromMessage ??
+      error?.status,
+  );
+  if (upstreamStatus !== 503) return false;
+  const retryAfterSec = parseRetryAfterSec(
+    error?.details?.retryAfterSec ?? error?.retryAfterSec ?? error?.retryAfter,
+  );
+  return retryAfterSec === null || retryAfterSec <= STREAM_RETRY_AFTER_MAX_SEC;
+}
+
+const sleepAbortable = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(stopped());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(stopped());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
 // Never copy an upstream cause, URL query or filesystem path. A sanitized
 // upstream management message is surfaced so a refused save says why.
@@ -62,6 +115,22 @@ const ERROR_MESSAGES = Object.freeze({
   MODEL_EMPTY_RESPONSE: '模型返回了空回复。',
 });
 
+// Upstream status / retry-after ride in details (never the raw error):
+// the tools-fallback rule (3.5.2) and stream-retry (3.5.7) both key
+// off the real upstream status, which the runtime reports as
+// error.upstreamStatus while the AppError status stays 502.
+function upstreamDetails(error) {
+  const details = {};
+  const status = Number(error?.details?.upstreamStatus ?? error?.upstreamStatus);
+  if (Number.isInteger(status) && status >= 400 && status <= 599)
+    details.upstreamStatus = status;
+  const retryAfterSec = parseRetryAfterSec(
+    error?.details?.retryAfterSec ?? error?.retryAfterSec ?? error?.retryAfter,
+  );
+  if (retryAfterSec !== null) details.retryAfterSec = retryAfterSec;
+  return details;
+}
+
 function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
   const upstreamCode =
     allowUpstreamCode &&
@@ -74,13 +143,15 @@ function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
     // explanation), sanitized — the bare code sent the user hunting
     // for a proxy bug that was really an upstream refusal.
     const reason = sanitizeUpstreamMessage(error?.upstreamMessage);
-    return failure(
+    const wrapped = failure(
       502,
       upstreamCode,
       reason
         ? `模型网关请求失败（${upstreamCode}）：${reason}`
         : `模型网关请求失败（${upstreamCode}）。`,
     );
+    wrapped.details = upstreamDetails(error);
+    return wrapped;
   }
   const code = own(ERROR_MESSAGES, error?.code) ? error.code : 'MAGPIE_MANAGEMENT_FAILED';
   const status =
@@ -96,13 +167,15 @@ function safeError(error, { upstreamCode: allowUpstreamCode = false } = {}) {
           // instead of the bare generic line.
           sanitizeUpstreamMessage(error?.message?.replace(/^内置 Magpie 进程已退出/u, ''))
         : null;
-  return failure(
+  const wrapped = failure(
     status,
     code,
     upstreamMessage
       ? `${ERROR_MESSAGES[code].replace(/。$/u, '')}：${upstreamMessage}`
       : ERROR_MESSAGES[code],
   );
+  wrapped.details = upstreamDetails(error);
+  return wrapped;
 }
 
 function inputObject(value, keys) {
@@ -661,9 +734,12 @@ export class EmbeddedMagpieManagement {
   #checkedAt = null;
   #error = null;
   #reads = {};
+  #streamRetryDelaysMs;
 
   constructor(options) {
-    inputObject(options, ['runtime', 'dataDirectory']);
+    // streamRetryDelaysMs is a test seam only; production callers omit
+    // it and get the 1s/2s rule (STREAM_RETRY_DELAYS_MS).
+    inputObject(options, ['runtime', 'dataDirectory', 'streamRetryDelaysMs']);
     const runtime = options.runtime;
     if (
       !runtime ||
@@ -682,6 +758,15 @@ export class EmbeddedMagpieManagement {
     this.#directStore = options.dataDirectory
       ? new DirectProviderStore(options.dataDirectory)
       : null;
+    const delays = options.streamRetryDelaysMs;
+    if (
+      delays !== undefined &&
+      (!Array.isArray(delays) ||
+        delays.length > 2 ||
+        delays.some((ms) => !Number.isFinite(ms) || ms < 0))
+    )
+      throw invalidInput();
+    this.#streamRetryDelaysMs = delays ?? STREAM_RETRY_DELAYS_MS;
     this.#reset();
   }
 
@@ -1131,6 +1216,39 @@ export class EmbeddedMagpieManagement {
   }
 
   async chatStream(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
+    // 3.5.7 stream-retry wrapper (see STREAM_RETRY_DELAYS_MS): covers
+    // both the direct stream and the gateway whole-reply path, since
+    // both surface here as one streaming call to the agent loop.
+    let emitted = false;
+    const trackedDelta = (text) => {
+      if (typeof text === 'string' && text) emitted = true;
+      onDelta(text);
+    };
+    const trackedReasoning = (text) => {
+      if (typeof text === 'string' && text) emitted = true;
+      onReasoning(text);
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.#chatStreamOnce(value, {
+          onDelta: trackedDelta,
+          onReasoning: trackedReasoning,
+          signal,
+        });
+      } catch (error) {
+        if (
+          emitted ||
+          signal?.aborted ||
+          attempt >= this.#streamRetryDelaysMs.length ||
+          !streamRetryable503(error)
+        )
+          throw error;
+        await sleepAbortable(this.#streamRetryDelaysMs[attempt], signal);
+      }
+    }
+  }
+
+  async #chatStreamOnce(value = {}, { onDelta = () => {}, onReasoning = () => {}, signal } = {}) {
     const { messages, model, tools, channel, reasoningEffort, fastMode } = this.#chatInput(value);
     // Gateway channel skips direct entirely so Magpie records the
     // routing process; direct channel is direct-first as before.

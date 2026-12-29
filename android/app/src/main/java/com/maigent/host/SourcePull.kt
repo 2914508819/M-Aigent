@@ -674,13 +674,23 @@ object SourcePull {
         return children.singleOrNull()?.takeIf { isRoot(it) }
     }
 
-    /** True when the staged tree still needs the on-device build. */
+    /**
+     * True when the staged tree still needs the on-device build.
+     * Dist must also carry a version stamp matching package.json
+     * (3.5.4): a bumped version with a stale dist made the web
+     * 新版本 banner un-clearable by refresh.
+     */
     fun needsBuild(staging: File): Boolean {
         val dist = File(staging, "apps/web/dist/index.html").isFile
+        val stamp = try {
+            JSONObject(File(staging, "apps/web/dist/version.json").readText())
+                .optString("version")
+        } catch (_: Exception) { "" }
+        val distCurrent = dist && stamp.isNotBlank() && stamp == versionOf(staging)
         val deps = listOf(
             "@modelcontextprotocol/client", "ajv", "ajv-formats", "yaml",
         ).all { File(staging, "node_modules/$it/package.json").isFile }
-        return !(dist && deps)
+        return !(distCurrent && deps)
     }
 
     /**

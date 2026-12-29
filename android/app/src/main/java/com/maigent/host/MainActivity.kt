@@ -40,6 +40,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -1987,6 +1988,88 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { leftMargin = dp(12) })
         appCard.addView(liveIslandRow)
+        // 允许操作手机 (3.5.5): master gate, default OFF. While
+        // off the bridge refuses every phone-operation tool
+        // (tap/swipe/input/key/launch/root/vscreen actions);
+        // read-only looking still works. Only the user flips it.
+        val phoneControlRow = LinearLayout(this)
+        phoneControlRow.orientation = LinearLayout.HORIZONTAL
+        phoneControlRow.gravity = Gravity.CENTER_VERTICAL
+        phoneControlRow.setPadding(0, dp(12), 0, 0)
+        val phoneControlTexts = LinearLayout(this)
+        phoneControlTexts.orientation = LinearLayout.VERTICAL
+        phoneControlTexts.addView(label("允许操作手机", 15f, textColor, bold = true))
+        phoneControlTexts.addView(label(
+            "总闸，默认关。关时 AI 的点按/滑动/输入/按键/启动应用/Root/虚拟屏操作" +
+                "全部被宿主拒绝，AI 不能自己打开或绕过；只读看屏幕（控件树/截屏/OCR）不受影响。" +
+                "打开后仍走现有审批/完全权限语义，操作活动岛上强制可见。",
+            12f, secondary,
+        ).apply { setPadding(0, dp(2), 0, 0) })
+        phoneControlRow.addView(phoneControlTexts, LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val phoneControlSwitch = Switch(this)
+        phoneControlSwitch.isChecked = Prefs.phoneControlEnabled(this)
+        phoneControlSwitch.setOnCheckedChangeListener { _, checked ->
+            Prefs.setPhoneControlEnabled(this, checked)
+            toast(if (checked) "已允许 AI 操作手机（仍走审批）" else "已禁止 AI 操作手机")
+        }
+        phoneControlRow.addView(phoneControlSwitch, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { leftMargin = dp(12) })
+        appCard.addView(phoneControlRow)
+        // 定位模式三档滑动开关 (3.5.5): 控件树 | 自动 | OCR识别,
+        // default 自动. Only the user switches; AI cannot.
+        val locateTexts = LinearLayout(this)
+        locateTexts.orientation = LinearLayout.VERTICAL
+        locateTexts.setPadding(0, dp(12), 0, 0)
+        locateTexts.addView(label("定位模式", 15f, textColor, bold = true))
+        val locateDesc = label("", 12f, secondary)
+            .apply { setPadding(0, dp(2), 0, 0) }
+        locateTexts.addView(locateDesc)
+        appCard.addView(locateTexts)
+        val locateLabels = listOf("控件树", "自动", "OCR识别")
+        val locateDescs = listOf(
+            "控件树：只用无障碍节点坐标定位，不跑 OCR。准、快，但游戏/自绘界面找不到。",
+            "自动（默认）：先控件树匹配，找不到自动用 ML Kit OCR 文字框兜底（OCR 为下载组件，未下载时如实报错）。",
+            "OCR识别：只用 ML Kit OCR 文字框定位，不查控件树。适合控件树读不到的界面（需先拉取 OCR 组件）。",
+        )
+        val locateLabelRow = LinearLayout(this)
+        locateLabelRow.orientation = LinearLayout.HORIZONTAL
+        val locateLabelViews = locateLabels.map { name ->
+            label(name, 13f, secondary, bold = true).apply {
+                gravity = Gravity.CENTER
+            }.also {
+                locateLabelRow.addView(it, LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+        }
+        fun refreshLocate(mode: Int) {
+            locateDesc.text = locateDescs[mode]
+            locateLabelViews.forEachIndexed { index, view ->
+                view.setTextColor(if (index == mode) textColor else secondary)
+            }
+        }
+        val locateSlider = SeekBar(this).apply {
+            max = 2
+            progress = Prefs.locateMode(this@MainActivity)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        Prefs.setLocateMode(this@MainActivity, value)
+                        refreshLocate(value)
+                    }
+                }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    toast("定位模式：${locateLabels[Prefs.locateMode(this@MainActivity)]}")
+                }
+            })
+        }
+        appCard.addView(locateSlider, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(4) })
+        appCard.addView(locateLabelRow)
+        refreshLocate(Prefs.locateMode(this))
         appCard.addView(label("服务地址", 13f, secondary)
             .apply { setPadding(0, dp(12), 0, dp(6)) })
         serviceUrlInput = input("http://127.0.0.1:4173", Prefs.serviceUrl(this))

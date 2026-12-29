@@ -2,6 +2,7 @@
 // Builds the downloadable runtime components for a GitHub Release:
 //   node-runtime-arm64.zip  (libnode.so + libnodebridge.so + libc++_shared.so)
 //   magpie-arm64.zip        (magpie)
+//   mlkit-ocr-arm64.zip     (ML Kit 中文 OCR, via build-ocr-component.sh)
 //   components.json         ({file: {size, sha256}} for in-app verification)
 // Upload all three to the release tagged v<version>; the APK downloads
 // from https://github.com/2914508819/M-Aigent/releases/download/v<version>/
@@ -42,7 +43,12 @@ zip(
 zip([[path.join(jni, 'libmagpie.so'), 'magpie']], path.join(out, 'magpie-arm64.zip'));
 
 const manifest = {};
-for (const name of ['node-runtime-arm64.zip', 'magpie-arm64.zip']) {
+// mlkit-ocr-arm64.zip (3.5.6, optional OCR component) is built by
+// scripts/build-ocr-component.sh into the same out dir; include it
+// in the manifest when present so the app verifies size + SHA-256.
+const names = ['node-runtime-arm64.zip', 'magpie-arm64.zip'];
+if (fs.existsSync(path.join(out, 'mlkit-ocr-arm64.zip'))) names.push('mlkit-ocr-arm64.zip');
+for (const name of names) {
   const file = path.join(out, name);
   const data = fs.readFileSync(file);
   manifest[name] = {

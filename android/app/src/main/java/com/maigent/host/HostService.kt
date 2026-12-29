@@ -102,7 +102,13 @@ class HostService : Service() {
         } else if (!watchdogArmed) {
             // Desired from a previous session but never armed in this
             // one (app reopened / process revived): show status only,
-            // wait for the user to tap 启动.
+            // wait for the user to tap 启动. Confirm-only exception
+            // (3.5.4): a pending slot whose own process is already
+            // answering healthy (confirmMatches passed) has proved
+            // itself — clear pendingBoot instead of leaving it stuck
+            // neither confirmed nor fallen back (优化需求 06). No
+            // restart/fallback from here; that still needs arming.
+            if (healthy) SourcePull.markBootSuccess(this, health)
             unhealthyStreak = 0
         } else if (healthy) {
             unhealthyStreak = 0

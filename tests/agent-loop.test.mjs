@@ -801,7 +801,7 @@ test('工具被上游拒绝（502 forbidden）自动回退纯聊天一次并小�
   assert.equal(assistant.text, '纯聊天回复');
   assert.equal(assistant.status, 'completed');
   assert.equal(assistant.note, '该模型不支持工具，已回退纯聊天');
-  // 3.5.2: tools attempt + alt-channel tools retry + plain fallback.
+  // 3.5.5: tools attempt + alt-channel tools retry + plain fallback.
   assert.equal(f.requests.length, 3, 'tools + alt-channel retry + plain fallback');
   assert.ok(f.requests[0].tools?.length, 'first request carried tools');
   assert.ok(f.requests[1].tools?.length, 'alt-channel retry still carried tools');

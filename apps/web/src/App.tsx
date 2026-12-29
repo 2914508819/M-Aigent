@@ -1443,16 +1443,42 @@ export function App() {
             )}
           </>
         )}
-        {serverVersion && isNewerVersion(serverVersion, BUNDLED_VERSION) && (
-          <div className="runtime-warning" role="alert">
-            <span>
-              有新版本 {serverVersion}（当前页面 {BUNDLED_VERSION}），刷新即可使用新界面。
-            </span>
-            <button type="button" onClick={() => location.reload()}>
-              立即刷新
-            </button>
-          </div>
-        )}
+        {serverVersion && isNewerVersion(serverVersion, BUNDLED_VERSION) && (() => {
+          // Refresh must cache-bust (3.5.4): plain location.reload()
+          // in the host WebView can serve the cached index, and a
+          // stale dist (version bumped, UI not rebuilt) reloads the
+          // same old bundle forever. Remember the attempt; if the
+          // banner survives a cache-busted reload, say so instead
+          // of looping "刷新即可".
+          const tried = (() => {
+            try {
+              return sessionStorage.getItem('m-aigent.reload-for-version') === serverVersion;
+            } catch {
+              return false;
+            }
+          })();
+          const reload = () => {
+            try {
+              sessionStorage.setItem('m-aigent.reload-for-version', serverVersion);
+            } catch { /* ignore */ }
+            const url = new URL(location.href);
+            url.searchParams.set('_v', serverVersion);
+            url.searchParams.set('_t', String(Date.now()));
+            location.assign(url.toString());
+          };
+          return (
+            <div className="runtime-warning" role="alert">
+              <span>
+                {tried
+                  ? `已刷新仍是旧界面（服务 ${serverVersion}，页面 ${BUNDLED_VERSION}）：更新包的 dist 未随版本重建，请拉取构建或重打含新 dist 的包。`
+                  : `有新版本 ${serverVersion}（当前页面 ${BUNDLED_VERSION}），刷新即可使用新界面。`}
+              </span>
+              <button type="button" onClick={reload}>
+                立即刷新
+              </button>
+            </div>
+          );
+        })()}
         {storageError && (
           <div className="storage-warning" role="alert">
             当前浏览器的本地存储不可写，修改仅保留在本次页面中。可以在设置中导出。

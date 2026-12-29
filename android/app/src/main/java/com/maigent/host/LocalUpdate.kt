@@ -149,6 +149,23 @@ object LocalUpdate {
             if (restart) {
                 Prefs.setServiceDesired(context, true)
                 SourcePull.markPendingBootStarted(context)
+                // Arm the watchdog (3.5.4, 优化需求 06): stopping the
+                // old service above set desired=false, and HostService
+                // probe() disarms on that — restarting Node alone left
+                // pendingBoot neither confirmed nor fallen back until
+                // a manual arm. Mirror MainActivity.startHostService.
+                val hostIntent = Intent(context, HostService::class.java)
+                    .putExtra(HostService.EXTRA_ARM_WATCHDOG, true)
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 26) {
+                        context.startForegroundService(hostIntent)
+                    } else {
+                        context.startService(hostIntent)
+                    }
+                } catch (_: Exception) {
+                    // Background-start restriction: probe()'s
+                    // confirm-only path still clears pendingBoot.
+                }
                 val intent = Intent(context, NodeService::class.java)
                 if (android.os.Build.VERSION.SDK_INT >= 26) {
                     context.startForegroundService(intent)

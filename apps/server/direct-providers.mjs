@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { AppError } from './errors.mjs';
+import { AppError, parseRetryAfterSec } from './errors.mjs';
 import { sanitizeUpstreamMessage } from './magpie-runtime.mjs';
 import { CLIENT_IDENTITY_HEADERS } from '../core/version.mjs';
 
@@ -211,7 +211,7 @@ async function postJson(url, headers, payload, env, signal) {
   }
   if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES)
     throw failure(502, 'DIRECT_RESPONSE_TOO_LARGE', '直连模型响应过大。');
-  return { status: response.status, text };
+  return { status: response.status, text, retryAfter: response.headers.get('retry-after') };
 }
 
 // Internal agent-loop message shapes (host-side only):
@@ -344,7 +344,18 @@ export function toolCallsFromChatMessage(message) {
     }));
 }
 
-function upstreamError(status, parsed, key) {
+// A mid-stream SSE error event may carry its own status (numeric
+// status field, or a bare "503" code); keep it so stream-retry
+// (3.5.7) can tell a 503-after-output from a generic stream failure.
+function streamErrorStatus(err) {
+  const status = Number(err?.status);
+  if (Number.isInteger(status) && status >= 400 && status <= 599) return status;
+  if (typeof err?.code === 'string' && /^\d{3}$/u.test(err.code)) return Number(err.code);
+  if (Number.isInteger(err?.code) && err.code >= 400 && err.code <= 599) return err.code;
+  return 502;
+}
+
+function upstreamError(status, parsed, key, retryAfter = null) {
   const rawCode =
     typeof parsed?.error?.code === 'string'
       ? parsed.error.code
@@ -365,11 +376,15 @@ function upstreamError(status, parsed, key) {
   if (message && key) message = message.split(key).join('<redacted>');
   // Keep the real upstream status in details: the agent loop uses it
   // to tell a tools-rejection (400/403/502) from a plain failure.
+  const retryAfterSec = parseRetryAfterSec(retryAfter);
   return new AppError(
     502,
     code,
     `直连模型请求失败（HTTP ${status}${rawCode ? `，${rawCode}` : ''}）${message ? `：${message}` : ''}`,
-    { upstreamStatus: status },
+    {
+      upstreamStatus: status,
+      ...(retryAfterSec === null ? {} : { retryAfterSec }),
+    },
   );
 }
 
@@ -522,7 +537,7 @@ export async function directChat(entry, modelName, messages, env = process.env, 
     // handled below as invalid/empty
   }
   if (result.status < 200 || result.status >= 300)
-    throw upstreamError(result.status, parsed, entry.key);
+    throw upstreamError(result.status, parsed, entry.key, result.retryAfter);
   return parsedReply(parsed, useResponses, modelName);
 }
 
@@ -630,7 +645,13 @@ export async function directChatStream(entry, modelName, messages, options = {})
       try {
         parsed = JSON.parse(text);
       } catch {}
-      if (!response.ok) throw upstreamError(response.status, parsed, entry.key);
+      if (!response.ok)
+        throw upstreamError(
+          response.status,
+          parsed,
+          entry.key,
+          response.headers.get('retry-after'),
+        );
       // No streaming support upstream: plain JSON reply as one delta.
       const reply = parsedReply(parsed, useResponses, modelName);
       if (reply.content) emit(reply.content);
@@ -701,7 +722,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
           }
         } else if (event.type === 'response.failed' || event.type === 'error') {
           const err = event.response?.error ?? event.error ?? event;
-          throw upstreamError(502, { error: err }, entry.key);
+          throw upstreamError(streamErrorStatus(err), { error: err }, entry.key);
         }
       } else {
         const choice = event.choices?.[0];
@@ -720,7 +741,7 @@ export async function directChatStream(entry, modelName, messages, options = {})
               slot.arguments += part.function.arguments;
           }
         }
-        if (event.error) throw upstreamError(502, event, entry.key);
+        if (event.error) throw upstreamError(streamErrorStatus(event.error), event, entry.key);
       }
     };
     for (;;) {

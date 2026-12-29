@@ -171,6 +171,14 @@ class BridgeServer(private val context: Context) {
             .put("pendingAuthorization", JSONArray(enabledPending))
             .put("disabled", JSONArray(disabled))
             .put("accessibilityConnected", a11y)
+            // 3.5.5 switches, host-probed truth for the model:
+            // phoneControl is the 允许操作手机 master gate
+            // (default off); locateMode is the 定位模式档位
+            // (0=控件树 1=自动 2=OCR识别， default 自动）.
+            .put("phoneControlEnabled", Prefs.phoneControlEnabled(context))
+            .put("locateMode", Prefs.locateMode(context))
+            // OCR is a downloadable component (3.5.6); host-probed truth.
+            .put("ocrComponentReady", OcrEngine.componentReady(context))
             .put("rootGranted", root)
             .put("rootShellAlive", Privilege.rootShellAlive())
             .put("privilegeTier", tier.id)
@@ -208,6 +216,20 @@ class BridgeServer(private val context: Context) {
             return fail(
                 "CAPABILITY_DISABLED",
                 "能力 $capability 已在宿主 App「工具」页关闭；不要重试，先请用户打开开关。",
+            )
+        }
+        // 允许操作手机 master gate (3.5.5): default OFF, enforced
+        // here in the host so no model-side path can open or
+        // bypass it. Every phone-operation capability is refused
+        // outright while off; read-only looking still works.
+        if (capability in Capabilities.phoneOps &&
+            !Prefs.phoneControlEnabled(context)
+        ) {
+            return fail(
+                "PHONE_CONTROL_DISABLED",
+                "「允许操作手机」总闸关着，$capability 被拒绝：不要重试、不要改走其他工具绕过，" +
+                    "先请用户在宿主 App「设置」页打开「允许操作手机」开关。" +
+                    "只读观察（host_ui_dump/host_screenshot/host_ocr/host_locate）不受影响。",
             )
         }
         return when (capability) {
@@ -460,18 +482,94 @@ class BridgeServer(private val context: Context) {
                 )
                 is HostAccessibilityService.Shot.Err -> fail(shot.code, shot.message)
             }
+            "host.ui.ocr" -> when (val capture = service.captureBitmap()) {
+                is HostAccessibilityService.Capture.Err ->
+                    fail(capture.code, capture.message)
+                is HostAccessibilityService.Capture.Ok -> {
+                    val result = OcrEngine.recognize(context, capture.bitmap)
+                    capture.bitmap.recycle()
+                    when (result) {
+                        is OcrEngine.Result.Err -> fail(result.code, result.message)
+                        is OcrEngine.Result.Ok -> ok(
+                            "OCR 识别 ${result.boxes.size} 行文字（ML Kit 中文，坐标为屏幕像素）",
+                            JSONObject()
+                                .put("engine", "mlkit-text-recognition-chinese")
+                                .put("width", result.width)
+                                .put("height", result.height)
+                                .put(
+                                    "coordinateSpace",
+                                    "bounds/center 为屏幕像素坐标，可直接 host_click 点 center。",
+                                )
+                                .put(
+                                    "lines",
+                                    JSONArray(result.boxes.map { it.toJson() }),
+                                ),
+                        )
+                    }
+                }
+            }
+            "host.ui.locate" -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) return fail(
+                    "INVALID_ARGUMENT", "locate 需要 text（目标文字）。",
+                )
+                val mode = Prefs.locateMode(context)
+                when (val located = service.locateByText(text, mode)) {
+                    is HostAccessibilityService.Locate.Err ->
+                        fail(located.code, located.message)
+                    is HostAccessibilityService.Locate.Ok -> ok(
+                        "已定位「${located.matchedText}」（来源：" +
+                            (if (located.source == "tree") "控件树" else "ML Kit OCR") +
+                            "），中心 ${located.centerX.toInt()},${located.centerY.toInt()}",
+                        JSONObject()
+                            .put("source", located.source)
+                            .put("matchedText", located.matchedText)
+                            .put("locateMode", mode)
+                            .put(
+                                "bounds",
+                                JSONArray(
+                                    listOf(
+                                        located.bounds.left, located.bounds.top,
+                                        located.bounds.right, located.bounds.bottom,
+                                    ),
+                                ),
+                            )
+                            .put(
+                                "center",
+                                JSONArray(
+                                    listOf(
+                                        located.centerX.toInt(),
+                                        located.centerY.toInt(),
+                                    ),
+                                ),
+                            ),
+                    )
+                }
+            }
             "host.ui.tap" -> {
                 val text = args.optString("text")
+                val source = arrayOfNulls<String>(1)
                 val error = when {
-                    text.isNotEmpty() -> service.tapByText(text)
+                    text.isNotEmpty() -> service.tapByTextLocate(
+                        text, Prefs.locateMode(context), source,
+                    )
                     args.has("x") && args.has("y") -> service.tap(
                         args.optDouble("x").toFloat(), args.optDouble("y").toFloat(),
                     )
                     else -> return fail(
-                        "INVALID_ARGUMENT", "tap 需要 text 或 x+y 坐标（来自最近一次 dump）。",
+                        "INVALID_ARGUMENT",
+                        "tap 需要 text（走定位链路）或 x+y 坐标（来自最近一次 dump/locate）。",
                     )
                 }
-                if (error == null) ok("已点击${if (text.isNotEmpty()) "「$text」" else "坐标"}")
+                if (error == null) ok(
+                    "已点击${if (text.isNotEmpty()) "「$text」" else "坐标"}" +
+                        when (source[0]) {
+                            "tree" -> "（控件树定位）"
+                            "ocr" -> "（ML Kit OCR 定位）"
+                            else -> ""
+                        },
+                    JSONObject().put("locateSource", source[0] ?: "coords"),
+                )
                 else fail("TAP_FAILED", error)
             }
             "host.ui.swipe" -> {

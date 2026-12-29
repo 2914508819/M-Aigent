@@ -122,6 +122,38 @@ object Prefs {
             .apply()
     }
 
+    /**
+     * 允许操作手机 (3.5.5): master gate for every phone-operation
+     * tool (tap/swipe/input/key/launch/root/vscreen actions...).
+     * Default OFF. Only the user flips it in 设置; the bridge
+     * enforces it host-side so the AI cannot open or bypass it.
+     * Read-only looking (dump/screenshot/OCR/locate) stays allowed.
+     */
+    fun phoneControlEnabled(context: Context): Boolean =
+        prefs(context).getBoolean("phone_control_enabled", false)
+
+    fun setPhoneControlEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("phone_control_enabled", enabled).apply()
+    }
+
+    /**
+     * 定位模式三档滑动开关 (3.5.5): 0=控件树 (accessibility node
+     * bounds only, no OCR), 1=自动 (default; tree first, ML Kit
+     * OCR fallback on miss), 2=OCR识别 (ML Kit text boxes only,
+     * no tree lookup). Only the user switches it in 设置; the AI
+     * cannot change the档位.
+     */
+    const val LOCATE_TREE = 0
+    const val LOCATE_AUTO = 1
+    const val LOCATE_OCR = 2
+
+    fun locateMode(context: Context): Int =
+        prefs(context).getInt("locate_mode", LOCATE_AUTO).coerceIn(0, 2)
+
+    fun setLocateMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt("locate_mode", mode.coerceIn(0, 2)).apply()
+    }
+
     /** Per-capability tool switches (工具 page), default on. */
     fun capabilityEnabled(context: Context, capability: String): Boolean =
         prefs(context).getBoolean("cap_$capability", true)

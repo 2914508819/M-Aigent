@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import os from 'node:os';
-import { AppError } from './errors.mjs';
+import { AppError, parseRetryAfterSec } from './errors.mjs';
 import { CLIENT_USER_AGENT } from '../core/version.mjs';
 import { HEADER_PRESETS_JS } from './header-presets.mjs';
 import { prepareMagpieBunEnv } from './magpie-bun.mjs';
@@ -1536,6 +1536,10 @@ export class EmbeddedMagpieRuntime {
                       : '内置 Magpie 请求失败。',
                 );
                 error.upstreamStatus = status;
+                // 3.5.7 stream-retry: carry Retry-After up so a 503
+                // with retry-after > 10s is not retried blindly.
+                const retryAfterSec = parseRetryAfterSec(incoming.headers['retry-after']);
+                if (retryAfterSec !== null) error.retryAfterSec = retryAfterSec;
                 if (upstreamMessage) error.upstreamMessage = upstreamMessage;
                 finish(error);
               });

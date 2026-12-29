@@ -39,9 +39,18 @@ const serverDeps = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'
 const depsPresent = serverDeps.every((name) =>
   fs.existsSync(path.join(root, 'node_modules', name, 'package.json')));
 
-if (!force && fs.existsSync(distIndex) && depsPresent) {
+// Dist version stamp (3.5.4): a version bump without a dist rebuild
+// ships a stale UI whose 新版本 banner refresh can never clear.
+// Only skip when the stamp matches package.json.
+const distStamp = path.join(root, 'apps/web/dist/version.json');
+let stampVersion = '';
+try { stampVersion = JSON.parse(fs.readFileSync(distStamp, 'utf8')).version || ''; } catch {}
+if (!force && fs.existsSync(distIndex) && depsPresent && stampVersion === pkg.version) {
   log(`拉取包已含 dist 与运行依赖（v${pkg.version}），跳过构建。`);
   process.exit(0);
+}
+if (fs.existsSync(distIndex) && stampVersion !== pkg.version) {
+  log(`dist 版本戳 ${stampVersion || '无'} 与 package.json ${pkg.version} 不一致，重建前端。`);
 }
 
 // ---------- dependency closure from package-lock ----------
@@ -356,5 +365,6 @@ if (fs.existsSync(publicDir)) {
       { recursive: true });
   }
 }
+fs.writeFileSync(distStamp, JSON.stringify({ version: pkg.version }));
 if (!fs.existsSync(distIndex)) throw new Error('构建完成但 dist/index.html 不存在');
 log(`构建完成：apps/web/dist 就绪（v${pkg.version}，${result.outputFiles.length} 个文件）。`);

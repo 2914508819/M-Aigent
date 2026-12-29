@@ -90,6 +90,26 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     timeoutMs: 30_000,
   },
   {
+    // ML Kit OCR (3.5.5, component since 3.5.6): Chinese on-device model over a
+    // full-resolution accessibility screenshot; read-only looking.
+    capability: 'host.ui.ocr',
+    tool: 'host_ocr',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 45_000,
+  },
+  {
+    // Locate chain (3.5.5): 定位模式三档 （控件树 | 自动 default |
+    // OCR识别） chosen by the user in host 设置； read-only.
+    capability: 'host.ui.locate',
+    tool: 'host_locate',
+    risk: 'read',
+    sideEffects: 'none',
+    requiresApproval: false,
+    timeoutMs: 45_000,
+  },
+  {
     capability: 'host.ui.tap',
     tool: 'host_click',
     risk: 'write',
@@ -660,8 +680,29 @@ const TOOL_SPECS = [
     inputSchema: noArgs,
   },
   {
+    tool: 'host_ocr',
+    description:
+      'ML Kit 中文 OCR 识别当前屏幕（自有桥；OCR 是下载组件，未下载时报 OCR_COMPONENT_MISSING，请用户在宿主拉取组件）：返回每行文字与 bounds/center 屏幕像素坐标，可直接 host_click 点 center。' +
+      '控件树读不到的游戏/Canvas/自绘界面用它；只读观察，不受「允许操作手机」总闸影响。',
+    inputSchema: noArgs,
+  },
+  {
+    tool: 'host_locate',
+    description:
+      '按目标文字定位（自有桥，只读）：走宿主「定位模式」三档——控件树（只查无障碍节点）/ 自动（默认，控件树优先、找不到 ML Kit OCR 兜底）/ OCR识别（只跑 OCR），' +
+      '档位由用户在宿主设置里切，AI 不能自己切。返回 source（tree/ocr）、bounds 与 center 屏幕像素坐标；找不到如实报错，不要猜坐标。',
+    inputSchema: {
+      type: 'object',
+      properties: { text: str(500) },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
     tool: 'host_click',
-    description: '点击控件（自有桥）：优先按 text，坐标来自最近一次 host_ui_dump。',
+    description:
+      '点击控件（自有桥）：优先按 text 走定位链路（控件树→按定位模式档位 OCR 兜底，结果注明来源），或传最近一次 dump/locate 的坐标。' +
+      '受「允许操作手机」总闸控制：总闸关时宿主直接拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过，请用户在宿主设置打开。',
     approvalPrompt: '在手机屏幕上点击 {text}{x},{y}',
     inputSchema: {
       type: 'object',
@@ -671,7 +712,7 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_type',
-    description: '向当前输入框输入文本（自有桥）。默认替换现有内容，append=true 时追加。',
+    description: '向当前输入框输入文本（自有桥）。默认替换现有内容，append=true 时追加。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '在手机上输入文本',
     inputSchema: {
       type: 'object',
@@ -694,7 +735,7 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_swipe',
-    description: '滑动屏幕（自有桥），坐标来自最近观察。',
+    description: '滑动屏幕（自有桥），坐标来自最近观察。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '在手机屏幕上滑动',
     inputSchema: {
       type: 'object',
@@ -716,7 +757,7 @@ const TOOL_SPECS = [
       '以 Root 身份在手机上执行 shell 命令（自有桥常驻 su 通道，死了自动拉活，不需要 Shizuku/无线调试）。' +
       '返回 value.exitCode 与 value.output；非零退出码是真实结果，读 output 里的报错，不要当通道故障重试。' +
       '未 Root 授权时返回 AUTHORIZATION_PENDING，先请用户在宿主「能力」页点「请求 Root」。' +
-      '这是最高权限：命令先想清再发，破坏性操作（删文件、改系统设置、停服务）务必在审批里说清。',
+      '这是最高权限：命令先想清再发，破坏性操作（删文件、改系统设置、停服务）务必在审批里说清。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '以 Root 身份执行命令：{command}',
     inputSchema: {
       type: 'object',
@@ -779,7 +820,7 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_vscreen_tap',
-    description: '点击虚拟屏坐标（自有桥），坐标来自最近一次 host_vscreen_see。',
+    description: '点击虚拟屏坐标（自有桥），坐标来自最近一次 host_vscreen_see。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '点击虚拟屏 {x},{y}',
     inputSchema: {
       type: 'object',
@@ -790,7 +831,7 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_vscreen_swipe',
-    description: '滑动虚拟屏（自有桥），坐标来自最近一次 host_vscreen_see。',
+    description: '滑动虚拟屏（自有桥），坐标来自最近一次 host_vscreen_see。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '滑动虚拟屏',
     inputSchema: {
       type: 'object',
@@ -828,13 +869,13 @@ const TOOL_SPECS = [
   },
   {
     tool: 'host_vscreen_close',
-    description: '关闭虚拟屏并退出 daemon（自有桥）：用完就关，释放后台副屏。没开时调用也是成功。',
+    description: '关闭虚拟屏并退出 daemon（自有桥）：用完就关，释放后台副屏。没开时调用也是成功。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '关闭虚拟屏',
     inputSchema: noArgs,
   },
   {
     tool: 'host_launch',
-    description: '启动应用（自有桥），package 为包名。',
+    description: '启动应用（自有桥），package 为包名。受「允许操作手机」总闸控制，关时宿主拒绝（PHONE_CONTROL_DISABLED），不要重试或绕过。',
     approvalPrompt: '在手机上启动应用 {package}',
     inputSchema: {
       type: 'object',

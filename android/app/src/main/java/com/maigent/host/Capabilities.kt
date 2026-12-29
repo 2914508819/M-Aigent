@@ -28,6 +28,8 @@ object Capabilities {
         Spec("host.clipboard.write", "写剪贴板", "写入剪贴板文本", false),
         Spec("host.ui.dump", "界面结构", "读取当前界面控件树（需无障碍授权）", false, true),
         Spec("host.ui.screenshot", "截屏", "无障碍截屏，Android 11+（需无障碍授权）", false, true),
+        Spec("host.ui.ocr", "屏幕 OCR", "ML Kit 中文 OCR 识别当前屏幕文字与坐标框（需无障碍授权）", false, true),
+        Spec("host.ui.locate", "定位文字", "按文字定位控件：控件树优先，自动 OCR 模式下 ML Kit 兜底（需无障碍授权）", false, true),
         Spec("host.ui.tap", "点击", "模拟点击屏幕（需无障碍授权）", false, true),
         Spec("host.ui.input", "输入文本", "向输入框填文本（需无障碍授权）", false, true),
         Spec("host.ui.key", "按键", "模拟系统按键（需无障碍授权）", false, true),
@@ -67,4 +69,20 @@ object Capabilities {
     val root = all.filter { it.needsRoot }.map { it.id }
     val browser = all.filter { it.id.startsWith("host.browser.") }.map { it.id }
     val vscreen = all.filter { it.id.startsWith("host.vscreen.") }.map { it.id }
+
+    /**
+     * Phone-operation capabilities behind the 允许操作手机 master
+     * gate (3.5.5, default off, host-enforced). Root exec is in:
+     * it could inject input directly, so leaving it out would make
+     * the gate decorative. Read-only looking (dump/screenshot/
+     * OCR/locate/app list/clipboard read) and in-app browser work
+     * are not phone operations and stay outside the gate.
+     */
+    val phoneOps = setOf(
+        "host.ui.tap", "host.ui.input", "host.ui.key", "host.ui.swipe",
+        "host.app.launch", "host.clipboard.write", "host.root.exec",
+        "host.vscreen.create", "host.vscreen.launch", "host.vscreen.tap",
+        "host.vscreen.swipe", "host.vscreen.type", "host.vscreen.key",
+        "host.vscreen.close",
+    )
 }

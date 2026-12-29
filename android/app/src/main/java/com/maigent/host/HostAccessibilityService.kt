@@ -63,6 +63,68 @@ class HostAccessibilityService : AccessibilityService() {
         data class Err(val code: String, val message: String) : Shot()
     }
 
+    sealed class Capture {
+        data class Ok(val bitmap: Bitmap) : Capture()
+        data class Err(val code: String, val message: String) : Capture()
+    }
+
+    /**
+     * Full-resolution screenshot bitmap for OCR (3.5.5): OCR boxes
+     * must map 1:1 onto screen coordinates, so no downscale here
+     * (unlike the model-facing screenshot below). Caller recycles.
+     */
+    fun captureBitmap(): Capture {
+        if (Build.VERSION.SDK_INT < 30) {
+            return Capture.Err(
+                "UNSUPPORTED",
+                "无障碍截屏需要 Android 11（API 30）以上，当前 API ${Build.VERSION.SDK_INT}。",
+            )
+        }
+        val latch = CountDownLatch(1)
+        var result: Capture = Capture.Err("SCREENSHOT_FAILED", "截屏无响应。")
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        try {
+                            val buffer = screenshot.hardwareBuffer
+                            val bitmap = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                            buffer.close()
+                            result = if (bitmap == null) {
+                                Capture.Err("SCREENSHOT_FAILED", "截屏位图为空。")
+                            } else {
+                                val software = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                bitmap.recycle()
+                                Capture.Ok(software)
+                            }
+                        } catch (e: Exception) {
+                            result = Capture.Err("SCREENSHOT_FAILED", "截屏处理失败：${e.message}")
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        result = Capture.Err(
+                            "SCREENSHOT_FAILED",
+                            "系统截屏失败（errorCode=$errorCode）；" +
+                                "锁屏或安全窗口（FLAG_SECURE）时截不到。",
+                        )
+                        latch.countDown()
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            return Capture.Err("SCREENSHOT_FAILED", "截屏调用失败：${e.message}")
+        }
+        if (!latch.await(10, TimeUnit.SECONDS)) {
+            return Capture.Err("SCREENSHOT_TIMEOUT", "截屏超时（10 秒）。")
+        }
+        return result
+    }
+
     fun screenshot(maxWidth: Int = 1080): Shot {
         if (Build.VERSION.SDK_INT < 30) {
             return Shot.Err(
@@ -199,6 +261,107 @@ class HostAccessibilityService : AccessibilityService() {
             if (!bounds.isEmpty) return tap(bounds.exactCenterX(), bounds.exactCenterY())
         }
         return "控件「$text」没有可见区域，且 ACTION_CLICK 不可用。"
+    }
+
+    // ---------- locate chain (3.5.5) ----------
+
+    /**
+     * Locate outcome. source = "tree" | "ocr"; coordinates are
+     * screen pixels, directly tappable. Err is honest: no fake
+     * coordinates when nothing matched.
+     */
+    sealed class Locate {
+        data class Ok(
+            val source: String,
+            val matchedText: String,
+            val bounds: Rect,
+        ) : Locate() {
+            val centerX: Float get() = bounds.exactCenterX()
+            val centerY: Float get() = bounds.exactCenterY()
+        }
+        data class Err(val code: String, val message: String) : Locate()
+    }
+
+    /**
+     * 定位链路 by 定位模式档位 (Prefs.locateMode):
+     * - 控件树： accessibility node bounds only, never OCR.
+     * - 自动 (default): tree first, ML Kit OCR fallback on miss.
+     * - OCR识别： ML Kit text boxes only, never the tree.
+     */
+    fun locateByText(text: String, mode: Int): Locate {
+        if (mode != Prefs.LOCATE_OCR) {
+            val root = rootInActiveWindow
+            if (root != null) {
+                for (node in findByText(root, text)) {
+                    val bounds = Rect()
+                    node.getBoundsInScreen(bounds)
+                    if (node.isVisibleToUser && !bounds.isEmpty) {
+                        val label = listOfNotNull(
+                            node.text?.toString(),
+                            node.contentDescription?.toString(),
+                        ).joinToString(" ").trim()
+                        return Locate.Ok("tree", label.ifEmpty { text }, bounds)
+                    }
+                }
+            } else if (mode == Prefs.LOCATE_TREE) {
+                return Locate.Err(
+                    "LOCATE_FAILED",
+                    "读不到当前窗口（无障碍未连接或窗口不可见），控件树档不跑 OCR。",
+                )
+            }
+            if (mode == Prefs.LOCATE_TREE) {
+                return Locate.Err(
+                    "LOCATE_NOT_FOUND",
+                    "控件树里找不到包含「$text」的可见控件（当前档位：控件树，不跑 OCR）；" +
+                        "先 host_ui_dump 观察，或请用户在宿主设置把定位模式切到「自动」/「OCR识别」。",
+                )
+            }
+        }
+        // 自动 fallback or OCR识别档.
+        return when (val capture = captureBitmap()) {
+            is Capture.Err -> Locate.Err(capture.code, capture.message)
+            is Capture.Ok -> {
+                val result = OcrEngine.recognize(this, capture.bitmap)
+                capture.bitmap.recycle()
+                when (result) {
+                    is OcrEngine.Result.Err -> Locate.Err(result.code, result.message)
+                    is OcrEngine.Result.Ok -> {
+                        val box = OcrEngine.match(result.boxes, text)
+                        if (box == null) Locate.Err(
+                            "LOCATE_NOT_FOUND",
+                            "OCR 在当前屏幕找不到「$text」（共识别 ${result.boxes.size} 行文字）；" +
+                                "不要猜坐标，先 host_ocr 看识别结果或 host_screenshot 看图确认。",
+                        ) else Locate.Ok("ocr", box.text, box.bounds)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Tap by target text through the locate chain. Tree hits keep
+     * the ACTION_CLICK preference of tapByText (a gesture only
+     * proves delivery); OCR hits tap the text-box centre.
+     * Returns error string, or null + fills [sourceOut] with
+     * "tree"/"ocr" so the caller can report how it located.
+     */
+    fun tapByTextLocate(text: String, mode: Int, sourceOut: Array<String?>): String? {
+        if (mode != Prefs.LOCATE_OCR) {
+            val error = tapByText(text)
+            if (error == null) {
+                sourceOut[0] = "tree"
+                return null
+            }
+            if (mode == Prefs.LOCATE_TREE) return error +
+                "（当前档位：控件树，不跑 OCR；可请用户在宿主设置切到「自动」/「OCR识别」）"
+        }
+        return when (val located = locateByText(text, Prefs.LOCATE_OCR)) {
+            is Locate.Err -> located.message
+            is Locate.Ok -> {
+                sourceOut[0] = "ocr"
+                tap(located.centerX, located.centerY)
+            }
+        }
     }
 
     private fun findByText(

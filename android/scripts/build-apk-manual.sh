@@ -34,7 +34,7 @@ else
 fi
 (cd $WORK && zip -q -0 $WORK/unsigned.apk lib/arm64-v8a/*.so)
 $BT/zipalign -f -p 4 $WORK/unsigned.apk $WORK/aligned.apk
-OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.5.9-debug.apk}
+OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.6.0-debug.apk}
 $BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out $OUT $WORK/aligned.apk
 $BT/apksigner verify --verbose $OUT | head -5
 $BT/aapt2 dump badging $OUT | head -5

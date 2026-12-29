@@ -1150,7 +1150,12 @@ export class EmbeddedMagpieManagement {
     const model = value.model === undefined || value.model === '' ? null : modelID(value.model);
     let tools = null;
     if (value.tools !== undefined && value.tools !== null) {
-      tools = array(value.tools, { max: 64 }).map((tool) => {
+      // Cap must stay well above the built-in catalog: 3.5.5 OCR
+      // (+2) and 3.5.8 GitHub connector (+2) pushed the enabled
+      // catalog to 66, and the old 64 cap rejected every tool round
+      // locally as MAGPIE_INVALID_INPUT before anything went upstream
+      // (device 2026-12-30, misread as an upstream tools refusal).
+      tools = array(value.tools, { max: 256 }).map((tool) => {
         inputObject(tool, ['name', 'description', 'parameters']);
         if (!/^[A-Za-z0-9_-]{1,64}$/u.test(tool.name ?? '')) throw invalidInput();
         if (!record(tool.parameters)) throw invalidInput();

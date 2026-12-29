@@ -48,15 +48,15 @@ test('两开关语义不变：总闸默认关、三档默认自动', async () =>
   assert.match(prefs, /getInt\("locate_mode", LOCATE_AUTO\)/);
 });
 
-test('版本单一源 3.5.9 / versionCode 359', async () => {
+test('版本单一源 3.6.0 / versionCode 360', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.9');
+  assert.equal(pkg.version, '3.6.0');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 359/);
-  assert.match(gradle, /versionName = "3\.5\.9"/);
+  assert.match(gradle, /versionCode = 360/);
+  assert.match(gradle, /versionName = "3\.6\.0"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="359"/);
-  assert.match(manifest, /android:versionName="3\.5\.9"/);
+  assert.match(manifest, /android:versionCode="360"/);
+  assert.match(manifest, /android:versionName="3\.6\.0"/);
   const comps = await host('Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.5\.9"/);
+  assert.match(comps, /APP_VERSION = "3\.6\.0"/);
 });

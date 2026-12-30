@@ -1,4 +1,4 @@
-// 3.6.7: resident NodeExec supervisor. Device evidence (3.6.5/3.6.6):
+// 3.6.8: resident NodeExec supervisor. Device evidence (3.6.5/3.6.6):
 // two clean EXIT_SELF one-shot :nodeexec exits, third start refused
 // "process is bad" before the runner started, no new crash record.
 // Fix: supervisor process stays alive across jobs, each job is a plain
@@ -45,10 +45,10 @@ test('shim setsid so timeout can kill the whole child group', () => {
   assert.match(service, /Os\.kill\(-pid, OsConstants\.SIGKILL\)/);
 });
 
-test('version single source 3.6.7 / 367', () => {
-  assert.equal(pkg.version, '3.6.7');
-  assert.match(gradle, /versionCode = 367/);
-  assert.match(gradle, /versionName = "3\.6\.7"/);
-  assert.match(manifest, /android:versionCode="367"/);
-  assert.match(manifest, /android:versionName="3\.6\.7"/);
+test('version single source 3.6.8 / 367', () => {
+  assert.equal(pkg.version, '3.6.8');
+  assert.match(gradle, /versionCode = 368/);
+  assert.match(gradle, /versionName = "3\.6\.8"/);
+  assert.match(manifest, /android:versionCode="368"/);
+  assert.match(manifest, /android:versionName="3\.6\.8"/);
 });

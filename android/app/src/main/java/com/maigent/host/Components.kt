@@ -21,7 +21,7 @@ object Components {
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
     const val VERSION = "0.2.5.6" // 3.6.4: log-thread static-destructor terminate on JS process.exit; stamp forces node redownload
-    const val APP_VERSION = "3.6.7"
+    const val APP_VERSION = "3.6.8"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 
@@ -40,7 +40,8 @@ object Components {
             // (pre node_bridge fixes) must not silently keep
             // serving; missing/stale stamp = not ready, the UI
             // offers the redownload. Magpie/OCR are unaffected.
-            nodeDir(it).resolve("libnode.so").isFile &&
+            nodeDir(it).resolve("libc++_shared.so").isFile &&
+                nodeDir(it).resolve("libnode.so").isFile &&
                 nodeDir(it).resolve("libnodebridge.so").isFile &&
                 nodeDir(it).resolve(".component-version").let { stamp ->
                     stamp.isFile && stamp.readText().trim() == VERSION
@@ -211,7 +212,10 @@ object Components {
             "ocr" -> ocrDir(context)
             else -> File(baseDir(context), "magpie")
         }
-        unpack(tmp, target)
+        unpack(tmp, target) { staging ->
+            // Validate and seal before publication, not after the version stamp.
+            if (spec.id == "node") NodeLibraries.prepare(staging)
+        }
         tmp.delete()
         if (spec.id == "node") {
             File(target, ".component-version").writeText(VERSION)
@@ -223,7 +227,7 @@ object Components {
         check(spec.check(context)) { "解包后缺文件：${spec.title}" }
     }
 
-    private fun unpack(zipFile: File, target: File) {
+    private fun unpack(zipFile: File, target: File, beforePublish: (File) -> Unit = {}) {
         val staging = File(target.parentFile, target.name + ".staging")
         staging.deleteRecursively(); staging.mkdirs()
         ZipInputStream(zipFile.inputStream().buffered()).use { zip ->
@@ -240,6 +244,7 @@ object Components {
                 zip.closeEntry()
             }
         }
+        beforePublish(staging)
         target.deleteRecursively()
         check(staging.renameTo(target)) { "无法移动解包目录" }
     }

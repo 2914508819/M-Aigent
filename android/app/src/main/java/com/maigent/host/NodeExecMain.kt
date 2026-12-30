@@ -25,11 +25,7 @@ object NodeExecMain {
         }
         var code = 1
         try {
-            for (name in listOf("libc++_shared.so", "libnode.so", "libnodebridge.so")) {
-                val lib = File(nodeDir, name)
-                check(lib.isFile) { "缺少运行库 ${lib.absolutePath}" }
-                System.load(lib.absolutePath)
-            }
+            NodeLibraries.load(File(nodeDir))
             Os.setenv("HOME", filesDir, true)
             if (System.getenv("TMPDIR").isNullOrEmpty()) {
                 Os.setenv("TMPDIR", File(filesDir, "cache").apply { mkdirs() }.absolutePath, true)

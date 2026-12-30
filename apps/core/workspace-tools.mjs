@@ -214,7 +214,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory, options = {}) 
       id: 'file.write',
       name: 'file_write',
       description:
-        '把文本写入当前项目目录内的文件（相对路径，父目录自动创建）。mode=overwrite 覆盖，append 追加。生成图片/视频/音频等媒体文件后，在回复里用 ![说明](相对路径) 引用即可展示播放，普通文件用 [文件名](相对路径) 给出下载卡片。',
+        '把文本写入当前项目目录内的文件（相对路径，父目录自动创建）。mode=overwrite 覆盖，append 追加。生成图片/视频/音频等媒体文件后，在回复里用 ![说明](相对路径) 引用即可展示播放，普通文件（含 .tar.gz/.zip 压缩包、.patch）用 [文件名](项目内相对路径) 给出可下载文件卡片——这就是把文件发给用户的方式，不需要另外的上传工具，不要用绝对路径。',
       sideEffects: 'write',
       risk: 'write',
       inputSchema: {
@@ -279,7 +279,7 @@ export function workspaceToolDefinitions(resolveProjectDirectory, options = {}) 
       id: 'shell.exec',
       name: 'shell_exec',
       description:
-        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。Android 上 `node <脚本/--test/-e ...>` 走宿主独立 Node 进程（.js/.mjs/.cjs/.ts、node --test 均可），不影响当前服务。生成的媒体文件在回复里用 ![说明](相对路径) 引用展示。',
+        '在当前项目目录内执行一条 shell 命令并返回 stdout/stderr 与退出码。命令有超时与输出上限；环境变量最小化。Android 上 `node <脚本/--test/-e ...>` 走宿主独立 Node 进程（.js/.mjs/.cjs/.ts、node --test 均可），不影响当前服务。生成的文件在回复里用 ![说明](相对路径) 引用展示媒体，或用 [文件名](项目内相对路径) 给出可下载文件卡片（含 .tar.gz/.zip/.patch；不要用绝对路径，这就是发文件给用户的方式）。',
       sideEffects: 'execute',
       risk: 'execute',
       inputSchema: {

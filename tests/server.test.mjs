@@ -187,7 +187,7 @@ test('health、空 workspace、未知 API 与方法校验', async (t) => {
       service: 'm-aigent',
       bootId: '<boot>',
       rootDirectory: f.rootDirectory,
-      version: '3.6.7',
+      version: '3.6.8',
       buildId: null,
       bootNonce: null,
     },

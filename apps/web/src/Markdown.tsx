@@ -284,12 +284,12 @@ const HAS_MATH = /\$\$[\s\S]+?\$\$|\$[^$\n]+\$/;
 const VIDEO_EXT = /\.(mp4|webm|mov)(\?|#|$)/i;
 const AUDIO_EXT = /\.(mp3|wav|ogg|m4a)(\?|#|$)/i;
 const FILE_EXT =
-  /\.(pdf|txt|md|markdown|json|csv|zip|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini|svg)(\?|#|$)/i;
+  /\.(tar\.gz|tar\.bz2|tar\.xz|pdf|txt|md|markdown|json|csv|zip|gz|tgz|tar|bz2|xz|7z|rar|patch|diff|apk|docx|xlsx|pptx|epub|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini|svg)(\?|#|$)/i;
 // Assistant media convention: ![说明](相对路径) for project media,
 // [文件名](相对路径) for a download card. Relative paths resolve
 // through /api/media (project directory only, server-enforced).
 const MEDIA_FILE_EXT =
-  /\.(pdf|txt|md|markdown|json|csv|zip|png|jpe?g|jfif|gif|webp|avif|heic|heif|bmp|tiff?|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
+  /\.(tar\.gz|tar\.bz2|tar\.xz|pdf|txt|md|markdown|json|csv|zip|gz|tgz|tar|bz2|xz|7z|rar|patch|diff|apk|docx|xlsx|pptx|epub|png|jpe?g|jfif|gif|webp|avif|heic|heif|bmp|tiff?|svg|mp4|webm|mov|mp3|wav|ogg|m4a|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)(\?|#|$)/i;
 
 export function mediaUrl(src: string, conversationId?: string, download = false): string {
   if (/^(https?:|data:|blob:|#)/i.test(src)) return src;
@@ -323,7 +323,7 @@ export interface FilePreviewTarget {
 }
 
 const PREVIEW_TEXT_EXT =
-  /\.(txt|md|markdown|json|csv|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)$/i;
+  /\.(txt|md|markdown|json|csv|patch|diff|js|mjs|cjs|ts|tsx|jsx|py|html|htm|css|java|c|h|cpp|hpp|go|rs|sh|yml|yaml|toml|xml|sql|log|ini)$/i;
 const PREVIEW_IMAGE_EXT = /\.(png|jpe?g|jfif|gif|webp|svg|avif|heic|heif|bmp|tiff?)$/i;
 const PREVIEW_MAX_CHARS = 200_000;
 
@@ -640,7 +640,8 @@ export function FilePreviewCard({
           )}
       </span>
     );
-  const ext = (target.name.split('.').pop() ?? '').toUpperCase();
+  const compound = /\.(tar\.(?:gz|bz2|xz))$/i.exec(target.name)?.[1];
+  const ext = (compound ?? target.name.split('.').pop() ?? '').toUpperCase();
   const meta = [ext, formatCardSize(target.size), '点开预览'].filter(Boolean).join(' · ');
   const openPreview = () => setOpen(true);
   const isMedia = VIDEO_EXT.test(target.name) || AUDIO_EXT.test(target.name);

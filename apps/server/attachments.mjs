@@ -47,6 +47,35 @@ export const ATTACHMENT_TYPES = new Map([
   ['.json', { mime: 'application/json', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
   ['.csv', { mime: 'text/csv', kind: 'file', maxBytes: 10 * 1024 * 1024 }],
   ['.zip', { mime: 'application/zip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  // Archives the assistant hands back as download cards (3.6.8:
+  // .tar.gz was missing, so every handover package 404'd with
+  // MEDIA_NOT_FOUND even though the file existed). Compound names
+  // resolve by final extension (.tar.gz -> .gz); the display name
+  // keeps the full name. Served as-is with nosniff; download cards
+  // force attachment disposition.
+  ['.gz', { mime: 'application/gzip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.tgz', { mime: 'application/gzip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.tar', { mime: 'application/x-tar', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.bz2', { mime: 'application/x-bzip2', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.xz', { mime: 'application/x-xz', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.7z', { mime: 'application/x-7z-compressed', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.rar', { mime: 'application/vnd.rar', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
+  ['.docx', {
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    kind: 'file',
+    maxBytes: 50 * 1024 * 1024,
+  }],
+  ['.xlsx', {
+    mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    kind: 'file',
+    maxBytes: 50 * 1024 * 1024,
+  }],
+  ['.pptx', {
+    mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    kind: 'file',
+    maxBytes: 50 * 1024 * 1024,
+  }],
+  ['.epub', { mime: 'application/epub+zip', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
   // Text/code files: previewable read-only in the chat file card.
   // Served as text/plain (even .html/.svg-adjacent markup) so preview
   // can never execute as a page.
@@ -76,6 +105,8 @@ export const ATTACHMENT_TYPES = new Map([
     '.sql',
     '.log',
     '.ini',
+    '.patch',
+    '.diff',
   ].map((ext) => [ext, { mime: 'text/plain', kind: 'file', maxBytes: 10 * 1024 * 1024 }]),
   ['.svg', { mime: 'image/svg+xml', kind: 'image', maxBytes: 10 * 1024 * 1024 }],
   ['.apk', { mime: 'application/vnd.android.package-archive', kind: 'file', maxBytes: 50 * 1024 * 1024 }],
@@ -331,23 +362,54 @@ export async function resolveProjectMedia(projectDirectory, relativePath) {
       // Malformed encoding: only the raw candidate.
     }
   }
+  // Traversal segments are refused outright, even when the suffix
+  // search below could land back inside the project.
+  if (
+    candidates.some((candidate) =>
+      candidate.replace(/\\/g, '/').split('/').includes('..'),
+    )
+  )
+    return null;
   for (const candidate of candidates) {
     const resolved = await resolveInsideProject(root, candidate);
     if (resolved) return resolved;
+    // Models often emit the absolute filesystem path of a project
+    // file (3.6.8). An absolute path inside this project is the same
+    // file; strip the root and resolve the remainder. Absolute paths
+    // outside the project never resolve directly.
+    if (path.isAbsolute(candidate)) {
+      const absolute = path.resolve(candidate);
+      if (inside(root, absolute) && absolute !== root) {
+        const resolvedAbsolute = await resolveInsideProject(root, path.relative(root, absolute));
+        if (resolvedAbsolute) return resolvedAbsolute;
+      }
+    }
   }
-  // Last resort: the model linked a bare file name but wrote the file
-  // into a subfolder (or vice versa). Search the project tree for a
-  // unique same-name file; ambiguous matches stay 404.
-  const base = path.basename(candidates.at(-1));
-  if (base && base !== candidates.at(-1).replace(/\/$/, '')) {
-    const found = await findUniqueByName(root, base);
+  // Last resort: the model linked a path that does not match where
+  // the file actually sits (bare name for a subfolder file, an
+  // absolute path from another root, a dropped prefix segment).
+  // Search the project tree for a unique file whose project-relative
+  // path ends with the longest suffix of the linked path; ambiguous
+  // matches stay 404 rather than serving the wrong file.
+  const segments = candidates
+    .at(-1)
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((segment) => segment && segment !== '.' && segment !== '..');
+  for (let length = segments.length; length >= 1; length -= 1) {
+    const suffix = segments.slice(-length).join('/');
+    const found = await findUniqueBySuffix(root, suffix, {
+      skipRootFile: length === 1 && segments.length === 1,
+    });
     if (found) return resolveInsideProject(root, found);
-  } else if (base) {
-    const found = await findUniqueByName(root, base, { skipRootFile: true });
-    if (found) return resolveInsideProject(root, found);
+    // A longer suffix that matched ambiguously must not fall through
+    // to a shorter one that could pick a different file.
+    if (found === AMBIGUOUS) return null;
   }
   return null;
 }
+
+const AMBIGUOUS = Symbol('ambiguous-media-match');
 
 async function resolveInsideProject(root, relativePath) {
   const type = attachmentTypeFor(relativePath);
@@ -375,10 +437,10 @@ async function resolveInsideProject(root, relativePath) {
 
 const SEARCH_SKIP_DIRS = new Set(['node_modules', '.git', '.data', 'dist', '.cache']);
 
-async function findUniqueByName(root, base, { skipRootFile = false } = {}) {
+async function findUniqueBySuffix(root, suffix, { skipRootFile = false } = {}) {
   const matches = [];
   async function walk(dir, depth) {
-    if (depth > 4 || matches.length > 1) return;
+    if (depth > 6 || matches.length > 1) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -391,13 +453,15 @@ async function findUniqueByName(root, base, { skipRootFile = false } = {}) {
       if (entry.isDirectory()) {
         if (!SEARCH_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.'))
           await walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name === base) {
+      } else if (entry.isFile()) {
         if (skipRootFile && dir === root) continue;
-        matches.push(path.relative(root, full));
+        const relative = path.relative(root, full).split(path.sep).join('/');
+        if (relative === suffix || relative.endsWith(`/${suffix}`)) matches.push(relative);
       }
     }
   }
   await walk(root, 0);
+  if (matches.length > 1) return AMBIGUOUS;
   return matches.length === 1 ? matches[0] : null;
 }
 

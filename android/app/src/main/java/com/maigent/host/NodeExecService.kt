@@ -106,6 +106,13 @@ class NodeExecService : Service() {
         var timedOut = false
         var childPid = -1
         var spawnError: String? = null
+        // 3.6.9: reaped is explicit completion evidence. A result is
+        // only trustworthy when waitFor actually reaped the child
+        // (or no child ever spawned); interrupt/timeout paths that
+        // could not reap must say so instead of publishing a bare
+        // 127/null the bridge might read as a finished job.
+        var reaped = false
+        var child: Process? = null
         try {
             // Supervisor identity first, before any child exists, so
             // the bridge can distinguish "supervisor never ran" from
@@ -130,25 +137,32 @@ class NodeExecService : Service() {
             env["MAIGENT_APK_PATH"] = applicationInfo.sourceDir
             env["MAIGENT_FILES_DIR"] = filesDir.absolutePath
             env["MAIGENT_NODE_DIR"] = Components.nodeDir(this).absolutePath
-            val child = builder.start()
-            currentChild.set(child)
-            childPid = pidOf(child)
+            val proc = builder.start()
+            child = proc
+            currentChild.set(proc)
+            childPid = pidOf(proc)
             try {
                 NodeExecCompletion.publishChild(jobDir, childPid)
             } catch (_: Exception) {
                 // Identity publish is evidence, not execution; the
                 // waitFor status below remains the completion proof.
             }
-            val finished = child.waitFor(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            val finished = proc.waitFor(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
             if (finished) {
-                exitCode = child.exitValue()
+                exitCode = proc.exitValue()
+                reaped = true
             } else {
                 timedOut = true
-                killTree(child)
+                killTree(proc)
                 // Reap after kill so no zombie / lingering child is
                 // left for the next job; bounded so a stuck child
-                // cannot hang the supervisor forever.
-                if (!child.waitFor(5, TimeUnit.SECONDS)) {
+                // cannot hang the supervisor forever. 3.6.9: a
+                // successful reap reports the real killed status
+                // (e.g. 137) with timedOut=true, not a bare null.
+                if (proc.waitFor(5, TimeUnit.SECONDS)) {
+                    exitCode = proc.exitValue()
+                    reaped = true
+                } else {
                     try {
                         File(jobDir, "stderr.txt").appendText(
                             "node-exec 超时后子进程未能在 5 秒内退出。\n",
@@ -163,7 +177,30 @@ class NodeExecService : Service() {
                 File(jobDir, "stderr.txt").appendText("node-exec 失败：$spawnError\n")
             } catch (_: Exception) {
             }
-            if (exitCode == null && !timedOut) exitCode = 127
+            val proc = child
+            if (proc == null) {
+                // Spawn never happened (missing shim, bad cwd, exec
+                // refused): known-not-started, 127 is honest and the
+                // gate may release.
+                if (exitCode == null && !timedOut) exitCode = 127
+                reaped = true
+            } else if (!reaped) {
+                // 3.6.9: waitFor was interrupted (supervisor teardown)
+                // or another error hit mid-job. The child may still
+                // be alive — kill and reap before publishing, never
+                // publish 127 over a live child (the bridge would
+                // wait on its identity until deadline and lock).
+                killTree(proc)
+                try {
+                    if (proc.waitFor(5, TimeUnit.SECONDS)) {
+                        exitCode = proc.exitValue()
+                        reaped = true
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                if (!reaped) exitCode = null
+            }
         } finally {
             currentChild.set(null)
         }
@@ -174,6 +211,7 @@ class NodeExecService : Service() {
             val result = JSONObject()
                 .put("exitCode", exitCode ?: JSONObject.NULL)
                 .put("timedOut", timedOut)
+                .put("reaped", reaped)
                 .put("childPid", childPid)
                 .put("supervisorPid", android.os.Process.myPid())
             if (spawnError != null) result.put("spawnError", spawnError)

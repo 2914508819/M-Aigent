@@ -92,13 +92,13 @@ test('node shim + NodeExecMain + env wiring are in place', async () => {
 
 test('版本单一源 3.6.8 / 365，组件不升版 0.2.5.6', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.8');
+  assert.equal(pkg.version, '3.6.9');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 368/);
-  assert.match(gradle, /versionName = "3\.6\.8"/);
+  assert.match(gradle, /versionCode = 369/);
+  assert.match(gradle, /versionName = "3\.6\.9"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="368"/);
+  assert.match(manifest, /android:versionCode="369"/);
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.6\.8"/);
+  assert.match(comps, /APP_VERSION = "3\.6\.9"/);
   assert.match(comps, /VERSION = "0\.2\.5\.6"/);
 });

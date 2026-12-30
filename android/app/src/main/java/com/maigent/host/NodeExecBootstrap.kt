@@ -67,7 +67,21 @@ let finishing = false;
 function finish(code) {
   if (finishing) return;
   finishing = true;
-  const exitCode = Number.isInteger(code) ? code : (process.exitCode ?? 0);
+  // 3.6.9: normalize to the waitpid-visible byte so result.json
+  // never disagrees with the supervisor's reaped status
+  // (exit(300) -> 44, exit(-1) -> 255). An invalid code argument
+  // (process.exit(1.5) / exit('x')) is a programming error: real
+  // Node throws and exits 1, so report 1 — never fall back to a
+  // stale process.exitCode that could read as success.
+  let exitCode;
+  if (code === undefined || code === null) exitCode = process.exitCode ?? 0;
+  else if (Number.isInteger(code)) exitCode = code;
+  else {
+    process.stderr.write('[node-exec] process.exit 参数无效：' + String(code) + '，按退出码 1 处理。\n');
+    exitCode = 1;
+  }
+  if (!Number.isInteger(exitCode)) exitCode = 1;
+  exitCode = ((exitCode % 256) + 256) % 256;
   try {
     const tmp = path.join(jobDir, 'result.json.tmp');
     fs.writeFileSync(tmp, JSON.stringify({ exitCode }));
@@ -93,10 +107,14 @@ process.on('beforeExit', () => finish(process.exitCode ?? 0));
 let crashTimer = null;
 const onCrash = (error) => {
   process.stderr.write(String(error?.stack ?? error) + '\n');
-  if (!crashTimer) {
-    crashTimer = setTimeout(() => finish(1), 100);
-    crashTimer.unref?.();
-  }
+  // 3.6.9: mark failure IMMEDIATELY. Before, the 100ms timer was
+  // unref'd, so a script crashing at init (no other handles) drained
+  // the loop first and beforeExit finished with exitCode 0 — an
+  // abnormal exit misreported as success (device 3.6.8 full-suite
+  // driver init exception). exitCode=1 makes the drain path honest,
+  // and the ref'd timer still forces finish(1) if handles linger.
+  if (!process.exitCode) process.exitCode = 1;
+  if (!crashTimer) crashTimer = setTimeout(() => finish(1), 100);
 };
 process.on('uncaughtException', onCrash);
 process.on('unhandledRejection', onCrash);

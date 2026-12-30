@@ -312,6 +312,7 @@ class BridgeServer(private val context: Context) {
         var launchRefused = false
         var exitUnverified = false
         var completed = false
+        var resultSupervisorPid = -1
         try {
             dir.mkdirs()
             val intent = android.content.Intent(context, NodeExecService::class.java)
@@ -349,12 +350,29 @@ class BridgeServer(private val context: Context) {
             val deadline = launchAt + timeoutMs + 30_000
             var timedOut = false
             var exitCode: Int? = null
+            var spawnError: String? = null
             while (true) {
-                if (supervisor == null) supervisor = NodeExecCompletion.read(dir)
+                // 3.6.9: identity/result files are published by rename,
+                // but the supervisor's fallback write is not atomic —
+                // a transient partial read must retry until deadline,
+                // not throw into the generic catch and lock the gate
+                // forever over a torn read.
+                if (supervisor == null) {
+                    supervisor = try { NodeExecCompletion.read(dir) } catch (_: Exception) { null }
+                }
                 val result = File(dir, "result.json")
                 if (result.isFile) {
-                    val parsed = JSONObject(result.readText())
-                    val child = NodeExecCompletion.readChild(dir)
+                    val parsed = try {
+                        JSONObject(result.readText())
+                    } catch (_: Exception) {
+                        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                            exitUnverified = true
+                            return fail("NODE_EXEC_EXIT_UNVERIFIED", "执行结果文件损坏，退出未核实。")
+                        }
+                        Thread.sleep(50)
+                        continue
+                    }
+                    val child = try { NodeExecCompletion.readChild(dir) } catch (_: Exception) { null }
                     if (child != null && NodeExecCompletion.alive(child)) {
                         // Supervisor published after waitFor, so a live
                         // child identity here means pid reuse or a
@@ -368,7 +386,23 @@ class BridgeServer(private val context: Context) {
                         continue
                     }
                     timedOut = parsed.optBoolean("timedOut", false)
-                    exitCode = if (parsed.isNull("exitCode")) null else parsed.getInt("exitCode")
+                    exitCode = if (parsed.isNull("exitCode")) null else parsed.optInt("exitCode", -1).takeIf { it >= 0 }
+                    spawnError = parsed.optString("spawnError").ifEmpty { null }
+                    resultSupervisorPid = parsed.optInt("supervisorPid", -1)
+                    // 3.6.9: reaped=false means the supervisor could
+                    // not confirm the child is gone — unverified,
+                    // gate locks with evidence. A missing reaped field
+                    // (older supervisor) falls back to the child-gone
+                    // identity check above. A null exitCode without
+                    // timeout is never a completed job.
+                    if (parsed.has("reaped") && !parsed.optBoolean("reaped", false)) {
+                        exitUnverified = true
+                        return fail("NODE_EXEC_EXIT_UNVERIFIED", "子进程未能确认回收，退出未核实。")
+                    }
+                    if (exitCode == null && !timedOut) {
+                        exitUnverified = true
+                        return fail("NODE_EXEC_EXIT_UNVERIFIED", "执行结果缺少退出码，退出未核实。")
+                    }
                     completed = true
                     break
                 }
@@ -410,8 +444,16 @@ class BridgeServer(private val context: Context) {
                 .put("truncated", outTrunc || errTrunc)
                 .put("timedOut", timedOut)
                 .put("nodeVersion", "26")
+            // 3.6.9: spawn failure is part of the result, not buried
+            // in stderr — callers (connector gate, shell_exec) must
+            // see why exitCode is 127.
+            if (spawnError != null) value.put("spawnError", spawnError)
             return ok(
-                if (timedOut) "Node 命令超时，子进程已被监督进程终止并回收" else "Node 命令退出码 $exitCode",
+                when {
+                    timedOut -> "Node 命令超时，子进程已被监督进程终止并回收"
+                    spawnError != null -> "Node 子进程启动失败（退出码 $exitCode）：$spawnError"
+                    else -> "Node 命令退出码 $exitCode"
+                },
                 value,
             )
         } catch (error: Exception) {
@@ -425,8 +467,13 @@ class BridgeServer(private val context: Context) {
                 try { supervisor = NodeExecCompletion.read(dir) } catch (_: Exception) { }
             }
             val deleteEvidence = synchronized(nodeExecLock) {
+                // 3.6.9: a completed job whose result carries the
+                // supervisor pid is identity-verified even if the
+                // worker.json read raced and stayed null — do not
+                // lock the gate over a fast clean job.
                 nodeExecIdentityUnknown = exitUnverified ||
-                    (launchAttempted && !launchRefused && supervisor == null)
+                    (launchAttempted && !launchRefused && supervisor == null &&
+                        !(completed && resultSupervisorPid > 0))
                 nodeExecBusy = false
                 completed && !nodeExecIdentityUnknown
             }

@@ -25,7 +25,7 @@ test('supervisor is resident: no per-job exitProcess, idle stop only', () => {
 test('each job is a shim child reaped via waitFor', () => {
   assert.match(service, /libnodeshim\.so/);
   assert.match(service, /ProcessBuilder\(command\)/);
-  assert.match(service, /child\.waitFor\(timeoutMs/);
+  assert.match(service, /proc\.waitFor\(timeoutMs/);
   assert.match(service, /publishChild\(jobDir, childPid\)/);
 });
 
@@ -46,9 +46,9 @@ test('shim setsid so timeout can kill the whole child group', () => {
 });
 
 test('version single source 3.6.8 / 367', () => {
-  assert.equal(pkg.version, '3.6.8');
-  assert.match(gradle, /versionCode = 368/);
-  assert.match(gradle, /versionName = "3\.6\.8"/);
-  assert.match(manifest, /android:versionCode="368"/);
-  assert.match(manifest, /android:versionName="3\.6\.8"/);
+  assert.equal(pkg.version, '3.6.9');
+  assert.match(gradle, /versionCode = 369/);
+  assert.match(gradle, /versionName = "3\.6\.9"/);
+  assert.match(manifest, /android:versionCode="369"/);
+  assert.match(manifest, /android:versionName="3\.6\.9"/);
 });

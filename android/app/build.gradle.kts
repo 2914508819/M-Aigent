@@ -10,8 +10,8 @@ android {
         minSdk = 26
         targetSdk = 34
         testInstrumentationRunner = "com.maigent.host.NodeLibrariesInstrumentation"
-        versionCode = 368
-        versionName = "3.6.8"
+        versionCode = 369
+        versionName = "3.6.9"
         // Runtime components are downloaded on first launch (arm64).
         ndk { abiFilters += "arm64-v8a" }
     }

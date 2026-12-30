@@ -52,9 +52,9 @@ test('顶栏刷新缓存击穿，刷过仍旧明说 dist 未重建', async () =>
 
 test('版本钉 3.5.5 / 355（3.5.5 叠版更新）', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.8');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 368/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.6.8"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="368"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.6.8"/);
+  assert.equal(pkg.version, '3.6.9');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 369/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.6.9"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="369"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.6.9"/);
 });

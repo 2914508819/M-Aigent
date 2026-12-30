@@ -12,7 +12,7 @@ BT=$TOOLS/sdk/build-tools/34.0.0
 AJAR=$TOOLS/sdk/platforms/android-34/android.jar
 PROJ=${PROJ:-$HOME/workspace/projects/M-Aigent}
 SRC=$PROJ/android/app/src/main
-WORK=$TOOLS/manual-build-367
+WORK=$TOOLS/manual-build-369
 rm -rf $WORK; mkdir -p $WORK/gen $WORK/classes $WORK/dex
 $BT/aapt2 compile --dir $SRC/res -o $WORK/res.zip
 $BT/aapt2 link -o $WORK/base.apk -I $AJAR --manifest $SRC/AndroidManifest.xml \
@@ -36,7 +36,7 @@ for so in libbunwrap.so libnodeshim.so; do
 done
 (cd $WORK && zip -q -0 $WORK/unsigned.apk lib/arm64-v8a/*.so)
 $BT/zipalign -f -p 4 $WORK/unsigned.apk $WORK/aligned.apk
-OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.6.8-debug.apk}
+OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.6.9-debug.apk}
 $BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out $OUT $WORK/aligned.apk
 $BT/apksigner verify --verbose $OUT | head -5
 $BT/aapt2 dump badging $OUT | head -5

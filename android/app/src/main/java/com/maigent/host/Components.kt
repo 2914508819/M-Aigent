@@ -21,7 +21,7 @@ object Components {
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
     const val VERSION = "0.2.5.6" // 3.6.4: log-thread static-destructor terminate on JS process.exit; stamp forces node redownload
-    const val APP_VERSION = "3.6.8"
+    const val APP_VERSION = "3.6.9"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 

@@ -21,5 +21,5 @@ object NodeRuntime {
     }
 
     /** Blocks until the Node process exits; call on a dedicated thread. */
-    external fun nativeStart(args: Array<String>, logPath: String): Int
+    external fun nativeStart(args: Array<String>, logPath: String?): Int
 }

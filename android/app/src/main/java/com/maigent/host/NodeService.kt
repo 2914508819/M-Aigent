@@ -122,6 +122,15 @@ class NodeService : Service() {
                 if (bunWrapper.isFile) env("MAIGENT_BUN_WRAPPER", bunWrapper.absolutePath)
             }
             env("MAIGENT_EMBEDDED_ANDROID", "1")
+            // Node child-process shim (3.6.5): spawn(process.execPath)
+            // inside embedded Node must land on libnodeshim.so, not
+            // bare app_process64 (native SIGABRT). Paths propagate
+            // through spawn env to grandchildren.
+            val nodeShim = File(applicationInfo.nativeLibraryDir, "libnodeshim.so")
+            if (nodeShim.isFile) env("MAIGENT_NODE_SHIM", nodeShim.absolutePath)
+            env("MAIGENT_APK_PATH", applicationInfo.sourceDir)
+            env("MAIGENT_FILES_DIR", filesDir.absolutePath)
+            env("MAIGENT_NODE_DIR", Components.nodeDir(this).absolutePath)
             // Own bridge lives in this APK (BridgeServer :3190); without
             // this the server treats bridge tools (host_*/browser_*) as
             // unconfigured and never hands them to the model.

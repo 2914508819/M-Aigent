@@ -894,16 +894,46 @@ export class EmbeddedMagpieRuntime {
       // directory (W^X), so spawn it through the system linker when the
       // host asks for it (MAIGENT_MAGPIE_LINKER=1).
       const viaLinker = process.env.MAIGENT_MAGPIE_LINKER === '1';
+      // A node shebang script (test fixture) cannot exec directly
+      // under Android W^X either (EACCES, 3.6.5 full-suite); run it
+      // with the current Node instead. Real Magpie is ELF, unaffected.
+      let shebangNode = false;
+      try {
+        const handle = await open(this.#binaryPath, 'r');
+        try {
+          const head = Buffer.alloc(64);
+          const { bytesRead } = await handle.read(head, 0, 64, 0);
+          shebangNode = /^#!.*\bnode\b/.test(head.subarray(0, bytesRead).toString('utf8'));
+        } finally {
+          await handle.close();
+        }
+      } catch {
+        /* missing binary: spawn error path reports it honestly */
+      }
       console.log(
-        `[magpie] 拉起 binary=${this.#binaryPath} viaLinker=${viaLinker} ` +
+        `[magpie] 拉起 binary=${this.#binaryPath} viaLinker=${viaLinker} shebangNode=${shebangNode} ` +
           `gateway=127.0.0.1:${run.gatewayPort} web=127.0.0.1:${run.webPort} home=${data}`,
       );
       const child = spawn(
-        viaLinker ? '/system/bin/linker64' : this.#binaryPath,
-        [...(viaLinker ? [this.#binaryPath] : []), 'serve', `--web=127.0.0.1:${run.webPort}`],
+        shebangNode ? process.execPath : viaLinker ? '/system/bin/linker64' : this.#binaryPath,
+        [
+          ...(shebangNode || viaLinker ? [this.#binaryPath] : []),
+          'serve',
+          `--web=127.0.0.1:${run.webPort}`,
+        ],
         {
         cwd: data,
-        env,
+        env: shebangNode
+          ? {
+              ...env,
+              // Node shim re-exec needs host paths (3.6.5).
+              ...Object.fromEntries(
+                ['MAIGENT_NODE_SHIM', 'MAIGENT_APK_PATH', 'MAIGENT_FILES_DIR', 'MAIGENT_NODE_DIR']
+                  .filter((name) => process.env[name])
+                  .map((name) => [name, process.env[name]]),
+              ),
+            }
+          : env,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });

@@ -61,8 +61,19 @@ export async function existingTarget(root, relative) {
   try {
     actual = await realpath(target);
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR'].includes(error.code))
+    if (['ENOENT', 'ENOTDIR'].includes(error.code)) {
+      // A dangling symlink (target missing, e.g. /etc/hostname on
+      // Android) realpaths to ENOENT; report the symlink refusal,
+      // not a plain not-found (3.6.5).
+      const stat = await lstat(target).catch(() => null);
+      if (stat?.isSymbolicLink())
+        throw knownToolError(
+          403,
+          'PATH_OUTSIDE_PROJECT',
+          '路径是符号链接且指向项目目录外或不存在的目标，已拒绝。',
+        );
       throw knownToolError(404, 'TOOL_PATH_NOT_FOUND', `项目内不存在该路径：${relative}`);
+    }
     throw knownToolError(400, 'TOOL_PATH_INVALID', '路径无法解析。');
   }
   if (!inside(root, actual))

@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile, chmod, rm } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -278,10 +280,31 @@ export function scanForSecrets(files, ownSecrets = []) {
 // spawn failure, timeout and non-zero exit all block the push.
 export function defaultRunTests(cwd, { timeoutMs = 600_000 } = {}) {
   return new Promise((resolve) => {
-    const script = path.join(cwd, 'scripts', 'run-tests.mjs');
+    // Project tree may lack scripts/run-tests.mjs (3.6.5): fall
+    // back to this package's formal entry with --root pointing at
+    // the project, provided the project has tests/. No entry and
+    // no tests = honest block (never run this package's own suite
+    // as a substitute — that recurses when the gate itself is
+    // under test).
+    const ownRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const ownScript = path.join(ownRoot, 'scripts', 'run-tests.mjs');
+    const projectScript = path.join(cwd, 'scripts', 'run-tests.mjs');
+    const hasProjectScript = existsSync(projectScript);
+    if (!hasProjectScript && !existsSync(path.join(cwd, 'tests'))) {
+      resolve({
+        ok: false,
+        output: '项目根没有 scripts/run-tests.mjs，也没有 tests/，测试门槛无法执行。已取消推送。',
+      });
+      return;
+    }
+    const script = hasProjectScript ? projectScript : ownScript;
+    const testRoot = cwd;
     let child;
     try {
-      child = spawn(process.execPath, [script], { cwd, shell: false });
+      child = spawn(process.execPath, [script, '--root', testRoot], {
+        cwd: testRoot,
+        shell: false,
+      });
     } catch (error) {
       resolve({
         ok: false,

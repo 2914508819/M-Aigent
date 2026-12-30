@@ -27,11 +27,22 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 
-const [jobDir, cwd, , ...argv] = process.argv.slice(2);
+const [jobDir, cwd, , ...rawArgv] = process.argv.slice(2);
 if (cwd) process.chdir(cwd);
+// CLI child mode (3.6.5): spawned via libnodeshim as a plain
+// `node ...` child process. stdout/stderr stay the inherited
+// pipes (parents read fixture output / MCP stdio from them);
+// only result.json still lands in jobDir.
+const cliMode = process.env.MAIGENT_NODE_CLI === '1';
+// Grandchildren spawning process.execPath must hit the shim again,
+// not app_process64.
+if (process.env.MAIGENT_NODE_SHIM) process.execPath = process.env.MAIGENT_NODE_SHIM;
+// Tolerate node flags tests pass before -e/script.
+const argv = [...rawArgv];
+while (argv.length && /^--(input-type|experimental-[\w-]+)(=.*)?$/.test(argv[0])) argv.shift();
 
-const outFd = fs.openSync(path.join(jobDir, 'stdout.txt'), 'w');
-const errFd = fs.openSync(path.join(jobDir, 'stderr.txt'), 'w');
+const outFd = cliMode ? null : fs.openSync(path.join(jobDir, 'stdout.txt'), 'w');
+const errFd = cliMode ? null : fs.openSync(path.join(jobDir, 'stderr.txt'), 'w');
 const writeTo = (fd) => (chunk, encoding, callback) => {
   const buf = Buffer.isBuffer(chunk)
     ? chunk
@@ -41,8 +52,10 @@ const writeTo = (fd) => (chunk, encoding, callback) => {
   else if (typeof callback === 'function') callback();
   return true;
 };
-process.stdout.write = writeTo(outFd);
-process.stderr.write = writeTo(errFd);
+if (!cliMode) {
+  process.stdout.write = writeTo(outFd);
+  process.stderr.write = writeTo(errFd);
+}
 
 const realExit = process.exit.bind(process);
 let finishing = false;
@@ -61,8 +74,8 @@ function finish(code) {
       /* host writes its own result if nativeStart ever returns */
     }
   }
-  try { fs.fsyncSync(outFd); } catch { /* best effort */ }
-  try { fs.fsyncSync(errFd); } catch { /* best effort */ }
+  if (outFd !== null) try { fs.fsyncSync(outFd); } catch { /* best effort */ }
+  if (errFd !== null) try { fs.fsyncSync(errFd); } catch { /* best effort */ }
   realExit(exitCode);
 }
 // User code calling process.exit must not bypass result.json.

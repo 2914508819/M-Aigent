@@ -12,7 +12,7 @@ BT=$TOOLS/sdk/build-tools/34.0.0
 AJAR=$TOOLS/sdk/platforms/android-34/android.jar
 PROJ=${PROJ:-$HOME/workspace/projects/M-Aigent}
 SRC=$PROJ/android/app/src/main
-WORK=$TOOLS/manual-build-364
+WORK=$TOOLS/manual-build-365
 rm -rf $WORK; mkdir -p $WORK/gen $WORK/classes $WORK/dex
 $BT/aapt2 compile --dir $SRC/res -o $WORK/res.zip
 $BT/aapt2 link -o $WORK/base.apk -I $AJAR --manifest $SRC/AndroidManifest.xml \
@@ -26,15 +26,17 @@ cp $WORK/base.apk $WORK/unsigned.apk
 cd $WORK/dex && zip -q $WORK/unsigned.apk classes*.dex
 # libbunwrap.so -> lib/arm64-v8a/libbunwrap.so, stored uncompressed so
 # zipalign -p page-aligns it; extractNativeLibs=true extracts it.
-if [ -f $SRC/jniLibs/arm64-v8a/libbunwrap.so ]; then
-  mkdir -p $WORK/lib/arm64-v8a
-  cp $SRC/jniLibs/arm64-v8a/libbunwrap.so $WORK/lib/arm64-v8a/
-else
-  echo "warn: libbunwrap.so missing" >&2
-fi
+mkdir -p $WORK/lib/arm64-v8a
+for so in libbunwrap.so libnodeshim.so; do
+  if [ -f $SRC/jniLibs/arm64-v8a/$so ]; then
+    cp $SRC/jniLibs/arm64-v8a/$so $WORK/lib/arm64-v8a/
+  else
+    echo "warn: $so missing" >&2
+  fi
+done
 (cd $WORK && zip -q -0 $WORK/unsigned.apk lib/arm64-v8a/*.so)
 $BT/zipalign -f -p 4 $WORK/unsigned.apk $WORK/aligned.apk
-OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.6.4-debug.apk}
+OUT=${APK_OUT:-$HOME/workspace/your_files/M-Aigent-host-3.6.5-debug.apk}
 $BT/apksigner sign --ks $TOOLS/debug.keystore --ks-pass pass:android --key-pass pass:android --out $OUT $WORK/aligned.apk
 $BT/apksigner verify --verbose $OUT | head -5
 $BT/aapt2 dump badging $OUT | head -5

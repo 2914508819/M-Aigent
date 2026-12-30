@@ -98,7 +98,7 @@ test('run-tests source: isolation none, full discovery, no silent skip', async (
 test('defaultRunTests spawns process.execPath run-tests, gate holds', async () => {
   const source = await read('apps/core/connectors.mjs');
   assert.ok(!source.includes("spawn('npm'"), '推送门槛不再 spawn npm');
-  assert.match(source, /spawn\(process\.execPath, \[script\]/);
+  assert.match(source, /spawn\(process\.execPath, \[script, '--root', testRoot\]/);
   assert.match(source, /scripts', 'run-tests\.mjs'/);
 
   // Behaviour: a project whose test entry fails blocks, passes pass.
@@ -174,25 +174,25 @@ test('NodeExecService: no duplicate start, finished guard, atomic result', async
   assert.match(source, /renameTo\(File\(jobDir, "result\.json"\)\)/);
 });
 
-test('版本单一源 3.6.4 / 364', async () => {
+test('版本单一源 3.6.5 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.4');
+  assert.equal(pkg.version, '3.6.5');
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs');
   const lock = JSON.parse(await read('package-lock.json'));
-  assert.equal(lock.version, '3.6.4');
-  assert.equal(lock.packages[''].version, '3.6.4');
+  assert.equal(lock.version, '3.6.5');
+  assert.equal(lock.packages[''].version, '3.6.5');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 364/);
-  assert.match(gradle, /versionName = "3\.6\.4"/);
+  assert.match(gradle, /versionCode = 365/);
+  assert.match(gradle, /versionName = "3\.6\.5"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="364"/);
-  assert.match(manifest, /android:versionName="3\.6\.4"/);
+  assert.match(manifest, /android:versionCode="365"/);
+  assert.match(manifest, /android:versionName="3\.6\.5"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.6\.4"/,
+    /APP_VERSION = "3\.6\.5"/,
   );
   assert.match(
     await read('android/scripts/build-apk-manual.sh'),
-    /M-Aigent-host-3\.6\.4-debug\.apk/,
+    /M-Aigent-host-3\.6\.5-debug\.apk/,
   );
 });

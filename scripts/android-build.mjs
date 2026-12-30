@@ -39,7 +39,7 @@ const log = (msg) => console.log(`[build] ${msg}`);
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const distIndex = path.join(root, 'apps/web/dist/index.html');
 const serverDeps = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'];
-const testDeps = ['esbuild-wasm', 'jsdom', '@testing-library/react', '@testing-library/user-event'];
+const testDeps = ['esbuild-wasm', 'jsdom', '@testing-library/react', '@testing-library/user-event', '@modelcontextprotocol/server'];
 const depsPresent = [...serverDeps, ...testDeps].every((name) =>
   fs.existsSync(path.join(root, 'node_modules', name, 'package.json')));
 

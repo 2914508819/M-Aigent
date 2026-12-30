@@ -15,3 +15,9 @@ target_link_libraries(nodebridge node log dl)
 # re-exec'd through linker64 despite Android W^X (3.3.4).
 add_executable(bunwrap bun_wrap.c)
 set_target_properties(bunwrap PROPERTIES OUTPUT_NAME "libbunwrap" SUFFIX ".so")
+
+# libnodeshim.so: PIE `node` child-process entry (3.6.5), same
+# extraction trick as libbunwrap.so. Re-execs app_process64 into
+# NodeExecMain so spawn(process.execPath) works on device.
+add_executable(nodeshim node_shim.c)
+set_target_properties(nodeshim PROPERTIES OUTPUT_NAME "libnodeshim" SUFFIX ".so")

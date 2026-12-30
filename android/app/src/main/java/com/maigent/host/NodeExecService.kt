@@ -70,6 +70,13 @@ class NodeExecService : Service() {
             env("TMPDIR", cacheDir.absolutePath)
             env("PATH", "/system/bin")
             env("MAIGENT_NODE_EXEC", "1")
+            // Same shim paths as NodeService (3.6.5): tests run in
+            // this process and spawn process.execPath children.
+            val nodeShim = File(applicationInfo.nativeLibraryDir, "libnodeshim.so")
+            if (nodeShim.isFile) env("MAIGENT_NODE_SHIM", nodeShim.absolutePath)
+            env("MAIGENT_APK_PATH", applicationInfo.sourceDir)
+            env("MAIGENT_FILES_DIR", filesDir.absolutePath)
+            env("MAIGENT_NODE_DIR", Components.nodeDir(this).absolutePath)
             val parsed = JSONArray(argvJson)
             // Bootstrap ships embedded in the APK (the active slot
             // may predate it); it splits stdout/stderr and gives

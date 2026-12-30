@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -381,11 +381,32 @@ export async function createCapabilityService(options) {
         : process.env.MAIGENT_EMBEDDED_ANDROID === '1'
           ? {
               runTests: async (cwd, { timeoutMs = 600_000 } = {}) => {
+                // Project root may have tests/ but no
+                // scripts/run-tests.mjs (3.6.5): run the slot's
+                // formal entry against the project tree via
+                // --root. No tests/ either: honest block, never
+                // substitute the slot's own suite (recursion).
+                const slotRoot = path.resolve(
+                  path.dirname(fileURLToPath(import.meta.url)),
+                  '..',
+                  '..',
+                );
+                if (!existsSync(path.join(cwd, 'tests'))) {
+                  return {
+                    ok: false,
+                    output: '项目根没有 tests/，测试门槛无法执行。已取消推送。',
+                  };
+                }
+                const testRoot = cwd;
                 let envelope;
                 try {
                   envelope = await ownBridgeClient.invoke('host.node.exec', {
-                    argv: ['scripts/run-tests.mjs'],
-                    cwd,
+                    argv: [
+                      path.join(slotRoot, 'scripts', 'run-tests.mjs'),
+                      '--root',
+                      testRoot,
+                    ],
+                    cwd: testRoot,
                     timeoutMs,
                   });
                 } catch (error) {

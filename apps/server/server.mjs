@@ -1,4 +1,10 @@
 import fs from 'node:fs';
+// Android: spawn(process.execPath) must hit the node shim, not
+// bare app_process64 (3.6.5). Host sets MAIGENT_NODE_SHIM.
+if (process.platform === 'android' && process.env.MAIGENT_NODE_SHIM
+  && fs.existsSync(process.env.MAIGENT_NODE_SHIM)) {
+  process.execPath = process.env.MAIGENT_NODE_SHIM;
+}
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createApp } from './app.mjs';

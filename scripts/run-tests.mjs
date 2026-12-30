@@ -18,10 +18,19 @@
 // non-zero error — never a silent skip or a fake pass.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { register as registerHooks } from 'node:module';
 import { run } from 'node:test';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scriptRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// --root <dir> (3.6.5): test a tree other than the one this script
+// lives in. The connector gate uses it when the project being
+// pushed has tests/ but no scripts/run-tests.mjs of its own —
+// the slot's runner discovers and runs the project's tests.
+const rootArgIndex = process.argv.indexOf('--root');
+const root = rootArgIndex >= 0 && process.argv[rootArgIndex + 1]
+  ? path.resolve(process.argv[rootArgIndex + 1])
+  : scriptRoot;
 const testsDir = path.join(root, 'tests');
 const TEST_FILE_RE = /^[^.].*\.test\.(mjs|tsx)$/;
 
@@ -45,7 +54,20 @@ async function exitFlushed(code) {
   process.exit(code);
 }
 
-const args = process.argv.slice(2);
+// Android child-process adaptation (3.6.5): process.execPath is
+// /system/bin/app_process64 there, so tests spawning
+// process.execPath as Node crashed natively (dalvik-cache /
+// ANDROID_DATA). The host ships libnodeshim.so (PIE in
+// nativeLibraryDir) which re-execs app_process into
+// NodeExecMain; point execPath at it so spawn(process.execPath)
+// keeps real Node semantics on device. Desktop untouched.
+if (process.platform === 'android' && process.env.MAIGENT_NODE_SHIM
+  && fs.existsSync(process.env.MAIGENT_NODE_SHIM)) {
+  process.execPath = process.env.MAIGENT_NODE_SHIM;
+}
+
+const args = process.argv.slice(2).filter((arg, index, all) =>
+  arg !== '--root' && all[index - 1] !== '--root');
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
     '用法：node scripts/run-tests.mjs [测试文件...]\n' +
@@ -91,135 +113,43 @@ if (args.length) {
 // --- TSX transform ----------------------------------------------------
 
 const tsxFiles = selected.filter((file) => file.endsWith('.tsx'));
-const tempFiles = [];
 let transformMode = 'none';
 
 async function tryTsx() {
   // tsx ships a native esbuild binary; it cannot run inside the
   // Android embedded Node, so Android goes straight to wasm.
   if (process.platform === 'android') return false;
-  if (!fs.existsSync(path.join(root, 'node_modules', 'tsx', 'package.json'))) return false;
+  if (!fs.existsSync(path.join(scriptRoot, 'node_modules', 'tsx', 'package.json'))) return false;
   try {
     const { register } = await import('tsx/esm/api');
-    register({ tsconfig: path.join(root, 'apps', 'web', 'tsconfig.json') });
+    register({ tsconfig: path.join(scriptRoot, 'apps', 'web', 'tsconfig.json') });
     return true;
   } catch {
     return false;
   }
 }
 
-async function bundleWithEsbuildWasm(files) {
-  const esbuildEntry = path.join(root, 'node_modules', 'esbuild-wasm', 'esm', 'browser.js');
-  const wasmPath = path.join(root, 'node_modules', 'esbuild-wasm', 'esbuild.wasm');
-  if (!fs.existsSync(esbuildEntry) || !fs.existsSync(wasmPath)) return null;
-  globalThis.self = globalThis; // browser build expects a worker-ish global
-  const esbuild = await import(pathToFileURL(esbuildEntry).href);
-  await esbuild.initialize({
-    wasmModule: await WebAssembly.compile(fs.readFileSync(wasmPath)),
-    worker: false,
-  });
-  // The esbuild-wasm browser build has no filesystem access, so
-  // resolution/loading goes through Node fs here (same approach as
-  // scripts/android-build.mjs). Bare specifiers stay external and
-  // resolve at runtime from the project node_modules.
-  const EXTS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs', '.json', '.css'];
-  const tryFile = (candidate) => {
-    const options = [
-      candidate,
-      ...EXTS.map((ext) => candidate + ext),
-      ...EXTS.map((ext) => path.join(candidate, 'index' + ext)),
-    ];
-    for (const option of options) {
-      try {
-        if (fs.statSync(option).isFile()) return option;
-      } catch {
-        /* next */
-      }
-    }
-    return null;
-  };
-  const fsPlugin = {
-    name: 'maigent-run-tests-fs',
-    setup(build) {
-      build.onResolve({ filter: /.*/ }, (resolveArgs) => {
-        if (resolveArgs.kind === 'entry-point') return { path: resolveArgs.path };
-        if (resolveArgs.path.startsWith('.') || path.isAbsolute(resolveArgs.path)) {
-          const resolved = tryFile(path.resolve(resolveArgs.resolveDir || root, resolveArgs.path));
-          if (!resolved)
-            return {
-              errors: [{ text: `无法解析 ${resolveArgs.path}（来自 ${resolveArgs.resolveDir}）` }],
-            };
-          return { path: resolved };
-        }
-        return { path: resolveArgs.path, external: true };
-      });
-      build.onLoad({ filter: /.*/ }, (loadArgs) => {
-        const ext = path.extname(loadArgs.path).slice(1);
-        const loader =
-          {
-            tsx: 'tsx',
-            ts: 'ts',
-            jsx: 'jsx',
-            js: 'js',
-            mjs: 'js',
-            cjs: 'js',
-            json: 'json',
-            css: 'empty',
-            svg: 'empty',
-            png: 'empty',
-            jpg: 'empty',
-            woff: 'empty',
-            woff2: 'empty',
-          }[ext] || 'js';
-        return {
-          contents: loader === 'empty' ? '' : fs.readFileSync(loadArgs.path, 'utf8'),
-          loader,
-          resolveDir: path.dirname(loadArgs.path),
-        };
-      });
-    },
-  };
-  const bundled = new Map();
-  for (const file of files) {
-    const result = await esbuild.build({
-      entryPoints: [file],
-      bundle: true,
-      write: false,
-      format: 'esm',
-      platform: 'node',
-      target: 'es2022',
-      jsx: 'automatic',
-      sourcemap: 'inline',
-      loader: {
-        '.css': 'empty',
-        '.svg': 'empty',
-        '.png': 'empty',
-        '.jpg': 'empty',
-        '.woff': 'empty',
-        '.woff2': 'empty',
-      },
-      plugins: [fsPlugin],
-      logLevel: 'warning',
-    });
-    const output = result.outputFiles?.[0];
-    if (!output) throw new Error(`esbuild-wasm 没有产出 ${path.basename(file)} 的转换结果`);
-    // Same directory depth as the source test file: relative
-    // `../apps/...` reads via import.meta.url and bare-specifier
-    // resolution into the project node_modules both keep working.
-    // The leading dot keeps leftovers out of test discovery.
-    const temp = path.join(
-      testsDir,
-      `.run-tests-${process.pid}-${Math.random().toString(36).slice(2, 8)}-${path.basename(file, '.tsx')}.mjs`,
-    );
-    fs.writeFileSync(temp, output.text);
-    tempFiles.push(temp);
-    bundled.set(file, temp);
-  }
-  return bundled;
+// esbuild-wasm path (3.6.5): register module hooks
+// (scripts/test-loader.mjs) that transform .ts/.tsx/.jsx per file
+// and resolve extensionless relative imports. This covers .mjs
+// tests importing TS/TSX sources indirectly — the old bundle-only
+// path transformed just the *.test.tsx entries and those imports
+// died on device. No bundling, so import.meta.url-relative paths
+// in apps/ modules keep working.
+function registerWasmLoader() {
+  const entry = path.join(scriptRoot, 'node_modules', 'esbuild-wasm', 'esm', 'browser.js');
+  const wasmPath = path.join(scriptRoot, 'node_modules', 'esbuild-wasm', 'esbuild.wasm');
+  const rootEntry = path.join(root, 'node_modules', 'esbuild-wasm', 'esm', 'browser.js');
+  if (!fs.existsSync(entry) && !fs.existsSync(rootEntry)) return false;
+  if (!fs.existsSync(wasmPath)
+    && !fs.existsSync(path.join(root, 'node_modules', 'esbuild-wasm', 'esbuild.wasm')))
+    return false;
+  process.env.MAIGENT_TEST_LOADER_ROOT = scriptRoot;
+  registerHooks('./test-loader.mjs', import.meta.url);
+  return true;
 }
 
 async function prepareFiles() {
-  if (!tsxFiles.length) return selected;
   const forced = process.env.MAIGENT_TEST_TRANSFORM;
   if (forced && !['tsx', 'esbuild-wasm'].includes(forced))
     fail(`MAIGENT_TEST_TRANSFORM 只接受 tsx / esbuild-wasm，收到：${forced}`);
@@ -229,19 +159,19 @@ async function prepareFiles() {
   }
   if (forced === 'tsx')
     fail('指定了 tsx 转换但 tsx 不可用（未安装或当前平台跑不了原生 esbuild），拒绝跳过 TSX 用例。');
-  let bundled;
+  let registered = false;
   try {
-    bundled = await bundleWithEsbuildWasm(tsxFiles);
+    registered = registerWasmLoader();
   } catch (error) {
-    fail(`esbuild-wasm 转换 TSX 失败：${error?.message ?? error}`);
+    fail(`注册 esbuild-wasm 测试 loader 失败：${error?.message ?? error}`);
   }
-  if (!bundled)
+  if (!registered)
     fail(
-      'TSX 测试需要 tsx 或 esbuild-wasm，当前都不可用（node_modules 里缺依赖）。' +
+      'TS/TSX 测试需要 tsx 或 esbuild-wasm，当前都不可用（node_modules 里缺依赖）。' +
         '桌面请先 npm ci；Android 请先跑 scripts/android-build.mjs 装依赖。拒绝跳过 TSX 用例假成功。',
     );
   transformMode = 'esbuild-wasm';
-  return selected.map((file) => bundled.get(file) ?? file);
+  return selected;
 }
 
 // --- Run --------------------------------------------------------------
@@ -262,8 +192,16 @@ const filesToRun = await prepareFiles().catch((error) => {
 });
 console.log(
   `[run-tests] 发现文件=${discovered.length} 执行文件=${selected.length} ` +
-    `tsx=${tsxFiles.length} 转换=${transformMode} isolation=none 平台=${process.platform}`,
+    `tsx=${tsxFiles.length} 转换=${transformMode} isolation=none 平台=${process.platform} 根=${root}`,
 );
+const startedAt = Date.now();
+const heartbeat = setInterval(() => {
+  console.log(
+    `[run-tests] 进度 已运行=${Math.round((Date.now() - startedAt) / 1000)}s ` +
+      `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo}`,
+  );
+}, 15000);
+heartbeat.unref?.();
 for (const file of selected) console.log(`[run-tests] 文件 ${path.relative(root, file)}`);
 
 const counts = { pass: 0, fail: 0, skip: 0, todo: 0 };
@@ -274,8 +212,8 @@ const counts = { pass: 0, fail: 0, skip: 0, todo: 0 };
 // .tsx file as its own phase, so a suite's globals are installed
 // only when its own tests execute. Same files, same assertions.
 const phases = [];
-const mjsFiles = filesToRun.filter((file) => !tsxFiles.some((tsx) => file.includes(path.basename(tsx, '.tsx'))));
-const tsxRunFiles = filesToRun.filter((file) => !mjsFiles.includes(file));
+const mjsFiles = filesToRun.filter((file) => !file.endsWith('.tsx'));
+const tsxRunFiles = filesToRun.filter((file) => file.endsWith('.tsx'));
 if (mjsFiles.length) phases.push(mjsFiles);
 for (const file of tsxRunFiles) phases.push([file]);
 // Idle-tail watchdog (3.6.3): with isolation 'none', a test that
@@ -337,18 +275,12 @@ try {
 } catch (error) {
   fatal = error;
   console.error(`[run-tests] 测试运行器异常：${error?.stack ?? error}`);
-} finally {
-  for (const temp of tempFiles) {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {
-      /* leftover dotfiles are excluded from discovery */
-    }
-  }
 }
 
+clearInterval(heartbeat);
 console.log(
   `[run-tests] 结果 发现=${discovered.length} 执行文件=${selected.length} ` +
+    `耗时=${Math.round((Date.now() - startedAt) / 1000)}s ` +
     `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo}` +
     (fatal ? ' fatal=1' : ''),
 );

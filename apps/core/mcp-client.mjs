@@ -62,7 +62,19 @@ function transportFactory(config) {
       command: config.command,
       args: config.args ? [...config.args] : undefined,
       cwd: config.cwd,
-      env: stringMap(config.env, 'env'),
+      env: {
+        ...stringMap(config.env, 'env'),
+        // Android node shim paths only (3.6.5): an MCP stdio server
+        // spawned as `node ...` via libnodeshim needs host paths to
+        // re-exec; no other parent env leaks.
+        ...(process.platform === 'android'
+          ? Object.fromEntries(
+              ['MAIGENT_NODE_SHIM', 'MAIGENT_APK_PATH', 'MAIGENT_FILES_DIR', 'MAIGENT_NODE_DIR']
+                .filter((name) => process.env[name])
+                .map((name) => [name, process.env[name]]),
+            )
+          : {}),
+      },
       // The official transport adds only its small default environment allowlist.
       // Never spread process.env, and never inherit a remote server's stderr into logs.
       stderr: 'ignore',

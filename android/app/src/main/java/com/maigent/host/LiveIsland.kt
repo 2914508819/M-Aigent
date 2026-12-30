@@ -172,7 +172,12 @@ object LiveIsland {
      * islandFirstFloat/enableFloat stay false so posting or
      * updating never auto-expands over the user (3.2.4 flicker).
      */
-    private fun focusParam(status: String, text: String, hasFrame: Boolean): String {
+    private fun focusParam(
+        status: String,
+        text: String,
+        hasFrame: Boolean,
+        vscreenActive: Boolean,
+    ): String {
         val picInfo = JSONObject().put("type", 1).put("pic", "miui.focus.pic_status")
         // Expanded card picture (3.2.7): the vscreen frame when
         // we have one, else the status glyph. This is what the
@@ -223,18 +228,32 @@ object LiveIsland {
                     "baseInfo",
                     JSONObject().put("type", 2).put("title", status)
                         .put("content", text)
-                        .put("subContent", "下拉看虚拟屏画面")
-                        .put("showDivider", true)
+                        // 虚拟屏入口只在虚拟屏真活动时出现
+                        // (3.6.6): the template used to carry
+                        // 下拉看虚拟屏画面 + 看虚拟屏 on EVERY
+                        // status, so a plain 已回复 lock-screen
+                        // card advertised a virtual screen that
+                        // was never called. Status-only states
+                        // get no subContent, no hint, no action.
+                        .apply {
+                            if (vscreenActive) {
+                                put("subContent", "下拉看虚拟屏画面")
+                                put("showDivider", true)
+                            }
+                        }
                         .put("picInfo", cardPic),
                 )
-                .put(
-                    "hintInfo",
-                    JSONObject().put("type", 1).put("title", "看虚拟屏")
-                        .put(
-                            "actionInfo",
-                            JSONObject().put("action", "miui.focus.action_preview"),
-                        ),
-                ),
+                .apply {
+                    if (vscreenActive) put(
+                        "hintInfo",
+                        JSONObject().put("type", 1).put("title", "看虚拟屏")
+                            .put(
+                                "actionInfo",
+                                JSONObject()
+                                    .put("action", "miui.focus.action_preview"),
+                            ),
+                    )
+                },
         ).toString()
     }
 
@@ -425,8 +444,12 @@ object LiveIsland {
                         Icon.createWithBitmap(frame),
                     )
                 }
+                // Preview action only while the virtual
+                // display is actually alive (force, host-probed
+                // in FloatingBar) — same gate as the Android
+                // action above and the focus hint (3.6.6).
                 val actions = Bundle().apply {
-                    putParcelable(
+                    if (force) putParcelable(
                         "miui.focus.action_preview",
                         Notification.Action.Builder(
                             Icon.createWithResource(
@@ -444,7 +467,7 @@ object LiveIsland {
                 val notification = builder.build()
                 notification.extras.putString(
                     "miui.focus.param",
-                    focusParam(status, text, frame != null),
+                    focusParam(status, text, frame != null, force),
                 )
                 manager.notify(NOTIFICATION_ID, notification)
             } catch (_: Exception) {

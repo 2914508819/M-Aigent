@@ -34,17 +34,17 @@ test('atexit 排空日志线程且有界等待', async () => {
   assert.match(cpp, /if \(g_log\) finishLogFilter\(\)/);
 });
 
-test('版本单一源 3.6.5 / 365，组件 0.2.5.6', async () => {
+test('版本单一源 3.6.6 / 365，组件 0.2.5.6', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.5');
+  assert.equal(pkg.version, '3.6.6');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 365/);
-  assert.match(gradle, /versionName = "3\.6\.5"/);
+  assert.match(gradle, /versionCode = 366/);
+  assert.match(gradle, /versionName = "3\.6\.6"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="365"/);
+  assert.match(manifest, /android:versionCode="366"/);
   const components = await read(
     'android/app/src/main/java/com/maigent/host/Components.kt',
   );
-  assert.match(components, /APP_VERSION = "3\.6\.5"/);
+  assert.match(components, /APP_VERSION = "3\.6\.6"/);
   assert.match(components, /VERSION = "0\.2\.5\.6"/);
 });

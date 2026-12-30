@@ -1,4 +1,4 @@
-// 3.6.5: phone full-suite blockers from the 3.6.4 device run —
+// 3.6.6: phone full-suite blockers from the 3.6.4 device run —
 // indirect TS/TSX imports under esbuild-wasm, missing MCP server
 // test dep, spawn(process.execPath) native crashes, dangling
 // symlink wording, connector gate entry at a project root without
@@ -90,15 +90,15 @@ test('node shim + NodeExecMain + env wiring are in place', async () => {
   );
 });
 
-test('版本单一源 3.6.5 / 365，组件不升版 0.2.5.6', async () => {
+test('版本单一源 3.6.6 / 365，组件不升版 0.2.5.6', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.5');
+  assert.equal(pkg.version, '3.6.6');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 365/);
-  assert.match(gradle, /versionName = "3\.6\.5"/);
+  assert.match(gradle, /versionCode = 366/);
+  assert.match(gradle, /versionName = "3\.6\.6"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="365"/);
+  assert.match(manifest, /android:versionCode="366"/);
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.6\.5"/);
+  assert.match(comps, /APP_VERSION = "3\.6\.6"/);
   assert.match(comps, /VERSION = "0\.2\.5\.6"/);
 });

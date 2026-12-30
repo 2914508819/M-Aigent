@@ -64,6 +64,7 @@ class NodeExecService : Service() {
         try {
             val jobDir = jobDir(this, jobId).apply { mkdirs() }
             dir = jobDir
+            NodeExecCompletion.publish(jobDir)
             NodeRuntime.ensureLoaded(this)
             fun env(name: String, value: String) = Os.setenv(name, value, true)
             env("HOME", filesDir.absolutePath)

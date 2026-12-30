@@ -270,18 +270,18 @@ test('直连 503 的 Retry-After 头透传到 error.details', async (t) => {
   );
 });
 
-test('版本钉 3.6.5 / 365', async () => {
+test('版本钉 3.6.6 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.5');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 365/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.6\.5"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="365"/);
+  assert.equal(pkg.version, '3.6.6');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 366/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.6\.6"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="366"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionName="3\.6\.5"/,
+    /android:versionName="3\.6\.6"/,
   );
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.6\.5"/,
+    /APP_VERSION = "3\.6\.6"/,
   );
 });

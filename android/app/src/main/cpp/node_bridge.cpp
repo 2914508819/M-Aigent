@@ -14,13 +14,37 @@
 // promote it, then verify via dlsym(RTLD_DEFAULT, ...). The symbols
 // themselves exist (179 napi_* in .dynsym; strip --strip-all keeps
 // the dynamic table), this was purely a visibility problem.
+//
+// Exit path (3.6.4 / component 0.2.5.6): JS process.exit() (the
+// node-exec bootstrap's finish() door, 3.6.3) calls libc exit(),
+// which runs atexit handlers and C++ static destructors WITHOUT
+// returning through node::Start. The log filter thread used to be
+// a plain global std::thread: still joinable at that point, its
+// static destructor called std::terminate -> SIGABRT on
+// node-MainThread after result.json/exitCode 0 were already out,
+// and Android then refused the next :nodeexec ("process is bad").
+// Reproduced on desktop: joinable global thread + exit() aborts
+// after successful output. Fix, two layers:
+//   1. The LogFilter state is heap-allocated and intentionally
+//      leaked, so no static destructor ever touches the thread.
+//   2. An atexit handler (registered after the globals were
+//      constructed, so it runs before their destructors) drains
+//      the filter: stdout/stderr are repointed at /dev/null so
+//      the pipe sees EOF, then join with a bounded wait; on
+//      timeout (a spawned child still holds the pipe) detach
+//      instead of hanging exit forever.
+// nativeStart's normal-return path uses the same idempotent
+// finish, so Kotlin exitProcess afterwards is a no-op here.
 #include <jni.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,11 +76,64 @@ void promoteLibnodeGlobal() {
 // stdout/stderr go through a pipe + filter thread: drop repeated
 // napi-rs stub spam ("Node-API symbol ... has not been loaded"),
 // count it, and emit one summary line when the stream closes.
-std::thread g_logThread;
+struct LogFilter {
+    std::thread th;
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;      // filter thread reached EOF and closed fds
+    bool finished = false;  // finishLogFilter already ran
+};
+// Intentionally leaked: a global std::thread that is still joinable
+// when libc exit() runs static destructors calls std::terminate.
+LogFilter* g_log = nullptr;
 bool g_logRedirected = false;
+
+// Drain + retire the filter thread. Idempotent; safe from the
+// atexit handler (JS process.exit / Kotlin exitProcess) and from
+// nativeStart's normal return. Bounded: if a child process still
+// holds the pipe write end, EOF never comes — detach after the
+// wait instead of hanging process exit.
+void finishLogFilter() {
+    LogFilter* log = g_log;
+    if (!log) return;
+    if (log->th.joinable() && log->th.get_id() == std::this_thread::get_id()) {
+        // Never join ourselves (exit called from the filter thread).
+        log->th.detach();
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(log->m);
+        if (log->finished) return;
+        log->finished = true;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    // Repoint stdout/stderr at /dev/null: closes our pipe write
+    // ends (EOF for the filter) while keeping fds 1/2 valid for
+    // the stdio flush libc performs after atexit handlers.
+    int nullFd = open("/dev/null", O_WRONLY);
+    if (nullFd >= 0) {
+        dup2(nullFd, STDOUT_FILENO);
+        dup2(nullFd, STDERR_FILENO);
+        if (nullFd > STDERR_FILENO) close(nullFd);
+    } else {
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+    }
+    bool done = false;
+    {
+        std::unique_lock<std::mutex> lock(log->m);
+        done = log->cv.wait_for(lock, std::chrono::seconds(2),
+                                 [log] { return log->done; });
+    }
+    if (log->th.joinable()) {
+        if (done) log->th.join();
+        else log->th.detach();
+    }
+}
+
 void redirectLogFiltered(const char* path) {
-    // Assigning to a joinable std::thread calls std::terminate;
-    // a second redirect (repeat nativeStart in one process) must
+    // A second redirect (repeat nativeStart in one process) must
     // be a no-op, not a native crash.
     if (g_logRedirected) return;
     g_logRedirected = true;
@@ -72,8 +149,9 @@ void redirectLogFiltered(const char* path) {
     dup2(pipeFds[1], STDOUT_FILENO);
     dup2(pipeFds[1], STDERR_FILENO);
     close(pipeFds[1]);
-    if (logFd > STDERR_FILENO) { /* keep logFd for the thread */ }
-    g_logThread = std::thread([readFd = pipeFds[0], logFd]() {
+    LogFilter* log = new LogFilter();  // leaked on purpose, see above
+    g_log = log;
+    log->th = std::thread([log, readFd = pipeFds[0], logFd]() {
         std::string pending;
         long suppressed = 0;
         char buf[4096];
@@ -104,7 +182,16 @@ void redirectLogFiltered(const char* path) {
         }
         close(readFd);
         close(logFd);
+        {
+            std::lock_guard<std::mutex> lock(log->m);
+            log->done = true;
+        }
+        log->cv.notify_all();
     });
+    // Registered after this DSO's globals were constructed, so on
+    // libc exit() it runs before their destructors: the filter is
+    // drained and retired while everything it touches is alive.
+    std::atexit(finishLogFilter);
 }
 
 }  // namespace
@@ -146,16 +233,10 @@ Java_com_maigent_host_NodeRuntime_nativeStart(JNIEnv* env, jobject /*thiz*/,
     for (auto& s : storage) argv.push_back(s.data());
     argv.push_back(nullptr);
     int code = node::Start(static_cast<int>(storage.size()), argv.data());
-    fflush(stdout);
-    fflush(stderr);
-    if (g_logThread.joinable()) {
-        // Close our ends so the filter thread drains, prints its
-        // suppression summary, and finishes before the caller exits.
-        // Only when a redirect actually happened: without one these
-        // fds are the host process's own stdout/stderr.
-        close(STDOUT_FILENO);
-        close(STDERR_FILENO);
-        g_logThread.join();
-    }
+    // Normal return (no JS process.exit): same drain the atexit
+    // handler would do, so the caller's exitProcess stays clean.
+    // Only when a redirect actually happened: without one these
+    // fds are the host process's own stdout/stderr.
+    if (g_log) finishLogFilter();
     return code;
 }

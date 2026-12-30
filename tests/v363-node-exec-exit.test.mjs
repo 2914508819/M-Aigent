@@ -1,4 +1,4 @@
-// 3.6.3: node-exec process exit / restart stability. Controlled
+// 3.6.4: node-exec process exit / restart stability. Controlled
 // modes finish promptly despite leftover handles, process.exit
 // from user code still produces result.json, crashes exit 1 with
 // a result, connector gate routes via host.node.exec on Android,
@@ -155,18 +155,18 @@ test('embedded bootstrap in sync + component stamp forces redownload', async () 
     assert.ok(embedded.includes(marker), `embedded bootstrap missing ${marker}`);
   }
   const components = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(components, /VERSION = "0\.2\.5\.5"/);
+  assert.match(components, /VERSION = "0\.2\.5\.6"/);
   assert.match(components, /\.component-version/);
-  assert.match(components, /APP_VERSION = "3\.6\.3"/);
+  assert.match(components, /APP_VERSION = "3\.6\.4"/);
 });
 
-test('版本单一源 3.6.3 / 363', async () => {
+test('版本单一源 3.6.4 / 364', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.3');
+  assert.equal(pkg.version, '3.6.4');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 363/);
-  assert.match(gradle, /versionName = "3\.6\.3"/);
+  assert.match(gradle, /versionCode = 364/);
+  assert.match(gradle, /versionName = "3\.6\.4"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="363"/);
-  assert.match(manifest, /android:versionName="3\.6\.3"/);
+  assert.match(manifest, /android:versionCode="364"/);
+  assert.match(manifest, /android:versionName="3\.6\.4"/);
 });

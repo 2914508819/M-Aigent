@@ -133,13 +133,13 @@ test('retry version shows its own createdAt + stats, not first version', async (
   assert.equal(old.stats.durationMs, 316_000);
 });
 
-test('版本钉 3.6.3 / 363', async () => {
+test('版本钉 3.6.4 / 364', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.3');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 363/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="363"/);
+  assert.equal(pkg.version, '3.6.4');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 364/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="364"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.6\.3"/,
+    /APP_VERSION = "3\.6\.4"/,
   );
 });

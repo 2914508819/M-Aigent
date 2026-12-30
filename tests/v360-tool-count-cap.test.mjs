@@ -82,13 +82,13 @@ test('github 连接器工具 schema 本身合法（根因不是字段格式）',
   assert.equal(seen[0].body.tools.length, 2);
 });
 
-test('版本单一源 3.6.2 / 362', async () => {
+test('版本单一源 3.6.3 / 363', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.2');
+  assert.equal(pkg.version, '3.6.3');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 362/);
-  assert.match(gradle, /versionName = "3\.6\.2"/);
+  assert.match(gradle, /versionCode = 363/);
+  assert.match(gradle, /versionName = "3\.6\.3"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="362"/);
-  assert.match(manifest, /android:versionName="3\.6\.2"/);
+  assert.match(manifest, /android:versionCode="363"/);
+  assert.match(manifest, /android:versionName="3\.6\.3"/);
 });

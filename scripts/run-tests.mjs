@@ -26,8 +26,23 @@ const testsDir = path.join(root, 'tests');
 const TEST_FILE_RE = /^[^.].*\.test\.(mjs|tsx)$/;
 
 function fail(message) {
-  console.error(`[run-tests] 错误：${message}`);
+  // Synchronous fd write: process.exit right after an async pipe
+  // write can truncate the message (3.6.3).
+  try { fs.writeSync(2, `[run-tests] 错误：${message}\n`); } catch { console.error(message); }
   process.exit(2);
+}
+
+// Flush stdout/stderr before exiting so the summary line always
+// reaches the caller (pipe truncation on process.exit, 3.6.3).
+// Leftover test handles are cut by the exit itself.
+async function exitFlushed(code) {
+  const flush = (stream) =>
+    new Promise((resolve) => {
+      try { stream.write('', () => resolve()); } catch { resolve(); }
+      setTimeout(resolve, 1000).unref?.();
+    });
+  await Promise.all([flush(process.stdout), flush(process.stderr)]);
+  process.exit(code);
 }
 
 const args = process.argv.slice(2);
@@ -263,10 +278,46 @@ const mjsFiles = filesToRun.filter((file) => !tsxFiles.some((tsx) => file.includ
 const tsxRunFiles = filesToRun.filter((file) => !mjsFiles.includes(file));
 if (mjsFiles.length) phases.push(mjsFiles);
 for (const file of tsxRunFiles) phases.push([file]);
-try {
-  for (const phase of phases) {
+// Idle-tail watchdog (3.6.3): with isolation 'none', a test that
+// leaves timers/servers/jsdom handles behind keeps the run()
+// stream open forever after every assertion has passed — on the
+// phone that hung until the bridge timeout killed the process.
+// When every enqueued test has reported pass/fail, none is
+// running, and no event arrives for 10s, the suite is done and
+// only leftover handles remain: stop consuming and say so.
+async function consumePhase(phase) {
   const stream = run({ files: phase, isolation: 'none', concurrency: 1 });
-  for await (const event of stream) {
+  const iterator = stream[Symbol.asyncIterator]();
+  let enqueued = 0;
+  let reported = 0;
+  let running = 0;
+  for (;;) {
+    const idleMs = 10000; // generous: slow file imports on phone must not false-trigger
+    const next = iterator.next();
+    const raced = await Promise.race([
+      next.then((result) => ({ result })),
+      new Promise((resolve) => setTimeout(() => resolve({ idle: true }), idleMs)),
+    ]);
+    if (raced.idle) {
+      if (reported > 0 && reported >= enqueued && running <= 0) {
+        console.log('[run-tests] 全部用例已报告，残留句柄拖尾，强制收尾。');
+        iterator.return?.()?.catch?.(() => {}); // never await: it hangs on the same handles
+        return;
+      }
+      continue;
+    }
+    const { done, value: event } = raced.result;
+    if (done) return;
+    if (event.type === 'test:enqueue') enqueued += 1;
+    else if (event.type === 'test:start') running += 1;
+    else if (event.type === 'test:pass' || event.type === 'test:fail') {
+      reported += 1;
+      running -= 1;
+    }
+    handleEvent(event);
+  }
+}
+function handleEvent(event) {
     const data = event.data ?? {};
     if (event.type === 'test:pass') {
       if (data.skip) counts.skip += 1;
@@ -280,8 +331,9 @@ try {
     } else if (event.type === 'test:diagnostic') {
       console.log(`[run-tests] 诊断 ${data.message}`);
     }
-  }
-  }
+}
+try {
+  for (const phase of phases) await consumePhase(phase);
 } catch (error) {
   fatal = error;
   console.error(`[run-tests] 测试运行器异常：${error?.stack ?? error}`);
@@ -300,6 +352,6 @@ console.log(
     `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo}` +
     (fatal ? ' fatal=1' : ''),
 );
-if (counts.fail > 0 || fatal) process.exit(1);
+if (counts.fail > 0 || fatal) await exitFlushed(1);
 if (counts.pass + counts.skip + counts.todo === 0) fail('一个用例都没执行，拒绝假成功。');
-process.exit(0);
+await exitFlushed(0);

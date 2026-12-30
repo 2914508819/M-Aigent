@@ -370,7 +370,48 @@ export async function createCapabilityService(options) {
       store: connectors,
       resolveProjectDirectory,
       fetchImpl: options.connectorFetch,
-      ...(options.connectorRunTests ? { runTests: options.connectorRunTests } : {}),
+      // Connector test gate (3.6.3): on Android the main process
+      // is embedded Node — spawn(process.execPath) cannot start a
+      // second Node there. Route the gate through the host's
+      // independent :nodeexec process instead (same formal entry,
+      // same no-bypass semantics: busy/timeout/non-zero all block
+      // the push with the real output tail).
+      ...(options.connectorRunTests
+        ? { runTests: options.connectorRunTests }
+        : process.env.MAIGENT_EMBEDDED_ANDROID === '1'
+          ? {
+              runTests: async (cwd, { timeoutMs = 600_000 } = {}) => {
+                let envelope;
+                try {
+                  envelope = await ownBridgeClient.invoke('host.node.exec', {
+                    argv: ['scripts/run-tests.mjs'],
+                    cwd,
+                    timeoutMs,
+                  });
+                } catch (error) {
+                  return {
+                    ok: false,
+                    output: `测试无法启动（独立 Node 进程）：${error?.message ?? error}。已取消推送。`,
+                  };
+                }
+                if (!envelope?.ok)
+                  return {
+                    ok: false,
+                    output:
+                      `测试无法启动（${envelope?.code ?? 'NODE_EXEC_FAILED'}）：` +
+                      `${envelope?.output ?? '独立 Node 进程执行失败。'}已取消推送。`,
+                  };
+                const value = envelope.value ?? {};
+                const output = [value.stdout, value.stderr].filter(Boolean).join('\n').slice(-8000);
+                if (value.timedOut)
+                  return {
+                    ok: false,
+                    output: `${output}\n测试超时（${Math.round(timeoutMs / 1000)} 秒）已被终止，已取消推送。`.slice(-8000),
+                  };
+                return { ok: value.exitCode === 0, output };
+              },
+            }
+          : {}),
       // Connector activity is island-visible via host notify;
       // desktop/no-host runs skip silently.
       notifyActivity: async (text) => {

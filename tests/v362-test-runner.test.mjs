@@ -1,4 +1,4 @@
-// 3.6.2: platform-aware formal test entry (no npm, isolation
+// 3.6.3: platform-aware formal test entry (no npm, isolation
 // 'none', TSX via tsx/esbuild-wasm), push gate spawns it with
 // process.execPath, embedded bootstrap matches, version pin.
 import test from 'node:test';
@@ -174,25 +174,25 @@ test('NodeExecService: no duplicate start, finished guard, atomic result', async
   assert.match(source, /renameTo\(File\(jobDir, "result\.json"\)\)/);
 });
 
-test('版本单一源 3.6.2 / 362', async () => {
+test('版本单一源 3.6.3 / 363', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.2');
+  assert.equal(pkg.version, '3.6.3');
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs');
   const lock = JSON.parse(await read('package-lock.json'));
-  assert.equal(lock.version, '3.6.2');
-  assert.equal(lock.packages[''].version, '3.6.2');
+  assert.equal(lock.version, '3.6.3');
+  assert.equal(lock.packages[''].version, '3.6.3');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 362/);
-  assert.match(gradle, /versionName = "3\.6\.2"/);
+  assert.match(gradle, /versionCode = 363/);
+  assert.match(gradle, /versionName = "3\.6\.3"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="362"/);
-  assert.match(manifest, /android:versionName="3\.6\.2"/);
+  assert.match(manifest, /android:versionCode="363"/);
+  assert.match(manifest, /android:versionName="3\.6\.3"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.6\.2"/,
+    /APP_VERSION = "3\.6\.3"/,
   );
   assert.match(
     await read('android/scripts/build-apk-manual.sh'),
-    /M-Aigent-host-3\.6\.2-debug\.apk/,
+    /M-Aigent-host-3\.6\.3-debug\.apk/,
   );
 });

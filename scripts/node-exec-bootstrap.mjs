@@ -1,4 +1,4 @@
-// Independent Node exec bootstrap (3.6.2). The host runs this with
+// Independent Node exec bootstrap (3.6.3). The host runs this with
 // the embedded Node 26 in its own :nodeexec process:
 //   node node-exec-bootstrap.mjs <jobDir> <cwd> -- <user argv...>
 // libnodebridge.so is a downloaded component, so stdout/stderr
@@ -6,6 +6,22 @@
 // redirected to jobDir/stdout.txt / stderr.txt before user code
 // runs. Child processes user code spawns inherit the merged log
 // fd (stdout.txt) — noted, not hidden.
+//
+// Exit semantics (3.6.3): this process must ALWAYS end promptly
+// with a result.json on disk. Before, completion only set
+// process.exitCode and relied on the event loop draining —
+// tests/scripts leaving timers, servers or jsdom handles behind
+// hung until the bridge timeout killed the service, and the
+// abnormal death made Android refuse the next :nodeexec start
+// ("process is bad"). Now finish(code) is the single exit door:
+// flush log fds, write result.json atomically, then real exit.
+// process.exit() from user code is routed through finish() so
+// scripts that exit explicitly (run-tests, android-build) still
+// produce a result instead of dying before the host can write
+// one. Controlled modes (--test/-e/--check/version) finish as
+// soon as their work is done, leftover handles notwithstanding;
+// script mode keeps real Node semantics (runs until the loop
+// drains, beforeExit, or process.exit).
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -28,9 +44,48 @@ const writeTo = (fd) => (chunk, encoding, callback) => {
 process.stdout.write = writeTo(outFd);
 process.stderr.write = writeTo(errFd);
 
+const realExit = process.exit.bind(process);
+let finishing = false;
+function finish(code) {
+  if (finishing) return;
+  finishing = true;
+  const exitCode = Number.isInteger(code) ? code : (process.exitCode ?? 0);
+  try {
+    const tmp = path.join(jobDir, 'result.json.tmp');
+    fs.writeFileSync(tmp, JSON.stringify({ exitCode }));
+    fs.renameSync(tmp, path.join(jobDir, 'result.json'));
+  } catch {
+    try {
+      fs.writeFileSync(path.join(jobDir, 'result.json'), JSON.stringify({ exitCode }));
+    } catch {
+      /* host writes its own result if nativeStart ever returns */
+    }
+  }
+  try { fs.fsyncSync(outFd); } catch { /* best effort */ }
+  try { fs.fsyncSync(errFd); } catch { /* best effort */ }
+  realExit(exitCode);
+}
+// User code calling process.exit must not bypass result.json.
+process.exit = (code) => finish(code);
+// Natural drain (script mode): same door, honest exitCode.
+process.on('beforeExit', () => finish(process.exitCode ?? 0));
+// Uncaught errors: log, give the script's own handlers a brief
+// chance to finish with their summary, then exit 1 — never hang
+// and never die without a result.
+let crashTimer = null;
+const onCrash = (error) => {
+  process.stderr.write(String(error?.stack ?? error) + '\n');
+  if (!crashTimer) {
+    crashTimer = setTimeout(() => finish(1), 100);
+    crashTimer.unref?.();
+  }
+};
+process.on('uncaughtException', onCrash);
+process.on('unhandledRejection', onCrash);
+
 async function main() {
   if (argv.length === 0 || argv[0] === '-v' || argv[0] === '--version') {
-    process.stdout.write(`${process.version}\n`);
+    process.stdout.write(process.version + '\n');
     return;
   }
   if (argv[0] === '--test') {
@@ -45,24 +100,52 @@ async function main() {
       concurrency: 1,
     });
     const counts = { pass: 0, fail: 0, skip: 0, todo: 0 };
-    for await (const event of stream) {
+    // Idle-tail watchdog (3.6.3): leftover handles from tests keep
+    // the run() stream open after all assertions reported; when
+    // enqueued == reported, none running, 10s without events,
+    // the suite is done — stop and let finish() exit the process.
+    const iterator = stream[Symbol.asyncIterator]();
+    let enqueued = 0;
+    let reported = 0;
+    let running = 0;
+    for (;;) {
+      const raced = await Promise.race([
+        iterator.next().then((result) => ({ result })),
+        new Promise((resolve) => setTimeout(() => resolve({ idle: true }), 10000)),
+      ]);
+      if (raced.idle) {
+        if (reported > 0 && reported >= enqueued && running <= 0) {
+          process.stdout.write('[node-exec --test] 全部用例已报告，残留句柄拖尾，强制收尾。\n');
+          iterator.return?.()?.catch?.(() => {});
+          break;
+        }
+        continue;
+      }
+      if (raced.result.done) break;
+      const event = raced.result.value;
+      if (event.type === 'test:enqueue') enqueued += 1;
+      else if (event.type === 'test:start') running += 1;
+      else if (event.type === 'test:pass' || event.type === 'test:fail') {
+        reported += 1;
+        running -= 1;
+      }
       const data = event.data ?? {};
       if (event.type === 'test:pass') {
         if (data.skip) counts.skip += 1;
         else if (data.todo) counts.todo += 1;
         else counts.pass += 1;
-        process.stdout.write(`✔ ${data.name}\n`);
+        process.stdout.write('✔ ' + data.name + '\n');
       } else if (event.type === 'test:fail') {
         counts.fail += 1;
-        process.stdout.write(`✖ ${data.name}\n`);
+        process.stdout.write('✖ ' + data.name + '\n');
         const err = data.details?.error;
-        if (err) process.stderr.write(`${err.stack ?? err}\n`);
+        if (err) process.stderr.write(String(err.stack ?? err) + '\n');
       } else if (event.type === 'test:diagnostic')
-        process.stdout.write(`${data.message}\n`);
+        process.stdout.write(String(data.message) + '\n');
     }
     process.stdout.write(
-      `[node-exec --test] pass=${counts.pass} fail=${counts.fail} ` +
-        `skip=${counts.skip} todo=${counts.todo} isolation=none\n`,
+      '[node-exec --test] pass=' + counts.pass + ' fail=' + counts.fail +
+        ' skip=' + counts.skip + ' todo=' + counts.todo + ' isolation=none\n',
     );
     if (counts.fail) process.exitCode = 1;
     return;
@@ -71,8 +154,10 @@ async function main() {
     const code = argv[1] ?? '';
     process.argv = [process.argv[0], '[eval]', ...argv.slice(2)];
     const require = createRequire(path.join(cwd || process.cwd(), '[eval].mjs'));
-    vm.runInThisContext(
-      `(async (require, module, exports, __filename, __dirname) => { ${code}\n})`,
+    // Await the eval body so async work finishes before the
+    // controlled-mode finish() below cuts leftover handles.
+    await vm.runInThisContext(
+      '(async (require, module, exports, __filename, __dirname) => { ' + code + '\n})',
       { filename: '[eval]' },
     )(require, { exports: {} }, {}, '[eval]', cwd || process.cwd());
     return;
@@ -83,12 +168,21 @@ async function main() {
     return;
   }
   // Script file (.js/.mjs/.cjs/.ts): real main-module semantics.
+  // Completion is beforeExit / process.exit, both routed to
+  // finish() above; return without finishing here.
   const script = path.resolve(argv[0]);
   process.argv = [process.argv[0], script, ...argv.slice(1)];
   createRequire(import.meta.url)('node:module').runMain();
+  return 'script';
 }
 
-main().catch((error) => {
-  process.stderr.write(`${error?.stack ?? error}\n`);
-  process.exitCode = 1;
-});
+main()
+  .then((mode) => {
+    // Controlled modes end now, even if tests/eval left timers,
+    // servers or jsdom handles keeping the loop alive.
+    if (mode !== 'script') finish(process.exitCode ?? 0);
+  })
+  .catch((error) => {
+    process.stderr.write(String(error?.stack ?? error) + '\n');
+    finish(1);
+  });

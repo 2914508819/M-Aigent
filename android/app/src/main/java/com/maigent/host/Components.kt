@@ -20,8 +20,8 @@ object Components {
     // Component bundle version, decoupled from the app version: bumping
     // the APK must not orphan already-downloaded components (serverDir
     // is versioned by this) or point downloads at a nonexistent Release.
-    const val VERSION = "0.2.5.4" // Magpie TLS alignment fix; must redownload
-    const val APP_VERSION = "3.6.2"
+    const val VERSION = "0.2.5.5" // node_bridge exit/log-thread fixes (3.6.2/3.6.3); stamp forces node redownload
+    const val APP_VERSION = "3.6.3"
     const val DEFAULT_BASE_URL =
         "https://github.com/2914508819/M-Aigent/releases/download/v$VERSION/"
 
@@ -36,8 +36,15 @@ object Components {
 
     val specs = listOf(
         Spec("node", "Node 运行时 (arm64)", "node-runtime-arm64.zip", "约 23 MB", true) {
+            // Version stamp (3.6.3): an older downloaded runtime
+            // (pre node_bridge fixes) must not silently keep
+            // serving; missing/stale stamp = not ready, the UI
+            // offers the redownload. Magpie/OCR are unaffected.
             nodeDir(it).resolve("libnode.so").isFile &&
-                nodeDir(it).resolve("libnodebridge.so").isFile
+                nodeDir(it).resolve("libnodebridge.so").isFile &&
+                nodeDir(it).resolve(".component-version").let { stamp ->
+                    stamp.isFile && stamp.readText().trim() == VERSION
+                }
         },
         Spec("magpie", "Magpie 模型管理 (arm64)", "magpie-arm64.zip", "约 40 MB", false) {
             magpieFile(it).isFile
@@ -206,6 +213,9 @@ object Components {
         }
         unpack(tmp, target)
         tmp.delete()
+        if (spec.id == "node") {
+            File(target, ".component-version").writeText(VERSION)
+        }
         if (spec.id == "magpie") magpieFile(context).setExecutable(true, false)
         // Android 14+ (targetSdk 34) refuses writable dex: the OCR
         // payload must be read-only before DexClassLoader touches it.

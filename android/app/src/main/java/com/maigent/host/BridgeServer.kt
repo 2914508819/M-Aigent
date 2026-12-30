@@ -284,7 +284,7 @@ class BridgeServer(private val context: Context) {
         if (!Components.runtimeReady(context)) {
             return fail("RUNTIME_MISSING", "Node 运行时未下载，先在宿主首页下载运行组件。")
         }
-        val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 300_000)
+        val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 900_000) // 3.6.3: full-suite test gate on phone needs >5min
         synchronized(nodeExecLock) {
             if (nodeExecBusy) return fail("NODE_EXEC_BUSY", "已有独立 Node 任务在跑，等它结束再试。")
             nodeExecBusy = true

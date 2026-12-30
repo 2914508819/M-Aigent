@@ -52,14 +52,14 @@ test('host UI: manual switch pins, pull pre-checks the pin', async () => {
   assert.match(local, /checkPromoteTargetWritable\(context\)/);
 });
 
-test('版本钉 3.6.2 / 362', async () => {
+test('版本钉 3.6.3 / 363', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.2');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 362/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.6.2"/);
+  assert.equal(pkg.version, '3.6.3');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 363/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.6.3"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionCode="362"/,
+    /android:versionCode="363"/,
   );
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.6.2"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.6.3"/);
 });

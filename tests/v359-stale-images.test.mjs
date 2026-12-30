@@ -144,13 +144,13 @@ test('stripStaleImages 只保留最后一轮用户图片', () => {
   assert.deepEqual(out[2].images, [2]);
 });
 
-test('版本钉 3.6.2 / 362', async () => {
+test('版本钉 3.6.3 / 363', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.2');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 362/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="362"/);
+  assert.equal(pkg.version, '3.6.3');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 363/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="363"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.6\.2"/,
+    /APP_VERSION = "3\.6\.3"/,
   );
 });

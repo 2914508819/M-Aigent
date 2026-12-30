@@ -43,6 +43,24 @@ object SourcePull {
     const val DEFAULT_GIT_REF = "main"
     const val SERVER_ARCHIVE_NAME = "maigent-source.tar.gz"
 
+    // Retired paths pruned from every staged tree (3.7.1). The
+    // remote repo still carries these deleted-locally files
+    // (snapshot pushes cannot delete), so every pull archive
+    // re-imports them: the stale dsha test then fails the device
+    // full suite against the current settings contract. Prune
+    // at staging so slots never contain them again.
+    private val RETIRED_PATHS = listOf(
+        "apps/core/dsha-bridge.mjs",
+        "tests/dsha-bridge.test.mjs",
+    )
+
+    private fun pruneRetired(staging: File) {
+        for (rel in RETIRED_PATHS) {
+            val file = File(staging, rel)
+            if (file.exists()) file.deleteRecursively()
+        }
+    }
+
     fun sourceRoot(context: Context) = File(context.filesDir, "source")
     fun nextDir(context: Context) = File(sourceRoot(context), "next")
 
@@ -633,6 +651,7 @@ object SourcePull {
             staging.deleteRecursively()
             check(flattened.renameTo(staging)) { "无法整理解包目录" }
         }
+        pruneRetired(staging)
         val version = try {
             JSONObject(File(staging, "package.json").readText())
                 .optString("version")
@@ -662,6 +681,7 @@ object SourcePull {
             staging.deleteRecursively()
             check(flattened.renameTo(staging)) { "无法整理解包目录" }
         }
+        pruneRetired(staging)
         return staging
     }
 

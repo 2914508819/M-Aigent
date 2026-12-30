@@ -948,16 +948,22 @@ export class EmbeddedMagpieRuntime {
       child.stdout?.on('data', capture);
       child.stderr?.on('data', capture);
       run.exitPromise = new Promise((resolve) => {
-        child.once('error', (error) => {
-          run.spawnError = true;
-          run.spawnErrorMessage = error?.message ?? String(error);
-        });
-        child.once('exit', (code, signal) => {
-          run.exited = true;
-          run.exitCode = code;
-          run.exitSignal = signal;
-        });
-        child.once('close', () => {
+        // 'close' waits for stdio pipes too. If the direct child is
+        // killed (Android: the node shim) while its own child keeps
+        // running, the orphan inherits stdout/stderr and 'close'
+        // never fires — dispose/restart hung forever and the whole
+        // device test suite stalled at the Magpie fixture (3.7.0
+        // full suite, 600s timeout). Finish on 'exit' plus a short
+        // drain grace instead: destroy the pipes, run the same
+        // close logic exactly once.
+        let finished = false;
+        let drainTimer = null;
+        const finishExit = () => {
+          if (finished) return;
+          finished = true;
+          if (drainTimer) clearTimeout(drainTimer);
+          child.stdout?.destroy();
+          child.stderr?.destroy();
           run.exited = true;
           resolve();
           if (!run.stopping || run.startFailed) {
@@ -982,7 +988,24 @@ export class EmbeddedMagpieRuntime {
               .catch(() => {})
               .finally(() => this.#scheduleRestart());
           }
+        };
+        child.once('error', (error) => {
+          run.spawnError = true;
+          run.spawnErrorMessage = error?.message ?? String(error);
+          // Spawn failure may never produce 'exit'; do not hang.
+          drainTimer = setTimeout(finishExit, 1000);
+          drainTimer.unref?.();
         });
+        child.once('exit', (code, signal) => {
+          run.exited = true;
+          run.exitCode = code;
+          run.exitSignal = signal;
+          // Normal path: 'close' follows immediately once pipes
+          // drain. Orphan-held pipes: finish anyway after grace.
+          drainTimer = setTimeout(finishExit, 1000);
+          drainTimer.unref?.();
+        });
+        child.once('close', finishExit);
       });
       if (child.pid) await run.lock.update(child.pid);
       await this.#waitUntilReady(run, webKey);
@@ -1134,19 +1157,40 @@ export class EmbeddedMagpieRuntime {
     run.disposal = (async () => {
       try {
         const child = run.child;
+        // Bounded wait (3.7.1): exitPromise finishes on exit+drain
+        // grace even when an orphan holds the pipes, but never let
+        // disposal itself hang unbounded — a stuck dispose blocks
+        // stop/close/restart and, on device, the whole test suite.
+        const boundedExit = async (budgetMs) => {
+          if (!run.exitPromise) return;
+          let timer;
+          const timedOut = await Promise.race([
+            run.exitPromise.then(() => false),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(true), budgetMs);
+              timer.unref?.();
+            }),
+          ]);
+          clearTimeout(timer);
+          if (timedOut) {
+            child?.stdout?.destroy();
+            child?.stderr?.destroy();
+            console.error(
+              `[magpie] 收尾等待超时（${budgetMs}ms），强制释放数据目录锁。`,
+            );
+          }
+        };
         if (child && !run.exited) {
-          // Wait for close, not just a kill() return or an exit code. That joins
-          // stdio shutdown and reaping before releasing the directory lock.
           const timer = setTimeout(() => {
             if (!run.exited) child.kill('SIGKILL');
           }, this.#stopTimeoutMs);
           try {
             child.kill('SIGTERM');
-            await run.exitPromise;
+            await boundedExit(this.#stopTimeoutMs + 3000);
           } finally {
             clearTimeout(timer);
           }
-        } else if (run.exitPromise) await run.exitPromise;
+        } else if (run.exitPromise) await boundedExit(3000);
         await run.lock?.release();
       } catch {
         throw failure(503, 'MAGPIE_STOP_FAILED', '内置 Magpie 进程收尾失败。');

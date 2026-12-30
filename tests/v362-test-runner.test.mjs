@@ -177,23 +177,23 @@ test('NodeExecService: resident supervisor, serial queue, atomic result (3.6.8)'
 
 test('版本单一源 3.6.8 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.0');
+  assert.equal(pkg.version, '3.7.1');
   assert.equal(pkg.scripts.test, 'node scripts/run-tests.mjs');
   const lock = JSON.parse(await read('package-lock.json'));
-  assert.equal(lock.version, '3.7.0');
-  assert.equal(lock.packages[''].version, '3.7.0');
+  assert.equal(lock.version, '3.7.1');
+  assert.equal(lock.packages[''].version, '3.7.1');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 370/);
-  assert.match(gradle, /versionName = "3\.7\.0"/);
+  assert.match(gradle, /versionCode = 371/);
+  assert.match(gradle, /versionName = "3\.7\.1"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="370"/);
-  assert.match(manifest, /android:versionName="3\.7\.0"/);
+  assert.match(manifest, /android:versionCode="371"/);
+  assert.match(manifest, /android:versionName="3\.7\.1"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.0"/,
+    /APP_VERSION = "3\.7\.1"/,
   );
   assert.match(
     await read('android/scripts/build-apk-manual.sh'),
-    /M-Aigent-host-3\.7\.0-debug\.apk/,
+    /M-Aigent-host-3\.7\.1-debug\.apk/,
   );
 });

@@ -195,11 +195,45 @@ console.log(
     `tsx=${tsxFiles.length} 转换=${transformMode} isolation=none 平台=${process.platform} 根=${root}`,
 );
 const startedAt = Date.now();
+// Progress location + no-progress watchdog (3.7.1): the 3.7.0
+// device full suite hung ~540s at one heartbeat with no way to
+// tell which file/test was stuck, until the outer 600s deadline
+// killed it (exit 124, no summary). Track the current file/test
+// from node:test events, print them in every heartbeat, and if
+// no test event arrives for the budget, report the stuck spot
+// and exit 124 honestly instead of hanging to an outer kill.
+// Budget: MAIGENT_TEST_STALL_MS, default 240s (phone files are
+// slow; a single file legitimately running tests keeps events
+// flowing, only a true hang goes silent). 0 disables.
+const stallMs = (() => {
+  const raw = process.env.MAIGENT_TEST_STALL_MS;
+  if (raw === undefined || raw === '') return 240_000;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : 240_000;
+})();
+let lastEventAt = Date.now();
+let currentFile = '';
+let currentTest = '';
 const heartbeat = setInterval(() => {
+  const idleS = Math.round((Date.now() - lastEventAt) / 1000);
   console.log(
     `[run-tests] 进度 已运行=${Math.round((Date.now() - startedAt) / 1000)}s ` +
-      `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo}`,
+      `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo} ` +
+      `无事件=${idleS}s 当前文件=${currentFile || '-'} 当前用例=${currentTest || '-'}`,
   );
+  if (stallMs > 0 && Date.now() - lastEventAt > stallMs) {
+    clearInterval(heartbeat);
+    try {
+      fs.writeSync(
+        2,
+        `[run-tests] 卡住：${Math.round(stallMs / 1000)}s 无测试事件，` +
+          `当前文件=${currentFile || '未知'} 当前用例=${currentTest || '未知'} ` +
+          `pass=${counts.pass} fail=${counts.fail} skip=${counts.skip} todo=${counts.todo}，` +
+          `按超时退出 124（不是通过）。\n`,
+      );
+    } catch { /* exit code still tells the truth */ }
+    process.exit(124);
+  }
 }, 15000);
 heartbeat.unref?.();
 for (const file of selected) console.log(`[run-tests] 文件 ${path.relative(root, file)}`);
@@ -224,6 +258,8 @@ for (const file of tsxRunFiles) phases.push([file]);
 // running, and no event arrives for 10s, the suite is done and
 // only leftover handles remain: stop consuming and say so.
 async function consumePhase(phase) {
+  if (phase.length === 1) currentFile = path.relative(root, phase[0]);
+  lastEventAt = Date.now();
   const stream = run({ files: phase, isolation: 'none', concurrency: 1 });
   const iterator = stream[Symbol.asyncIterator]();
   let enqueued = 0;
@@ -257,6 +293,12 @@ async function consumePhase(phase) {
 }
 function handleEvent(event) {
     const data = event.data ?? {};
+    lastEventAt = Date.now();
+    if (data.file) currentFile = path.relative(root, data.file);
+    // isolation:'none' buffers test:start until after completion;
+    // enqueue/dequeue arrive live and name the running test.
+    if ((event.type === 'test:enqueue' || event.type === 'test:dequeue'
+      || event.type === 'test:start') && data.name) currentTest = data.name;
     if (event.type === 'test:pass') {
       if (data.skip) counts.skip += 1;
       else if (data.todo) counts.todo += 1;

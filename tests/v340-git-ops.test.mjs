@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createGitOps } from '../apps/server/git-ops.mjs';
+
+// Phone has no git binary (device 3.7.1: spawnSync git ENOENT x4).
+// Git ops are a desktop/host capability; without git there is
+// nothing to assert — skip honestly instead of failing.
+const gitMissing = spawnSync('git', ['--version']).error?.code === 'ENOENT';
+const gitTest = gitMissing ? test.skip : test;
 
 function repo() {
   const dir = mkdtempSync(path.join(tmpdir(), 'mai-git-'));
@@ -18,7 +24,7 @@ function repo() {
   return { dir, git };
 }
 
-test('status, snapshot, dev branch', async () => {
+gitTest('status, snapshot, dev branch', async () => {
   const { dir } = repo();
   const ops = createGitOps({ projectDirectory: dir });
   const st = await ops.status();
@@ -32,7 +38,7 @@ test('status, snapshot, dev branch', async () => {
   assert.equal((await ops.status()).branch, 'dev/feature-x');
 });
 
-test('commit/push/rollback require confirm', async () => {
+gitTest('commit/push/rollback require confirm', async () => {
   const { dir } = repo();
   const ops = createGitOps({ projectDirectory: dir });
   await assert.rejects(() => ops.commit({ message: 'x' }), /授权/);
@@ -40,7 +46,7 @@ test('commit/push/rollback require confirm', async () => {
   await assert.rejects(() => ops.rollback({ ref: 'HEAD' }), /授权/);
 });
 
-test('commit then rollback to snapshot', async () => {
+gitTest('commit then rollback to snapshot', async () => {
   const { dir } = repo();
   const ops = createGitOps({ projectDirectory: dir });
   const snap = await ops.snapshot('before');
@@ -54,7 +60,7 @@ test('commit then rollback to snapshot', async () => {
   assert.equal(st.dirty, false);
 });
 
-test('bad refs rejected, non-repo reported', async () => {
+gitTest('bad refs rejected, non-repo reported', async () => {
   const { dir } = repo();
   const ops = createGitOps({ projectDirectory: dir });
   await assert.rejects(() => ops.rollback({ ref: 'a..b', confirm: true }), /不合法/);

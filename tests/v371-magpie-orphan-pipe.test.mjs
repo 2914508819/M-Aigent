@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EmbeddedMagpieRuntime } from '../apps/server/magpie-runtime.mjs';
 
-// 3.7.1: device full suite hung ~540s at the Magpie fixture.
+// 3.7.2: device full suite hung ~540s at the Magpie fixture.
 // Direct child killed while its own child (orphan) inherits
 // stdout/stderr pipes => child 'close' never fires => dispose /
 // restart / t.after close hung unbounded. Exit+drain grace must
@@ -35,7 +35,7 @@ ui.listen(Number(web.split(':').pop()), '127.0.0.1');
 process.on('SIGTERM', () => process.exit(0));
 `;
 
-test('3.7.1: killed child with orphan-held pipes does not hang dispose/restart', async (t) => {
+test('3.7.2: killed child with orphan-held pipes does not hang dispose/restart', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'magpie-orphan-'));
   const binary = path.join(root, 'fixture-node');
   const pidFile = path.join(root, 'grandchild.pid');
@@ -80,7 +80,7 @@ test('3.7.1: killed child with orphan-held pipes does not hang dispose/restart',
   assert.equal(closed, 'closed');
 });
 
-test('3.7.1: runner stall watchdog + progress location contract', async () => {
+test('3.7.2: runner stall watchdog + progress location contract', async () => {
   const runner = await readFile(
     new URL('../scripts/run-tests.mjs', import.meta.url),
     'utf8',
@@ -91,7 +91,7 @@ test('3.7.1: runner stall watchdog + progress location contract', async () => {
   assert.match(runner, /process\.exit\(124\)/);
 });
 
-test('3.7.1: pull staging prunes retired dsha files', async () => {
+test('3.7.2: pull staging prunes retired dsha files', async () => {
   const sourcePull = await readFile(
     new URL(
       '../android/app/src/main/java/com/maigent/host/SourcePull.kt',
@@ -104,14 +104,14 @@ test('3.7.1: pull staging prunes retired dsha files', async () => {
   assert.equal((sourcePull.match(/pruneRetired\(staging\)/g) ?? []).length, 2);
 });
 
-test('version pins 3.7.1 / 371', async () => {
+test('version pins 3.7.2 / 372', async () => {
   const read = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8');
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.1');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 371/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.1"/);
+  assert.equal(pkg.version, '3.7.2');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 372/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.2"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.1"/,
+    /APP_VERSION = "3\.7\.2"/,
   );
 });

@@ -93,6 +93,7 @@ interface ScheduledRun {
 interface SubagentRecord {
   id: string;
   label: string;
+  kind?: string;
   task: string;
   status: string;
   parentConversationId: string;
@@ -454,7 +455,6 @@ export function StatusPage({
   const subagents = data?.tasks.subagents ?? [];
   const scheduledRuns = data?.tasks.scheduledRuns ?? [];
   const runningSubagents = subagents.filter((item) => item.status === 'running');
-  const finishedSubagents = subagents.filter((item) => item.status !== 'running');
   // Tick once a second while a child runs so 已运行 / 上次活动 /
   // 安静中 stay live between the 10-second status polls.
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -732,7 +732,12 @@ export function StatusPage({
   }
 
   function renderSubagentTopology() {
-    const visible = [...runningSubagents, ...finishedSubagents.slice(0, 20)];
+    // 3.7.2: topology shows sub-sessions (any status) + running
+    // one-shot subagents only. Finished one-shots are discarded
+    // server-side; never stack them as nodes again.
+    const visible = subagents.filter(
+      (item) => item.kind === 'session' || item.status === 'running',
+    );
     const groups = new Map<string, SubagentRecord[]>();
     for (const item of visible) {
       const key = item.parentConversationId || 'unknown';
@@ -788,7 +793,7 @@ export function StatusPage({
                 <span className="topology-dot parent" />
                 <span className="topology-node-text">
                   <strong>{parentTitle}</strong>
-                  <small>主对话 · {items.length} 个子代理</small>
+                  <small>主对话 · {items.length} 个子会话/运行中子代理</small>
                 </span>
               </button>
               <div className="topology-children">
@@ -804,7 +809,7 @@ export function StatusPage({
                       <button
                         type="button"
                         className="topology-child-main"
-                        aria-label={`子代理 ${item.label}，${SUBAGENT_STATUS_LABEL[item.status] ?? item.status}，点击进入子会话`}
+                        aria-label={`${item.kind === 'session' ? '子会话' : '子代理'} ${item.label}，${SUBAGENT_STATUS_LABEL[item.status] ?? item.status}，点击进入子会话`}
                         onClick={() => {
                           setSelectedSubagentId(item.id);
                           if (item.conversationId)
@@ -1395,13 +1400,12 @@ export function StatusPage({
               </div>
 
               <h3 className="status-section-title">
-                子代理（运行中 {runningSubagents.length}/{data.tasks.subagentLimit ?? 3}
-                ，深度上限 1）
+                子会话与运行中子代理（运行中 {runningSubagents.length}/
+                {data.tasks.subagentLimit ?? 3}，子会话最多 3 并发，深度上限 1）
               </h3>
               {subagents.length === 0 ? (
                 <p className="subtle-notice">
-                  还没有子代理。在对话里让 AI 派活，它会启动子代理在后台并行干活，
-                  完成后交接给主代理汇总；任务流记录在这里。
+                  还没有子会话或运行中的子代理。一次性子代理跑完交接即丢弃、不留节点；长期任务开子会话，会留在这里持续续跑。
                 </p>
               ) : (
                 renderSubagentTopology()

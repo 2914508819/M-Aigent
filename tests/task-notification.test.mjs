@@ -171,6 +171,7 @@ test('子代理管理器：终态触发 onTerminal，停止不触发，中断只
           label: '被中断的',
           task: '旧任务',
           status: 'running',
+          kind: 'session',
           parentConversationId: 'p',
           projectId: ROOT_PROJECT_ID,
           conversationId: 'child-old',
@@ -263,7 +264,7 @@ async function fixture(t, { failInvoke = false, capabilities = ['host.task.notif
               {
                 id: 'c1',
                 name: 'subagent_spawn',
-                arguments: JSON.stringify({ task: '子任务：汇报', label: '汇报娃' }),
+                arguments: JSON.stringify({ task: '子任务：汇报', label: '汇报娃', kind: 'session' }),
               },
             ],
           };

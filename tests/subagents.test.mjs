@@ -49,7 +49,7 @@ async function fixture(t, { gate } = {}) {
               {
                 id: 'c1',
                 name: 'subagent_spawn',
-                arguments: JSON.stringify({ task: '子任务甲：汇报结果', label: '甲' }),
+                arguments: JSON.stringify({ task: '子任务甲：汇报结果', label: '甲', kind: 'session' }),
               },
             ],
           };
@@ -61,7 +61,7 @@ async function fixture(t, { gate } = {}) {
               {
                 id: 'c7',
                 name: 'subagent_spawn',
-                arguments: JSON.stringify({ task: '慢任务', label: '慢娃' }),
+                arguments: JSON.stringify({ task: '慢任务', label: '慢娃', kind: 'session' }),
               },
             ],
           };
@@ -73,7 +73,7 @@ async function fixture(t, { gate } = {}) {
               {
                 id: 'c5',
                 name: 'subagent_spawn',
-                arguments: JSON.stringify({ task: '子任务审批：跑命令', label: '定时娃' }),
+                arguments: JSON.stringify({ task: '子任务审批：跑命令', label: '定时娃', kind: 'session' }),
               },
             ],
           };
@@ -85,7 +85,7 @@ async function fixture(t, { gate } = {}) {
               {
                 id: 'c2',
                 name: 'subagent_spawn',
-                arguments: JSON.stringify({ task: '子任务审批：跑命令', label: '审批娃' }),
+                arguments: JSON.stringify({ task: '子任务审批：跑命令', label: '审批娃', kind: 'session' }),
               },
             ],
           };
@@ -117,6 +117,7 @@ async function fixture(t, { gate } = {}) {
                 arguments: JSON.stringify({
                   task: '子任务审批：跑命令',
                   label: '降档娃',
+                  kind: 'session',
                   permissionMode: 'read-only',
                 }),
               },
@@ -212,7 +213,7 @@ test('子代理：派活异步不阻塞、独立会话、完成交接回主对�
     'no assistant message impersonating the handoff',
   );
   const child = await f.getJson(`/api/conversations/${subagents[0].conversationId}`);
-  assert.match(child.conversation.title, /子代理：甲/);
+  assert.match(child.conversation.title, /子会话：甲/);
   assert.ok(child.conversation.messages.some((message) => message.text.includes('甲的结果')));
   // Status page data carries the subagent list.
   const status = await f.getJson(`/api/status?projectId=${ROOT_PROJECT_ID}`);
@@ -311,6 +312,7 @@ test('子代理管理器：并发上限、停止、失败交接', async (t) => {
   await manager.initialize();
   const first = await manager.spawn({
     task: '慢任务',
+    kind: 'session',
     parentConversationId: 'p',
     projectId: ROOT_PROJECT_ID,
     permissionMode: 'workspace',
@@ -330,6 +332,7 @@ test('子代理管理器：并发上限、停止、失败交接', async (t) => {
   assert.equal(handoffs.at(-1).status, 'stopped');
   const failing = await manager.spawn({
     task: '失败任务',
+    kind: 'session',
     parentConversationId: 'p',
     projectId: ROOT_PROJECT_ID,
     permissionMode: 'workspace',
@@ -417,6 +420,7 @@ test('子代理管理器：lastActivityAt 随 spawn/活动回调/追加/结束�
           label: '旧娃',
           task: '旧任务',
           status: 'completed',
+          kind: 'session',
           parentConversationId: 'p',
           projectId: ROOT_PROJECT_ID,
           conversationId: 'child-old',
@@ -450,6 +454,7 @@ test('子代理管理器：lastActivityAt 随 spawn/活动回调/追加/结束�
   assert.equal(manager.get('subagent-old').lastActivityAt, oldEnded);
   const spawned = await manager.spawn({
     task: '活动任务',
+    kind: 'session',
     parentConversationId: 'p',
     projectId: ROOT_PROJECT_ID,
     permissionMode: 'workspace',

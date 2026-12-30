@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -82,6 +83,17 @@ int main(int argc, char **argv) {
     return 126;
   }
   if (pid == 0) {
+    // Die with the shim parent (3.7.2): parents record the SHIM pid
+    // as the child pid (Magpie runtime, own-bridge guardian). When
+    // that pid is SIGKILLed, signal forwarding never runs and the
+    // app_process child orphaned — still holding the Magpie data
+    // lock / bridge port, so restart hit DATA_BUSY / same-pid
+    // health (device 3.7.1 magpie-runtime + own-bridge failures).
+    // PR_SET_PDEATHSIG makes the kernel kill us with the parent,
+    // whatever killed it; the getppid race check covers a parent
+    // that died before prctl landed.
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() == 1) _exit(126);
     // Child: become app_process -> NodeExecMain -> embedded Node.
     setenv("CLASSPATH", apk, 1);
     setenv("ANDROID_DATA", files, 1);

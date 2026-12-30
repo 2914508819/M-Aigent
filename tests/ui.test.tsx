@@ -1606,7 +1606,7 @@ test('顶栏只在对话页：二级栏在对话页，非对话页无顶栏', as
   assert.ok(monitor.querySelector('.subagent-monitor-ring:not(.spinning)'));
   await user.click(monitor);
   const monitorDialog = await screen.findByRole('dialog', { name: '子代理对话' });
-  assert.match(monitorDialog.textContent ?? '', /还没有子代理/);
+  assert.match(monitorDialog.textContent ?? '', /还没有子会话或运行中的子代理/);
   await user.click(monitor);
   assert.equal(screen.queryByRole('dialog', { name: '子代理对话' }), null);
   assert.equal(document.querySelectorAll('header.topbar').length, 1);
@@ -2417,6 +2417,7 @@ test('状态页四页签真实数据：状态拓扑、任务两卡片、设备�
     {
       id: 'subagent-2',
       label: '收尾娃',
+      kind: 'session',
       task: '已经干完的活',
       status: 'completed',
       parentConversationId: 'root-first-chat',
@@ -2441,10 +2442,10 @@ test('状态页四页签真实数据：状态拓扑、任务两卡片、设备�
   // Topology view (3.1.2) lives on the 状态 tab: parent node + child nodes with status
   // colors/legend, click node enters its conversation, 详情 selects
   // the detail card (elapsed/last-activity/安静中/duration live there).
-  assert.match(document.body.textContent ?? '', /子代理（运行中 1\/3，深度上限 1）/);
+  assert.match(document.body.textContent ?? '', /子会话与运行中子代理（运行中 1\/3，子会话最多 3 并发，深度上限 1）/);
   assert.ok(screen.getByRole('button', { name: /主对话 .*点击进入/ }));
   assert.ok(screen.getByRole('button', { name: /子代理 调研娃，运行中，点击进入子会话/ }));
-  assert.ok(screen.getByRole('button', { name: /子代理 收尾娃，已完成，点击进入子会话/ }));
+  assert.ok(screen.getByRole('button', { name: /子会话 收尾娃，已完成，点击进入子会话/ }));
   assert.equal(document.querySelectorAll('.topology-edges path').length, 2);
   assert.ok(document.querySelector('.topology-edge-flow'));
   assert.match(document.body.textContent ?? '', /已运行 5:0\d/);
@@ -2458,7 +2459,12 @@ test('状态页四页签真实数据：状态拓扑、任务两卡片、设备�
   assert.ok(screen.getByRole('button', { name: /查看子会话/ }));
   assert.equal(screen.getAllByRole('button', { name: /查看主会话/ }).length, 1);
   await user.click(screen.getByRole('button', { name: /停止/ }));
-  await waitFor(() => assert.ok(screen.getAllByText('已停止', { exact: true }).length >= 2));
+  // 3.7.2: a stopped one-shot subagent leaves the topology
+  // (discarded, no finished node pile-up); the idle session stays.
+  await waitFor(() =>
+    assert.equal(screen.queryByRole('button', { name: /子代理 调研娃/ }), null),
+  );
+  assert.ok(screen.getByRole('button', { name: /子会话 收尾娃，已完成/ }));
   assert.match(document.body.textContent ?? '', /当前授权档位：/);
   assert.ok(screen.getByRole('button', { name: '去设置修改', exact: true }));
   // 任务 tab (3.1.3): two cards — current-conversation tasks and

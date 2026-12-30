@@ -12,6 +12,7 @@ import { useEffect, useRef, useState } from 'react';
 export interface SubagentMonitorItem {
   id: string;
   label: string;
+  kind?: string;
   task: string;
   status: string;
   projectId: string;
@@ -137,7 +138,7 @@ export function SubagentMonitor({
           </span>
           {ordered.length === 0 ? (
             <span className="subagent-monitor-empty">
-              还没有子代理。派活后这里能看到它干活、点进它的对话。
+              还没有子会话或运行中的子代理。一次性子代理跑完即丢弃；子会话会留在这里。
             </span>
           ) : (
             ordered.map((item) => {
@@ -163,6 +164,7 @@ export function SubagentMonitor({
                   <span className="subagent-monitor-item-body">
                     <span className="subagent-monitor-item-label">{item.label}</span>
                     <span className="subagent-monitor-item-meta">
+                      {item.kind === 'session' ? '子会话 · ' : '子代理 · '}
                       {SUBAGENT_STATUS_LABEL[item.status] ?? item.status}
                       {duration ? ` · ${duration}` : ''}
                       {item.error ? ` · ${item.error}` : ''}

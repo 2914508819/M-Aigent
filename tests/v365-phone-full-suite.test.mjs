@@ -84,21 +84,26 @@ test('node shim + NodeExecMain + env wiring are in place', async () => {
   assert.match(bootstrap, /MAIGENT_NODE_CLI/);
   const embedded = await read('android/app/src/main/java/com/maigent/host/NodeExecBootstrap.kt');
   assert.ok(embedded.includes(bootstrap), 'embedded bootstrap in sync');
-  assert.ok(
-    fs.existsSync(path.join(root, 'android/app/src/main/jniLibs/arm64-v8a/libnodeshim.so')),
-    'prebuilt shim present for manual APK build',
-  );
+  // Prebuilt shim ships in the APK, not the pulled source tree
+  // (binaries don't ride the snapshot push): on-device assert the
+  // extracted shim the host points at, on desktop the jniLibs copy
+  // the manual APK build packs.
+  const shimPath =
+    process.platform === 'android'
+      ? process.env.MAIGENT_NODE_SHIM
+      : path.join(root, 'android/app/src/main/jniLibs/arm64-v8a/libnodeshim.so');
+  assert.ok(shimPath && fs.existsSync(shimPath), 'prebuilt shim present for manual APK build');
 });
 
 test('版本单一源 3.6.8 / 365，组件不升版 0.2.5.6', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.1');
+  assert.equal(pkg.version, '3.7.2');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 371/);
-  assert.match(gradle, /versionName = "3\.7\.1"/);
+  assert.match(gradle, /versionCode = 372/);
+  assert.match(gradle, /versionName = "3\.7\.2"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="371"/);
+  assert.match(manifest, /android:versionCode="372"/);
   const comps = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.7\.1"/);
+  assert.match(comps, /APP_VERSION = "3\.7\.2"/);
   assert.match(comps, /VERSION = "0\.2\.5\.6"/);
 });

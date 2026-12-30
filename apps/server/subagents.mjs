@@ -3,22 +3,34 @@ import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { AppError } from './errors.mjs';
 
-// Subagents, Muse-style: the main conversation delegates a self-contained
-// task with subagent_spawn and keeps chatting; the child runs its own
-// agent loop in its own conversation (same project, permission tier
-// inherited exactly from the parent) and its result returns to the
-// main agent as a hidden handoff note it synthesizes. Depth is capped at 1 — a child
-// never spawns children (the user already got clogged once by a swarm
-// against a 10-concurrency upstream), and the number of concurrently
-// running children is capped (default 3, adjustable in tool settings).
-// Records persist in the data directory so the status page can show
-// history across restarts; a child left "running" by a shutdown is
-// marked interrupted on the next boot, never silently resumed.
+// Two mechanisms, split 3.7.2 (user spec — not a rename):
+//
+// - kind 'ephemeral' （子代理， default): a one-shot task. It runs in
+//   a throwaway conversation, hands its result back, and is then
+//   DISCARDED — record removed, conversation deleted. It never
+//   piles into the conversation list, the picker, or the topology
+//   as a finished node; it is visible only while running.
+// - kind 'session' （子会话）: a long-lived child conversation for
+//   multi-round work. Record + conversation persist, subagent_send
+//   resumes it round after round, it shows in the picker/topology
+//   whether running or idle. At most 3 sessions run concurrently.
+//
+// Both inherit the parent's permission tier exactly, depth is
+// capped at 1 (a child never spawns children), and overall running
+// concurrency follows the tool-settings cap (default 3). A session
+// left "running" by a shutdown is marked interrupted on the next
+// boot, never silently resumed; an ephemeral left running is
+// discarded on boot (its result can never hand off). Records from
+// before the split have no kind: they were one-shot spawns under
+// the old single mechanism, so terminal ones are discarded on
+// boot instead of piling up forever.
 
 const FILE = 'subagents.json';
 const MAX_RECORDS = 100;
 export const SUBAGENT_LIMITS = Object.freeze([1, 2, 3, 5]);
 export const DEFAULT_SUBAGENT_LIMIT = 3;
+export const SUBAGENT_KINDS = Object.freeze(['ephemeral', 'session']);
+export const SESSION_CONCURRENCY_CAP = 3;
 export const SUBAGENT_STATUSES = Object.freeze([
   'running',
   'completed',
@@ -52,6 +64,7 @@ export class SubagentManager {
   #getLimit;
   #onHandoff;
   #onTerminal;
+  #onDiscard;
   #onError;
   #records = [];
   #live = new Map(); // id -> { controller, inbox: string[], promise }
@@ -73,12 +86,13 @@ export class SubagentManager {
    * for a user-initiated stop. It is fire-and-forget — a slow or
    * failing notification must never delay or break the handoff.
    */
-  constructor({ dataDirectory, runner, getLimit, onHandoff, onTerminal, onError = console.error }) {
+  constructor({ dataDirectory, runner, getLimit, onHandoff, onTerminal, onDiscard, onError = console.error }) {
     this.#directory = dataDirectory;
     this.#runner = runner;
     this.#getLimit = getLimit ?? (async () => DEFAULT_SUBAGENT_LIMIT);
     this.#onHandoff = onHandoff ?? (async () => {});
     this.#onTerminal = onTerminal ?? (async () => {});
+    this.#onDiscard = onDiscard ?? (async () => {});
     this.#onError = onError;
   }
 
@@ -94,18 +108,34 @@ export class SubagentManager {
     }
     let changed = false;
     const interruptedNow = [];
+    const discardNow = [];
     for (const item of this.#records) {
+      // Pre-split records (no kind) and ephemeral one-shots never
+      // survive a boot: terminal ones are pile-up, running ones
+      // can never hand off. Sessions persist; a running session
+      // becomes interrupted (resumable via send, never auto-run).
+      if (item.kind !== 'session') {
+        discardNow.push(item);
+        changed = true;
+        continue;
+      }
       if (item.status === 'running') {
         interruptedNow.push(item);
         item.status = 'interrupted';
         item.endedAt = item.endedAt ?? new Date().toISOString();
         item.lastActivityAt = item.lastActivityAt ?? item.endedAt;
-        item.error = '服务重启，子代理运行被中断，未自动续跑。';
+        item.error = '服务重启，子会话运行被中断，未自动续跑。';
         changed = true;
       }
     }
+    if (discardNow.length) {
+      const gone = new Set(discardNow.map((item) => item.id));
+      this.#records = this.#records.filter((item) => !gone.has(item.id));
+    }
     if (changed) {
       await this.#persist().catch(() => {});
+      for (const item of discardNow)
+        await this.#onDiscard(this.#public(item)).catch((error) => this.#onError(error));
       // Only records interrupted by THIS boot notify; an old
       // interrupted record must not re-notify on every restart.
       for (const item of interruptedNow) this.#notifyTerminal(item);
@@ -152,12 +182,26 @@ export class SubagentManager {
   }
 
   list() {
-    return [...this.#records].reverse().map((item) => this.#public(item));
+    // Topology / picker / monitor / subagent_list show sessions
+    // (running or idle) plus currently-running ephemeral
+    // subagents. Finished one-shots are discarded at handoff, so
+    // they cannot pile up here; the filter also hides any legacy
+    // terminal record that has not been boot-cleaned yet.
+    return [...this.#records]
+      .reverse()
+      .filter((item) => item.kind === 'session' || item.status === 'running')
+      .map((item) => this.#public(item));
   }
 
   get(id) {
     const item = this.#records.find((entry) => entry.id === id);
     return item ? this.#public(item) : null;
+  }
+
+  #runningSessions() {
+    return this.#records.filter(
+      (item) => item.kind === 'session' && this.#live.has(item.id),
+    ).length;
   }
 
   get runningCount() {
@@ -172,6 +216,7 @@ export class SubagentManager {
   async spawn({
     task,
     label,
+    kind = 'ephemeral',
     model,
     parentConversationId,
     projectId,
@@ -183,6 +228,8 @@ export class SubagentManager {
     const text = typeof task === 'string' ? task.trim() : '';
     if (!text || text.length > 4000)
       throw failure(400, 'INVALID_SUBAGENT_TASK', '子代理任务说明应为 1–4000 字的自包含说明。');
+    if (!SUBAGENT_KINDS.includes(kind))
+      throw failure(400, 'INVALID_SUBAGENT_KIND', "kind 应为 'ephemeral'（一次性子代理）或 'session'（长期子会话）。");
     const limit = await this.#getLimit();
     const cap = SUBAGENT_LIMITS.includes(limit) ? limit : DEFAULT_SUBAGENT_LIMIT;
     if (this.#live.size >= cap)
@@ -191,12 +238,19 @@ export class SubagentManager {
         'SUBAGENT_LIMIT_REACHED',
         `子代理并发已达上限（${cap} 个正在运行）。等一个完成或先停止一个再派活，不要堆积。`,
       );
+    if (kind === 'session' && this.#runningSessions() >= SESSION_CONCURRENCY_CAP)
+      throw failure(
+        409,
+        'SUBSESSION_LIMIT_REACHED',
+        `子会话并发已达上限（${SESSION_CONCURRENCY_CAP} 个正在运行）。等一个子会话跑完一轮再开新的。`,
+      );
     const now = new Date().toISOString();
     const item = {
       id: `subagent-${randomUUID()}`,
       label: clip(typeof label === 'string' && label.trim() ? label.trim() : text, 80),
       task: text,
       status: 'running',
+      kind,
       parentConversationId,
       projectId,
       conversationId: null,
@@ -225,20 +279,34 @@ export class SubagentManager {
     if (!text || text.length > 4000)
       throw failure(400, 'INVALID_SUBAGENT_MESSAGE', '追加指令应为 1–4000 字。');
     const item = this.#records.find((entry) => entry.id === id);
-    if (!item) throw failure(404, 'SUBAGENT_NOT_FOUND', '未找到该子代理。');
+    if (!item)
+      throw failure(
+        404,
+        'SUBAGENT_NOT_FOUND',
+        '未找到该子代理/子会话。一次性子代理跑完即丢弃、不能续跑；需要多轮续跑的长期任务请用 kind=session 开子会话。',
+      );
     const live = this.#live.get(id);
     if (live) {
       live.inbox.push(text);
       this.#touch(item);
       return { ...this.#public(item), queued: true };
     }
+    // Only sessions resume after a finished round; ephemeral
+    // records are discarded at handoff, so reaching here with a
+    // non-live ephemeral means a legacy record — refuse honestly.
+    if (item.kind !== 'session')
+      throw failure(
+        409,
+        'SUBAGENT_EPHEMERAL_DONE',
+        '一次性子代理已结束并丢弃，不能续跑；长期任务请用 kind=session 开子会话。',
+      );
     const limit = await this.#getLimit();
     const cap = SUBAGENT_LIMITS.includes(limit) ? limit : DEFAULT_SUBAGENT_LIMIT;
-    if (this.#live.size >= cap)
+    if (this.#live.size >= cap || this.#runningSessions() >= SESSION_CONCURRENCY_CAP)
       throw failure(
         409,
         'SUBAGENT_LIMIT_REACHED',
-        `子代理并发已达上限（${cap} 个正在运行），稍后再追加。`,
+        `并发已达上限（子会话最多 ${SESSION_CONCURRENCY_CAP} 个同时运行），稍后再追加。`,
       );
     item.status = 'running';
     item.endedAt = null;
@@ -316,6 +384,13 @@ export class SubagentManager {
         // Handoff back to the parent conversation (completed, failed or
         // stopped — the parent hears about all three, honestly).
         await this.#onHandoff(this.#public(item)).catch((error) => this.#onError(error));
+        // One-shot subagent: hand off, then throw everything away
+        // — record and conversation. Sessions stay for send-resume.
+        if (item.kind !== 'session') {
+          this.#records = this.#records.filter((entry) => entry.id !== item.id);
+          await this.#serialize(() => this.#persist()).catch((error) => this.#onError(error));
+          await this.#onDiscard(this.#public(item)).catch((error) => this.#onError(error));
+        }
       }
     })();
     live.promise.catch(() => {});

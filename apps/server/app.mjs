@@ -373,6 +373,7 @@ export async function createApp(options = {}) {
       const item = await subagentManager.spawn({
         task: args.task,
         label: args.label,
+        kind: args.kind ?? 'ephemeral',
         model: args.model ?? parent?.model ?? undefined,
         parentConversationId: context.conversationId,
         projectId: context.projectId,
@@ -390,8 +391,12 @@ export async function createApp(options = {}) {
       return {
         id: item.id,
         label: item.label,
+        kind: item.kind,
         status: item.status,
-        note: '子代理已在后台运行。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。完成后结果以隐藏交接通知回到你这里，届时再汇总汇报，不要原样转发子代理回报；可用 subagent_list 查看、subagent_send 追加、subagent_close 停止。',
+        note:
+          item.kind === 'session'
+            ? '子会话已在后台运行（长期保留，可 subagent_send 续跑）。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。每轮完成结果以隐藏交接通知回到你这里，届时再汇总汇报，不要原样转发回报。'
+            : '一次性子代理已在后台运行（跑完交接即丢弃，不能续跑）。主代理留在前台：简短告诉用户已派活，继续接问题和聊天，不要轮询等待。完成后结果以隐藏交接通知回到你这里，届时再汇总汇报，不要原样转发子代理回报。',
       };
     },
     async list() {
@@ -400,6 +405,7 @@ export async function createApp(options = {}) {
         subagents: subagentManager.list().map((item) => ({
           id: item.id,
           label: item.label,
+          kind: item.kind ?? 'ephemeral',
           status: item.status,
           task: item.task.slice(0, 300),
           conversationId: item.conversationId,
@@ -1277,7 +1283,7 @@ export async function createApp(options = {}) {
       await chatStore.createConversation({
         id: conversationId,
         projectId: item.projectId,
-        title: `子代理：${item.label}`.slice(0, 120),
+        title: `${item.kind === 'session' ? '子会话' : '子代理'}：${item.label}`.slice(0, 120),
       });
       item.conversationId = conversationId;
     }
@@ -1423,6 +1429,13 @@ export async function createApp(options = {}) {
       if (payload) await capabilities.notifyTaskEnd(payload);
     },
     onError: options.onError ?? console.error,
+    // One-shot discard (3.7.2): delete the throwaway conversation
+    // so it leaves the conversation list/picker for good. Sessions
+    // never reach here.
+    onDiscard: async (item) => {
+      if (item.conversationId)
+        await chatStore.deleteConversation(item.conversationId).catch(() => {});
+    },
     onHandoff: async (item) => {
       // Handoff goes TO the main agent as a hidden note (2.9.6),
       // never persisted as an assistant message impersonating it
@@ -1449,7 +1462,7 @@ export async function createApp(options = {}) {
       const handoffTruncated = (item.result?.length ?? 0) > 8000;
       const truncationNote = handoffTruncated
         ? `\n\n（交接截断明说：子代理结果共 ${resultChars} 字，此处只带前 8000 字，未完。` +
-          `完整保存的 ${item.result.length} 字在状态页该子代理记录与子会话里；` +
+          `完整保存的 ${item.result.length} 字${item.kind === 'session' ? '在状态页该子会话记录与子会话里' : '只在本次交接里（一次性子代理交接后即丢弃）'}；` +
           '汇总前先意识到后半段没看到，不要把半截当完整结论。）'
         : item.resultTruncated
           ? `\n\n（结果保存截断明说：子代理结果共 ${resultChars} 字，保存上限 20000 字，尾部已截掉。）`

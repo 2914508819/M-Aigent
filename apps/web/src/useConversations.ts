@@ -116,6 +116,10 @@ const appendTimelineText = (
 export interface SubagentLink {
   id: string;
   label: string;
+  // 3.7.2 split: 'session' 子会话 persists in picker/topology;
+  // 'ephemeral' one-shot subagent appears only while running and
+  // is discarded (record + conversation) at handoff.
+  kind: string;
   status: string;
   parentConversationId: string;
   conversationId: string;
@@ -425,6 +429,7 @@ export function useConversations({
               (item: {
                 id: string;
                 label: string;
+                kind?: string;
                 status: string;
                 parentConversationId: string;
                 conversationId: string;
@@ -432,6 +437,7 @@ export function useConversations({
               }) => ({
                 id: item.id,
                 label: item.label,
+                kind: item.kind ?? 'ephemeral',
                 status: item.status,
                 parentConversationId: item.parentConversationId,
                 conversationId: item.conversationId,

@@ -473,7 +473,20 @@ test('database symlinks/hard links and sidecar symlinks are rejected without tou
       const outside = path.join(f.temporary, 'outside-original');
       const original = Buffer.from('preserve-linked-target');
       await writeFile(outside, original);
-      if (kind === 'database-hardlink') await link(outside, f.databasePath);
+      if (kind === 'database-hardlink') {
+        try {
+          await link(outside, f.databasePath);
+        } catch (error) {
+          // Android app-data filesystem denies hard links outright
+          // (device 3.7.1: EACCES) — the fixture cannot be built
+          // there; the rejection path is covered where link works.
+          if (['EACCES', 'EPERM', 'EXDEV', 'ENOTSUP'].includes(error?.code)) {
+            t.skip(`hard link unsupported here (${error.code})`);
+            return;
+          }
+          throw error;
+        }
+      }
       else
         await symlink(
           outside,

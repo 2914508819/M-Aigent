@@ -32,7 +32,30 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
 
-const [jobDir, cwd, , ...rawArgv] = process.argv.slice(2);
+let [jobDir, cwd, , ...rawArgv] = process.argv.slice(2);
+// Double-bootstrap unwrap (3.7.2): on Android process.execPath is
+// the shim, so spawn(process.execPath, [bootstrap, jobDir, cwd,
+// '--', ...]) re-enters NodeExecMain, which wraps us in ANOTHER
+// bootstrap layer. Running the inner bootstrap as a script left
+// two finish()/beforeExit doors racing: the outer (shim) layer
+// exited first, so the caller's jobDir never got stdout.txt /
+// result.json (device 3.7.1: v363/v369, 10 failures, empty
+// output). Detect the explicit bootstrap invocation and adopt
+// its jobDir/cwd/argv directly — one layer, file-redirect
+// semantics as the caller asked. result.json is still written to
+// BOTH job dirs so the shim's silent-no-run guard sees its proof.
+const resultDirs = [jobDir];
+if (
+  rawArgv.length >= 4 &&
+  /(^|[/\\])node-exec-bootstrap\.mjs$/.test(rawArgv[0]) &&
+  rawArgv[3] === '--'
+) {
+  resultDirs.push(rawArgv[1]);
+  jobDir = rawArgv[1];
+  cwd = rawArgv[2];
+  rawArgv = rawArgv.slice(4);
+  delete process.env.MAIGENT_NODE_CLI;
+}
 if (cwd) process.chdir(cwd);
 // CLI child mode (3.6.5): spawned via libnodeshim as a plain
 // `node ...` child process. stdout/stderr stay the inherited
@@ -42,9 +65,18 @@ const cliMode = process.env.MAIGENT_NODE_CLI === '1';
 // Grandchildren spawning process.execPath must hit the shim again,
 // not app_process64.
 if (process.env.MAIGENT_NODE_SHIM) process.execPath = process.env.MAIGENT_NODE_SHIM;
-// Tolerate node flags tests pass before -e/script.
+// Tolerate node flags tests pass before -e/script, but remember
+// --input-type: --input-type=module -e must evaluate as ESM
+// (import/top-level await), not through the CJS vm wrapper
+// (device 3.7.1 tool-journal: "Cannot use import statement
+// outside a module").
+let inputType = null;
 const argv = [...rawArgv];
-while (argv.length && /^--(input-type|experimental-[\w-]+)(=.*)?$/.test(argv[0])) argv.shift();
+while (argv.length && /^--(input-type|experimental-[\w-]+)(=.*)?$/.test(argv[0])) {
+  const flag = argv.shift();
+  const match = flag.match(/^--input-type=(.+)$/);
+  if (match) inputType = match[1];
+}
 
 const outFd = cliMode ? null : fs.openSync(path.join(jobDir, 'stdout.txt'), 'w');
 const errFd = cliMode ? null : fs.openSync(path.join(jobDir, 'stderr.txt'), 'w');
@@ -82,15 +114,17 @@ function finish(code) {
   }
   if (!Number.isInteger(exitCode)) exitCode = 1;
   exitCode = ((exitCode % 256) + 256) % 256;
-  try {
-    const tmp = path.join(jobDir, 'result.json.tmp');
-    fs.writeFileSync(tmp, JSON.stringify({ exitCode }));
-    fs.renameSync(tmp, path.join(jobDir, 'result.json'));
-  } catch {
+  for (const dir of new Set(resultDirs)) {
     try {
-      fs.writeFileSync(path.join(jobDir, 'result.json'), JSON.stringify({ exitCode }));
+      const tmp = path.join(dir, 'result.json.tmp');
+      fs.writeFileSync(tmp, JSON.stringify({ exitCode }));
+      fs.renameSync(tmp, path.join(dir, 'result.json'));
     } catch {
-      /* host writes its own result if nativeStart ever returns */
+      try {
+        fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ exitCode }));
+      } catch {
+        /* host writes its own result if nativeStart ever returns */
+      }
     }
   }
   if (outFd !== null) try { fs.fsyncSync(outFd); } catch { /* best effort */ }
@@ -189,6 +223,31 @@ async function main() {
   if (argv[0] === '-e' || argv[0] === '--eval') {
     const code = argv[1] ?? '';
     process.argv = [process.argv[0], '[eval]', ...argv.slice(2)];
+    if (inputType === 'module') {
+      // Real ESM eval (3.7.2): materialize in cwd so relative
+      // imports resolve like `node --input-type=module -e` does;
+      // fall back to a data: URL when cwd is not writable
+      // (absolute/file: imports still work there).
+      const { pathToFileURL } = await import('node:url');
+      const name = '.maigent-eval-' + process.pid + '-' + Date.now() + '.mjs';
+      let file = null;
+      try {
+        file = path.join(cwd || process.cwd(), name);
+        fs.writeFileSync(file, code, { flag: 'wx' });
+      } catch {
+        file = null;
+      }
+      try {
+        await import(
+          file
+            ? pathToFileURL(file).href
+            : 'data:text/javascript;charset=utf-8,' + encodeURIComponent(code)
+        );
+      } finally {
+        if (file) try { fs.unlinkSync(file); } catch { /* best effort */ }
+      }
+      return;
+    }
     const require = createRequire(path.join(cwd || process.cwd(), '[eval].mjs'));
     // Await the eval body so async work finishes before the
     // controlled-mode finish() below cuts leftover handles.

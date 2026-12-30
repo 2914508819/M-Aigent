@@ -64,6 +64,7 @@ test('BUG-1 回归：只读子代理 file_list 落项目目录，不落宿主根
               arguments: JSON.stringify({
                 task: '只读列目录',
                 label: '只读娃',
+                kind: 'session',
                 permissionMode: 'read-only',
               }),
             },

@@ -725,7 +725,7 @@ export function App() {
     ]);
   }
   const childDisplayTitle = (conversation: Conversation) =>
-    conversation.title.replace(/^子代理：/, '');
+    conversation.title.replace(/^子(代理|会话)：/, '');
   function pinProject(project: Project) {
     void runMenuAction(async () => {
       const pinned = !project.pinned;
@@ -1232,7 +1232,7 @@ export function App() {
                           >
                             <span>
                               {link
-                                ? `子代理 · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
+                                ? `${link.kind === 'session' ? '子会话' : '子代理'} · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
                                 : conversation.title}
                             </span>
                             {conversation.pinned && <Pin size={10} aria-label="已置顶" />}
@@ -1286,7 +1286,7 @@ export function App() {
                     </span>
                     <span className="chat-topbar-project">{parentConversation.title}</span>
                     <span className="chat-topbar-conversation">
-                      / 子代理 · {childDisplayTitle(activeConversation)}
+                      / {activeSubagentLink.kind === 'session' ? '子会话' : '子代理'} · {childDisplayTitle(activeConversation)}
                       {activeSubagentLink.status === 'running' ? '（运行中）' : ''}
                     </span>
                   </button>
@@ -1717,7 +1717,7 @@ export function App() {
                           >
                             <span>
                               {link
-                                ? `子代理 · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
+                                ? `${link.kind === 'session' ? '子会话' : '子代理'} · ${childDisplayTitle(conversation)}${link.status === 'running' ? '（运行中）' : ''}`
                                 : conversation.title}
                             </span>
                             {conversation.pinned && <Pin size={10} aria-label="已置顶" />}

@@ -31,7 +31,12 @@ object NodeExecMain {
                 Os.setenv("TMPDIR", File(filesDir, "cache").apply { mkdirs() }.absolutePath, true)
             }
             Os.setenv("MAIGENT_NODE_CLI", "1", true)
-            val jobDir = File(filesDir, "node-exec-cli/${Os.getpid()}").apply { mkdirs() }
+            // Shim (3.7.0) hands us its job dir so it can verify
+            // result.json landed (silent app_process no-run guard);
+            // fall back to our own pid dir when launched directly.
+            val shimJobDir = System.getenv("MAIGENT_NODE_JOBDIR").orEmpty()
+            val jobDir = if (shimJobDir.isNotEmpty()) File(shimJobDir).apply { mkdirs() }
+                else File(filesDir, "node-exec-cli/${Os.getpid()}").apply { mkdirs() }
             val bootstrap = File(jobDir, "bootstrap.mjs")
             bootstrap.writeText(NodeExecBootstrap.SOURCE)
             val cwd = System.getProperty("user.dir") ?: filesDir

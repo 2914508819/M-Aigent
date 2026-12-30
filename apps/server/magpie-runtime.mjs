@@ -8,6 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import { AppError, parseRetryAfterSec } from './errors.mjs';
 import { CLIENT_USER_AGENT } from '../core/version.mjs';
+import { androidNodeEnv } from '../core/android-node-env.mjs';
 import { HEADER_PRESETS_JS } from './header-presets.mjs';
 import { prepareMagpieBunEnv } from './magpie-bun.mjs';
 
@@ -926,12 +927,10 @@ export class EmbeddedMagpieRuntime {
         env: shebangNode
           ? {
               ...env,
-              // Node shim re-exec needs host paths (3.6.5).
-              ...Object.fromEntries(
-                ['MAIGENT_NODE_SHIM', 'MAIGENT_APK_PATH', 'MAIGENT_FILES_DIR', 'MAIGENT_NODE_DIR']
-                  .filter((name) => process.env[name])
-                  .map((name) => [name, process.env[name]]),
-              ),
+              // Node shim re-exec needs host paths + Android runtime
+              // env (3.6.5/3.7.0); slim env alone makes app_process
+              // exit 0 silently without running the script.
+              ...androidNodeEnv(),
             }
           : env,
         stdio: ['ignore', 'pipe', 'pipe'],

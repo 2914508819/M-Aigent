@@ -107,5 +107,5 @@ test('3.6.8 版本钉', async () => {
   const pkg = JSON.parse(
     await readFile(new URL('../package.json', import.meta.url), 'utf8'),
   );
-  assert.equal(pkg.version, '3.6.9');
+  assert.equal(pkg.version, '3.7.0');
 });

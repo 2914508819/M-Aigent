@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createApp } from '../apps/server/app.mjs';
 import { AttachmentStore, resolveProjectMedia } from '../apps/server/attachments.mjs';
 import { workspaceToolDefinitions } from '../apps/core/workspace-tools.mjs';
@@ -19,7 +19,7 @@ const waitFor = async (check, timeoutMs = 6000) => {
 };
 
 async function fixture(t, modelGateway) {
-  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-append-'));
+  const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'm-aigent-append-')));
   const rootDirectory = path.join(temporary, 'root');
   const dataDirectory = path.join(temporary, 'data');
   await mkdir(rootDirectory);
@@ -237,7 +237,7 @@ test('对话追加：纯文本生成中追加，模型本轮看到，不丢不�
 });
 
 test('文件预览类型：代码/HTML 按纯文本，穿越与可执行类型拒绝', async (t) => {
-  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-preview-'));
+  const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'm-aigent-preview-')));
   t.after(() => rm(temporary, { recursive: true, force: true }));
   await writeFile(path.join(temporary, 'report.md'), '# 报告');
   await writeFile(path.join(temporary, 'main.py'), 'print(1)');

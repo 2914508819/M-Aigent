@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { realpath, mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { InMemoryTransport } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
@@ -55,7 +55,7 @@ function testBridge({ execute, capabilities, id = 'other-system' } = {}) {
 }
 
 async function fixture(t, options = {}) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-capabilities-'));
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'm-aigent-capabilities-')));
   const rootDirectory = path.join(directory, 'root');
   const dataDirectory = path.join(directory, 'data');
   await Promise.all([mkdir(rootDirectory), mkdir(dataDirectory)]);

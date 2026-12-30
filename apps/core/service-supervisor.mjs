@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } 
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { androidNodeEnv } from './android-node-env.mjs';
 
 // Service supervisor: the own bridge's "pull the service back up" muscle.
 //
@@ -167,6 +168,7 @@ export async function startService(config, deps = {}) {
     detached: true,
     windowsHide: true,
     env: {
+      ...androidNodeEnv(),
       ...config.env,
       MAIGENT_HOST: config.host,
       MAIGENT_PORT: String(config.port),
@@ -368,6 +370,7 @@ export function startGuardian(config, deps = {}) {
     detached: true,
     windowsHide: true,
     env: {
+      ...androidNodeEnv(),
       ...config.env,
       MAIGENT_HOST: config.host,
       MAIGENT_PORT: String(config.port),

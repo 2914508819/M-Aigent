@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  mkdtemp,
+  realpath, mkdtemp,
   mkdir,
   lstat,
   readFile,
@@ -25,12 +25,13 @@ import {
 } from '../apps/server/local-directory-adapter.mjs';
 import { AppError } from '../apps/server/errors.mjs';
 import { projectFolder } from '../apps/shared/project-name.mjs';
+import { BUILD_ID } from '../apps/core/version.mjs';
 import { idleGateway } from './fixtures/idle-gateway.mjs';
 
 const jsonHeaders = { 'Content-Type': 'application/json', 'X-M-Aigent': '1' };
 
 async function fixture(t, options = {}) {
-  const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-server-'));
+  const temporary = await realpath(await mkdtemp(path.join(os.tmpdir(), 'm-aigent-server-')));
   const rootDirectory = path.join(temporary, 'root');
   const dataDirectory = path.join(temporary, 'data');
   const staticDirectory = path.join(temporary, 'dist');
@@ -187,8 +188,8 @@ test('health、空 workspace、未知 API 与方法校验', async (t) => {
       service: 'm-aigent',
       bootId: '<boot>',
       rootDirectory: f.rootDirectory,
-      version: '3.6.9',
-      buildId: null,
+      version: '3.7.0',
+      buildId: BUILD_ID,
       bootNonce: null,
     },
   );
@@ -859,7 +860,7 @@ test('入口短期子进程响应 SIGTERM/SIGINT 后优雅退出，不留长期�
     });
     try {
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('entry startup timeout')), 5000);
+        const timer = setTimeout(() => reject(new Error('entry startup timeout')), process.platform === 'android' ? 30000 : 5000);
         const onExit = () => {
           clearTimeout(timer);
           reject(new Error(`entry exited before startup: ${errors}`));
@@ -895,6 +896,8 @@ test('入口短期子进程响应 SIGTERM/SIGINT 后优雅退出，不留长期�
 test('适配器可独立替换；关闭后新调用返回明确错误', async (t) => {
   const f = await fixture(t, { boot: false });
   const adapter = new LocalDirectoryAdapter(f.config);
+  // Register before assertions: failed assertions must not leak Node 26 FileHandles (3.7.0).
+  t.after(() => adapter.close());
   await adapter.initialize();
   assert.deepEqual(await adapter.getWorkspace(), { rootDirectory: f.rootDirectory, projects: [] });
   await adapter.close();

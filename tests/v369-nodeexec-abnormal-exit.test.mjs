@@ -1,4 +1,4 @@
-// 3.6.9: abnormal-exit handling. Device 3.6.8: continuous 10x
+// 3.7.0: abnormal-exit handling. Device 3.6.8: continuous 10x
 // node-exec passed, but the full-suite driver's init exception was
 // misreported — script-mode uncaughtException/unhandledRejection
 // drained the loop before the unref'd 100ms crash timer fired and
@@ -116,11 +116,11 @@ test('bridge locks gate on unreaped or codeless result, surfaces spawnError', ()
   assert.match(bridge, /completed && resultSupervisorPid > 0/);
 });
 
-test('version single source 3.6.9 / 369', () => {
-  assert.equal(pkg.version, '3.6.9');
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 369/);
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.6\.9"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="369"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionName="3\.6\.9"/);
-  assert.match(read('android/app/src/main/java/com/maigent/host/Components.kt'), /APP_VERSION = "3\.6\.9"/);
+test('version single source 3.7.0 / 370', () => {
+  assert.equal(pkg.version, '3.7.0');
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 370/);
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.0"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="370"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionName="3\.7\.0"/);
+  assert.match(read('android/app/src/main/java/com/maigent/host/Components.kt'), /APP_VERSION = "3\.7\.0"/);
 });

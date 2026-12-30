@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { AppError } from '../server/errors.mjs';
 import { APP_VERSION } from './version.mjs';
+import { androidNodeEnv } from './android-node-env.mjs';
 
 const invalid = (message) => new AppError(400, 'MCP_INVALID_CONFIG', message);
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -64,16 +65,12 @@ function transportFactory(config) {
       cwd: config.cwd,
       env: {
         ...stringMap(config.env, 'env'),
-        // Android node shim paths only (3.6.5): an MCP stdio server
-        // spawned as `node ...` via libnodeshim needs host paths to
-        // re-exec; no other parent env leaks.
-        ...(process.platform === 'android'
-          ? Object.fromEntries(
-              ['MAIGENT_NODE_SHIM', 'MAIGENT_APK_PATH', 'MAIGENT_FILES_DIR', 'MAIGENT_NODE_DIR']
-                .filter((name) => process.env[name])
-                .map((name) => [name, process.env[name]]),
-            )
-          : {}),
+        // Android node shim paths + runtime env only (3.6.5/3.7.0):
+        // an MCP stdio server spawned as `node ...` via libnodeshim
+        // re-execs app_process, which silently exits 0 without the
+        // Android runtime env (BOOTCLASSPATH etc.); no other parent
+        // env leaks. See android-node-env.mjs.
+        ...androidNodeEnv(),
       },
       // The official transport adds only its small default environment allowlist.
       // Never spread process.env, and never inherit a remote server's stderr into logs.

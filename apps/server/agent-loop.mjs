@@ -581,12 +581,12 @@ export async function runAgentLoop({
         [400, 403, 404, 422, 502].includes(upstreamStatus)
       ) {
         mediaFallback = true;
-        fallbackReason = `图片被上游拒绝（${upstreamReason(error, upstreamStatus)}），已移除图片带工具重试`;
+        fallbackReason = `图片被上游拒绝（模型可能不支持图片，${upstreamReason(error, upstreamStatus)}），已移除图片带工具重试`;
         for (const message of messages) {
           if (message.images?.length) {
             delete message.images;
             message.content =
-              `${message.content ?? ''}\n[图片已被上游拒绝（模型可能不支持视觉），已移除；` +
+              `${message.content ?? ''}\n[图片已被上游拒绝（模型可能不支持图片），已移除；` +
               '请改用节点树/文本信息判断，不要声称看到了图]';
           }
         }

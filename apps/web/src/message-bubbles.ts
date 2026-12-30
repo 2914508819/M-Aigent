@@ -174,5 +174,20 @@ function splitBubblePartsUncached(text: string): BubblePart[] {
     buffer.push(line);
   }
   flush();
-  return parts.length ? parts : [{ type: 'text', text: text.trim() }];
+  if (!parts.length) return [{ type: 'text', text: text.trim() }];
+  // No file card to split out: hand the whole bubble to Markdown
+  // untouched. Splitting at code fences anyway broke constructs
+  // that span the fence (footnote reference before a code block,
+  // its definition after it rendered as literal [^1] on both sides).
+  if (!parts.some((part) => part.type === 'file'))
+    return [{ type: 'text', text: text.trim() }];
+  // With file cards present, still merge neighbouring text pieces
+  // (fence chunks) so Markdown sees them as one document per side.
+  const merged: BubblePart[] = [];
+  for (const part of parts) {
+    const last = merged[merged.length - 1];
+    if (part.type === 'text' && last?.type === 'text') last.text += `\n\n${part.text}`;
+    else merged.push({ ...part });
+  }
+  return merged;
 }

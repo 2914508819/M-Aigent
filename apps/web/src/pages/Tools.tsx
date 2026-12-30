@@ -33,13 +33,15 @@ import {
   type ToolLogEntry,
 } from '../tools-runtime';
 import { toolDisplayName } from '../tool-names';
+import { ConnectorSettings } from './ConnectorSettings';
 
-type ToolTab = 'builtin' | 'bridge' | 'mcp' | 'skill' | 'logs';
+type ToolTab = 'builtin' | 'bridge' | 'mcp' | 'skill' | 'connectors' | 'logs';
 const tabs = [
   { id: 'builtin' as const, label: '内置', icon: Layers3 },
   { id: 'bridge' as const, label: '自有桥', icon: Smartphone },
   { id: 'mcp' as const, label: 'MCP', icon: Plug },
   { id: 'skill' as const, label: '技能', icon: Brain },
+  { id: 'connectors' as const, label: '连接器', icon: Plug },
   { id: 'logs' as const, label: '调用日志', icon: History },
 ];
 const tabNames: Record<ToolTab, string> = {
@@ -47,6 +49,7 @@ const tabNames: Record<ToolTab, string> = {
   bridge: '自有桥工具',
   mcp: 'MCP 工具',
   skill: '技能',
+  connectors: '连接器',
   logs: '调用日志',
 };
 
@@ -140,6 +143,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
     bridge: capabilities ? tools.filter((tool) => tool.kind === 'bridge').length : undefined,
     mcp: capabilities ? tools.filter((tool) => tool.kind === 'mcp').length : undefined,
     skill: capabilities ? skills.length : undefined,
+    connectors: undefined,
     logs: logs ? logs.length : undefined,
   };
 
@@ -226,7 +230,9 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
           <Badge tone={RISK_TONE[tool.risk]}>{RISK_LABEL[tool.risk]}</Badge>
         </div>
         <h3 title={tool.name}>{toolDisplayName(tool.name)}</h3>
-        <p className="tool-id monospace">{tool.name}</p>
+        {toolDisplayName(tool.name) !== tool.name && (
+          <p className="tool-id monospace">{tool.name}</p>
+        )}
         {hints && <p>{tool.description || '后端未提供说明。'}</p>}
         <div className="tool-detail">
           <ShieldCheck size={12} />
@@ -296,7 +302,7 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
         )}
       </div>
       <div className="tab-panel" role="tabpanel" aria-label={tabNames[tab]}>
-        {error && tab !== 'logs' ? (
+        {error && tab !== 'logs' && tab !== 'connectors' ? (
           <div className="empty-list tools-error" role="alert">
             <TriangleAlert size={28} />
             <h3>工具目录读取失败</h3>
@@ -309,6 +315,8 @@ export function ToolsPage({ hints, notify }: { hints: boolean; notify: (text: st
               重试
             </button>
           </div>
+        ) : tab === 'connectors' ? (
+          <ConnectorSettings notify={notify} />
         ) : tab === 'logs' ? (
           <>
             <div className="list-toolbar">

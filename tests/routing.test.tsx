@@ -48,12 +48,19 @@ const media = () => ({
     return true;
   },
 });
-Object.defineProperty(dom.window, 'matchMedia', { value: media });
-Object.defineProperty(globalThis, 'matchMedia', { value: media });
+Object.defineProperty(dom.window, 'matchMedia', { value: media, configurable: true, writable: true });
+Object.defineProperty(globalThis, 'matchMedia', { value: media, configurable: true, writable: true });
 dom.window.HTMLElement.prototype.scrollIntoView = () => {};
 
-const { render, screen, cleanup, act } = await import('@testing-library/react');
+const { render, cleanup, act, getQueriesForElement } = await import('@testing-library/react');
 const userEvent = (await import('@testing-library/user-event')).default;
+// isolation:'none' runs both .tsx suites in one process; the
+// library's `screen` binds to the document present at first
+// import, so query the current document.body dynamically.
+const screen: any = new Proxy(
+  {},
+  { get: (_target, prop) => (getQueriesForElement(document.body) as any)[prop] },
+);
 const { RoutingPage } = await import('../apps/web/src/pages/Routing');
 
 afterEach(() => cleanup());

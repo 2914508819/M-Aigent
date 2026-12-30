@@ -71,4 +71,15 @@ test('文件卡单独发：文件/媒体链接拆出气泡，文字顺序保留'
   ]);
   assert.deepEqual(splitBubbleParts('纯文本一条'), [{ type: 'text', text: '纯文本一条' }]);
   assert.deepEqual(splitBubbleParts(''), []);
+  // No file card: the bubble stays one Markdown document even across
+  // code fences, so a footnote reference and its definition on
+  // opposite sides of a code block still resolve.
+  const footnote = '脚注[^1]在前。\n\n```js\ncode();\n```\n\n[^1]: 脚注定义在后';
+  assert.deepEqual(splitBubbleParts(footnote), [{ type: 'text', text: footnote }]);
+  // With a file card, text pieces on the same side merge back into
+  // one Markdown document instead of one bubble per fence chunk.
+  assert.deepEqual(splitBubbleParts(`${footnote}\n\n[报告.md](报告.md)`), [
+    { type: 'text', text: footnote },
+    { type: 'file', text: '[报告.md](报告.md)' },
+  ]);
 });

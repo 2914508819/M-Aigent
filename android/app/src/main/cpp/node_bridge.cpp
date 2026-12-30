@@ -53,7 +53,13 @@ void promoteLibnodeGlobal() {
 // napi-rs stub spam ("Node-API symbol ... has not been loaded"),
 // count it, and emit one summary line when the stream closes.
 std::thread g_logThread;
+bool g_logRedirected = false;
 void redirectLogFiltered(const char* path) {
+    // Assigning to a joinable std::thread calls std::terminate;
+    // a second redirect (repeat nativeStart in one process) must
+    // be a no-op, not a native crash.
+    if (g_logRedirected) return;
+    g_logRedirected = true;
     int logFd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (logFd < 0) return;
     int pipeFds[2];
@@ -106,6 +112,10 @@ void redirectLogFiltered(const char* path) {
 extern "C" JNIEXPORT jint JNICALL
 Java_com_maigent_host_NodeRuntime_nativeStart(JNIEnv* env, jobject /*thiz*/,
                                               jobjectArray args, jstring logPath) {
+    if (args == nullptr) {
+        fprintf(stderr, "[bridge] nativeStart 参数为空，拒绝启动\n");
+        return 1;
+    }
     if (logPath != nullptr) {
         const char* path = env->GetStringUTFChars(logPath, nullptr);
         if (path != nullptr) {
@@ -127,6 +137,9 @@ Java_com_maigent_host_NodeRuntime_nativeStart(JNIEnv* env, jobject /*thiz*/,
         storage.emplace_back(chars ? chars : "");
         if (chars) env->ReleaseStringUTFChars(item, chars);
         if (item) env->DeleteLocalRef(item);
+        // A pending JNI exception (OOM etc.) must not leak into
+        // node::Start or back to the caller as a phantom throw.
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
     std::vector<char*> argv;
     argv.reserve(storage.size() + 1);
@@ -135,10 +148,14 @@ Java_com_maigent_host_NodeRuntime_nativeStart(JNIEnv* env, jobject /*thiz*/,
     int code = node::Start(static_cast<int>(storage.size()), argv.data());
     fflush(stdout);
     fflush(stderr);
-    // Close our ends so the filter thread drains, prints its
-    // suppression summary, and finishes before the caller exits.
-    close(STDOUT_FILENO);
-    close(STDERR_FILENO);
-    if (g_logThread.joinable()) g_logThread.join();
+    if (g_logThread.joinable()) {
+        // Close our ends so the filter thread drains, prints its
+        // suppression summary, and finishes before the caller exits.
+        // Only when a redirect actually happened: without one these
+        // fds are the host process's own stdout/stderr.
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+        g_logThread.join();
+    }
     return code;
 }

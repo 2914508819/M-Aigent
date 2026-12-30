@@ -50,13 +50,20 @@ const media = (query: string) => ({
     return true;
   },
 });
-Object.defineProperty(dom.window, 'matchMedia', { value: media });
-Object.defineProperty(globalThis, 'matchMedia', { value: media });
+Object.defineProperty(dom.window, 'matchMedia', { value: media, configurable: true, writable: true });
+Object.defineProperty(globalThis, 'matchMedia', { value: media, configurable: true, writable: true });
 dom.window.HTMLElement.prototype.scrollIntoView = () => {};
 
-const { render, screen, within, cleanup, waitFor, act, fireEvent } =
+const { render, within, cleanup, waitFor, act, fireEvent, getQueriesForElement } =
   await import('@testing-library/react');
 const userEvent = (await import('@testing-library/user-event')).default;
+// isolation:'none' runs both .tsx suites in one process; the
+// library's `screen` binds to the document present at first
+// import, so query the current document.body dynamically.
+const screen: any = new Proxy(
+  {},
+  { get: (_target, prop) => (getQueriesForElement(document.body) as any)[prop] },
+);
 const { App } = await import('../apps/web/src/App');
 const { disconnectedGateway } = await import('../apps/web/src/gateway-runtime');
 const KEY = 'm-aigent.ui-preview.v1';
@@ -287,7 +294,7 @@ globalThis.fetch = async (input, options) => {
         toolFixture('builtin', 'file_read', 'file_read', 'read', '读取项目内文件'),
         toolFixture('builtin', 'file_write', 'file_write', 'write', '写入项目内文件'),
         toolFixture('builtin', 'shell_exec', 'shell_exec', 'execute', '在本机执行命令'),
-        toolFixture('skill', 'skill.load', 'skill.load', 'read', '加载技能说明'),
+        toolFixture('skill', 'skill', 'skill', 'read', '加载技能说明'),
         {
           ...toolFixture('bridge', 'host_screenshot', 'host_screenshot', 'read', '截取当前屏幕'),
           enabled: false,
@@ -1260,9 +1267,21 @@ globalThis.fetch = async (input, options) => {
       const encoder = new TextEncoder();
       const bodyStream = new ReadableStream({
         start(controller) {
+          // Real server: 'saved' carries only the user message; the
+          // assistant reply is persisted and sent in 'done'. Sending
+          // the finished assistant message in 'saved' too rendered
+          // history segments next to the live stream (duplicate text).
+          const savedConversation = replayed
+            ? conversation
+            : {
+                ...conversation,
+                messages: conversation.messages.filter(
+                  (message: any) => message.id !== `assistant-${body.id}`,
+                ),
+              };
           controller.enqueue(
             encoder.encode(
-              `event: saved\ndata: ${JSON.stringify({ conversation, replayed })}\n\n` +
+              `event: saved\ndata: ${JSON.stringify({ conversation: savedConversation, replayed })}\n\n` +
                 scripted.frames.join(''),
             ),
           );
@@ -1643,7 +1662,9 @@ test('功能页以页签工具栏或设置分区开场，保留真实状态与�
       assert.equal(within(page).queryByText(/配置示例|演示已启用|未接入/), null);
       assert.equal(within(page).queryByRole('button', { name: /添加/ }), null);
     } else {
-      // 状态页真实数据：任务页签来自后端，不再有演示数据徽章。
+      // 状态页真实数据：默认落在状态页签，定时任务在任务页签（后端
+      // 数据，不再有演示数据徽章）。
+      await user.click(within(page).getByRole('tab', { name: /^任务/ }));
       assert.ok(await within(page).findByRole('heading', { name: /还没有定时任务|正在生成回复/ }));
       assert.equal(within(page).queryByText('演示数据', { exact: true }), null);
     }
@@ -2580,7 +2601,7 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await navigate(user, '工具');
   assert.equal(
     within(screen.getByRole('tablist', { name: '工具分类' })).getAllByRole('tab').length,
-    5,
+    6, // 内置/自有桥/MCP/技能/连接器/调用日志 (3.6.1)
   );
   // Builtin list from /api/capabilities with risk badges, no demo tools.
   assert.ok(await screen.findByText('file_read', { exact: true }));
@@ -2636,8 +2657,11 @@ test('工具页绑定真实后端：分类列表、risk 徽标、启停持久化
   await user.click(screen.getByRole('tab', { name: /^技能/ }));
   assert.ok(screen.getByText('workspace-inspection', { exact: true }));
   assert.ok(screen.getByText('检查工作区结构', { exact: true }));
-  assert.ok(screen.getByText('skill.load', { exact: true }));
-  assert.ok(screen.getByRole('switch', { name: '停用工具 skill.load', exact: true }));
+  // Catalog name is 'skill' (definition.name); UI shows the Chinese
+  // display name with the English ID as the secondary label.
+  assert.ok(screen.getByText('加载技能', { exact: true }));
+  assert.ok(screen.getByText('skill', { exact: true }));
+  assert.ok(screen.getByRole('switch', { name: '停用工具 skill', exact: true }));
 });
 
 test('工具页 MCP 已连接时显示连接与工具，目录加载失败可重试，调用日志可刷新', async () => {
@@ -2771,9 +2795,17 @@ test('流式工具步骤折叠、审批卡批准、done 工具用时与步数统
   assert.ok(card.closest('.approval-notifications'), '审批应以通知形式弹出');
   assert.match(card.textContent ?? '', /path=out\.txt/);
   assert.match(card.textContent ?? '', /秒后自动拒绝/);
+  // Live steps fold by default even while running (3.2.3); expand to
+  // see the step detail, then fold back.
+  const liveToggle = screen.getByRole('button', { name: '工具调用 2 步', exact: true });
+  assert.equal(liveToggle.getAttribute('aria-expanded'), 'false');
+  await user.click(liveToggle);
+  assert.equal(liveToggle.getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByText('path=README.md', { exact: true }));
   assert.ok(screen.getByText('读取完成', { exact: true }));
   assert.ok(screen.getByText('等待审批', { exact: true }));
+  await user.click(liveToggle);
+  assert.equal(liveToggle.getAttribute('aria-expanded'), 'false');
   const approve = within(card).getByRole('button', { name: '允许执行 file_write', exact: true });
   await user.click(approve);
   await waitFor(() =>
@@ -4840,7 +4872,7 @@ test('重写原地覆盖：旧回复立即消失显示正在思考，<2/2> 可�
   // and no second streaming article stacked below.
   await waitFor(() => assert.equal(screen.getAllByText('2/2', { exact: true }).length, 2));
   assert.equal(screen.queryByText('第一版笑话', { exact: true }), null);
-  assert.ok(screen.getByText(/正在思考/));
+  assert.ok(screen.getByText('正在思考', { exact: true, selector: '.streaming-status' }));
   assert.equal(document.querySelectorAll('.message-streaming').length, 0);
   // Peek at the old version mid-generation, then back to the new one.
   await user.click(screen.getAllByRole('button', { name: '上一个版本', exact: true })[0]);
@@ -4876,7 +4908,7 @@ test('编辑原地覆盖：发送即覆盖旧回复显示正在思考，双 <2/2
   // turns hidden, banner gone, both switchers already at <2/2>.
   assert.ok(await screen.findByText('第二问改', { exact: true }));
   assert.equal(screen.queryByText('回复二', { exact: true }), null, '旧回复立即被覆盖');
-  assert.ok(screen.getByText(/正在思考/));
+  assert.ok(screen.getByText('正在思考', { exact: true, selector: '.streaming-status' }));
   assert.equal(screen.queryByText('第三问', { exact: true }), null, '后续对话不再露出');
   assert.equal(screen.queryByText(/正在编辑这条消息/), null);
   assert.equal(document.querySelectorAll('.message-streaming').length, 0, '没有另起一条');

@@ -1,4 +1,4 @@
-// Independent Node exec bootstrap (3.4.5). The host runs this with
+// Independent Node exec bootstrap (3.6.2). The host runs this with
 // the embedded Node 26 in its own :nodeexec process:
 //   node node-exec-bootstrap.mjs <jobDir> <cwd> -- <user argv...>
 // libnodebridge.so is a downloaded component, so stdout/stderr
@@ -34,22 +34,37 @@ async function main() {
     return;
   }
   if (argv[0] === '--test') {
+    // isolation:'none' (3.6.2): the Android app_process host
+    // cannot fork per-file test subprocesses; run in-process,
+    // serialized, with honest pass/fail/skip counts and exit code.
     const { run } = await import('node:test');
     const files = argv.slice(1).filter((a) => !a.startsWith('-'));
-    const stream = run(files.length ? { files } : {});
-    let failed = 0;
+    const stream = run({
+      ...(files.length ? { files } : {}),
+      isolation: 'none',
+      concurrency: 1,
+    });
+    const counts = { pass: 0, fail: 0, skip: 0, todo: 0 };
     for await (const event of stream) {
-      if (event.type === 'test:pass')
-        process.stdout.write(`✔ ${event.data.name}\n`);
-      else if (event.type === 'test:fail') {
-        failed += 1;
-        process.stdout.write(`✖ ${event.data.name}\n`);
-        const err = event.data.details?.error;
+      const data = event.data ?? {};
+      if (event.type === 'test:pass') {
+        if (data.skip) counts.skip += 1;
+        else if (data.todo) counts.todo += 1;
+        else counts.pass += 1;
+        process.stdout.write(`✔ ${data.name}\n`);
+      } else if (event.type === 'test:fail') {
+        counts.fail += 1;
+        process.stdout.write(`✖ ${data.name}\n`);
+        const err = data.details?.error;
         if (err) process.stderr.write(`${err.stack ?? err}\n`);
       } else if (event.type === 'test:diagnostic')
-        process.stdout.write(`${event.data.message}\n`);
+        process.stdout.write(`${data.message}\n`);
     }
-    if (failed) process.exitCode = 1;
+    process.stdout.write(
+      `[node-exec --test] pass=${counts.pass} fail=${counts.fail} ` +
+        `skip=${counts.skip} todo=${counts.todo} isolation=none\n`,
+    );
+    if (counts.fail) process.exitCode = 1;
     return;
   }
   if (argv[0] === '-e' || argv[0] === '--eval') {

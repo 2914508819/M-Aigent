@@ -563,8 +563,6 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
   const [bridgeToken, setBridgeToken] = useState('');
   const [bridgeTokenFile, setBridgeTokenFile] = useState('');
   const [bridgeMessage, setBridgeMessage] = useState('');
-  const [connectorConfig, setConnectorConfig] = useState<Record<string, string>>({});
-  const [connectorSecret, setConnectorSecret] = useState<Record<string, string>>({});
   useEffect(() => {
     if (settings) setBridgeUrl(settings.ownBridge.baseUrl);
   }, [settings?.ownBridge.baseUrl]);
@@ -919,125 +917,12 @@ function ToolApprovalSection({ notify }: { notify: (text: string) => void }) {
                 </button>
               )}
             </div>
-            {settings.connectors.map((connector) => (
-              <div key={connector.id}>
-                <div className="setting-row">
-                  <div className="setting-description">
-                    <h3>连接器 · {connector.name}</h3>
-                    <p>
-                      {connector.description}
-                      {connector.configured
-                        ? ' 当前已连接（凭据已保存，不回显）。'
-                        : ' 当前未连接。'}
-                      开关默认关，关时其工具一律拒绝，AI 不能自己打开；活动岛上强制可见。
-                    </p>
-                  </div>
-                  <Switch
-                    checked={connector.enabled}
-                    disabled={saving}
-                    label={`${connector.name} 连接器开关`}
-                    onChange={() =>
-                      void save(
-                        { connectors: { [connector.id]: { enabled: !connector.enabled } } },
-                        `${connector.name} 连接器开关`,
-                      )
-                    }
-                  />
-                </div>
-                <div className="setting-row bridge-fields-row">
-                  {connector.configFields.map((field) => (
-                    <label className="setting-description" key={field.key}>
-                      <h3>{field.label}</h3>
-                      <input
-                        className="text-input"
-                        aria-label={`${connector.name} ${field.label}`}
-                        placeholder={field.default}
-                        value={
-                          connectorConfig[`${connector.id}:${field.key}`] ??
-                          connector.config[field.key] ??
-                          ''
-                        }
-                        onChange={(event) =>
-                          setConnectorConfig({
-                            ...connectorConfig,
-                            [`${connector.id}:${field.key}`]: event.target.value,
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-                  {connector.credentialFields.map((field) => (
-                    <label className="setting-description" key={field.key}>
-                      <h3>{field.label}</h3>
-                      <input
-                        className="text-input"
-                        aria-label={`${connector.name} ${field.label}`}
-                        type="password"
-                        autoComplete="off"
-                        placeholder={field.configured ? '已保存，留空不改' : field.label}
-                        value={connectorSecret[`${connector.id}:${field.key}`] ?? ''}
-                        onChange={(event) =>
-                          setConnectorSecret({
-                            ...connectorSecret,
-                            [`${connector.id}:${field.key}`]: event.target.value,
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-                </div>
-                <div className="setting-row bridge-actions-row">
-                  <div className="setting-description" />
-                  <button
-                    type="button"
-                    className="button button-secondary button-small"
-                    disabled={saving}
-                    onClick={() => {
-                      const config: Record<string, string> = {};
-                      for (const field of connector.configFields)
-                        config[field.key] =
-                          connectorConfig[`${connector.id}:${field.key}`] ??
-                          connector.config[field.key] ??
-                          '';
-                      const credentials: Record<string, string> = {};
-                      for (const field of connector.credentialFields) {
-                        const value = connectorSecret[`${connector.id}:${field.key}`];
-                        if (value) credentials[field.key] = value;
-                      }
-                      void save(
-                        { connectors: { [connector.id]: { config, credentials } } },
-                        `${connector.name} 连接器配置`,
-                      ).then(() => setConnectorSecret({}));
-                    }}
-                  >
-                    保存{connector.name}连接器
-                  </button>
-                  {connector.configured && (
-                    <button
-                      type="button"
-                      className="button button-secondary button-small"
-                      disabled={saving}
-                      onClick={() =>
-                        void save(
-                          {
-                            connectors: {
-                              [connector.id]: {
-                                credentials: Object.fromEntries(
-                                  connector.credentialFields.map((field) => [field.key, null]),
-                                ),
-                              },
-                            },
-                          },
-                          `${connector.name} 凭据清除`,
-                        )
-                      }
-                    >
-                      清除凭据
-                    </button>
-                  )}
-                </div>
+            <div className="setting-row">
+              <div className="setting-description">
+                <h3>连接器</h3>
+                <p>连接器开关与凭据已迁到「工具 → 连接器」，在这里不再重复设置。</p>
               </div>
-            ))}
+            </div>
             {error && (
               <div className="platform-note" role="alert">
                 <span>{error}</span>

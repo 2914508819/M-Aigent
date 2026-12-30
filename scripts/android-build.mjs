@@ -10,7 +10,10 @@
 //      already present (a prebuilt bundle from the user's server),
 //      skip everything and exit 0.
 //   2. Otherwise resolve the dependency closure from package-lock.json
-//      (production deps + esbuild-wasm), download the
+//      (production deps + esbuild-wasm + the test-only deps the
+//      formal test entry needs on-device: jsdom/@testing-library,
+//      so scripts/run-tests.mjs can run the full suite incl. TSX
+//      via esbuild-wasm before a GitHub push), download the
 //      locked tarballs from their resolved registry URLs, verify
 //      sha512 integrity, and extract them into node_modules.
 //   3. Bundle the frontend with esbuild-wasm in-process (pure
@@ -36,7 +39,8 @@ const log = (msg) => console.log(`[build] ${msg}`);
 const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const distIndex = path.join(root, 'apps/web/dist/index.html');
 const serverDeps = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'];
-const depsPresent = serverDeps.every((name) =>
+const testDeps = ['esbuild-wasm', 'jsdom', '@testing-library/react', '@testing-library/user-event'];
+const depsPresent = [...serverDeps, ...testDeps].every((name) =>
   fs.existsSync(path.join(root, 'node_modules', name, 'package.json')));
 
 // Dist version stamp (3.5.4): a version bump without a dist rebuild
@@ -81,7 +85,7 @@ function resolveLockPath(name, from) {
 const wanted = new Map(); // lockPath -> entry
 const queue = [];
 for (const name of [...Object.keys(pkg.dependencies || {}),
-  'esbuild-wasm']) {
+  ...testDeps]) {
   const p = resolveLockPath(name, '');
   if (p) queue.push(p);
   else log(`警告：lock 里找不到 ${name}`);

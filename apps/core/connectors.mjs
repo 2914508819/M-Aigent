@@ -230,7 +230,7 @@ export class ConnectorStore {
       throw failure(
         403,
         'CONNECTOR_DISABLED',
-        `${declaration.name} 连接器开关是关的，已拒绝。AI 不能自己打开；请用户在设置页「连接器」里打开。不要重试绕过。`,
+        `${declaration.name} 连接器开关是关的，已拒绝。AI 不能自己打开；请用户在「工具 → 连接器」里打开。不要重试绕过。`,
         { knownFailure: true },
       );
     const missing = declaration.credentialFields.filter((field) => !entry.credentials[field.key]);
@@ -238,7 +238,7 @@ export class ConnectorStore {
       throw failure(
         409,
         'CONNECTOR_NOT_CONFIGURED',
-        `${declaration.name} 连接器未连接：缺 ${missing.map((field) => field.label).join('、')}。请用户在设置页「连接器」里填写。`,
+        `${declaration.name} 连接器未配置凭据：缺 ${missing.map((field) => field.label).join('、')}。请用户在「工具 → 连接器」里填写。`,
         { knownFailure: true },
       );
     return { config: { ...entry.config }, credentials: { ...entry.credentials } };
@@ -272,11 +272,40 @@ export function scanForSecrets(files, ownSecrets = []) {
   return hits;
 }
 
-function defaultRunTests(cwd) {
+// Test gate (3.6.2): spawn the formal platform-aware entry with
+// the current Node binary — Android has no npm, and `npm test`
+// on desktop delegates to the same script. No bypass switch:
+// spawn failure, timeout and non-zero exit all block the push.
+export function defaultRunTests(cwd, { timeoutMs = 600_000 } = {}) {
   return new Promise((resolve) => {
-    const child = spawn('npm', ['test'], { cwd, shell: false });
+    const script = path.join(cwd, 'scripts', 'run-tests.mjs');
+    let child;
+    try {
+      child = spawn(process.execPath, [script], { cwd, shell: false });
+    } catch (error) {
+      resolve({
+        ok: false,
+        output: `测试无法启动（${process.execPath} scripts/run-tests.mjs）：${error.message}。已取消推送。`,
+      });
+      return;
+    }
     let output = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 600_000);
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish({
+        ok: false,
+        output: `${output}\n测试超时（${Math.round(timeoutMs / 1000)} 秒）已被终止，已取消推送。`.slice(
+          -8000,
+        ),
+      });
+    }, timeoutMs);
     child.stdout.on('data', (chunk) => {
       output = (output + chunk).slice(-8000);
     });
@@ -284,12 +313,18 @@ function defaultRunTests(cwd) {
       output = (output + chunk).slice(-8000);
     });
     child.on('error', (error) => {
-      clearTimeout(timer);
-      resolve({ ok: false, output: `测试无法启动：${error.message}` });
+      finish({
+        ok: false,
+        output:
+          `测试无法启动（${process.execPath} scripts/run-tests.mjs）：${error.message}。` +
+          `已取消推送。${output ? `\n${output}` : ''}`,
+      });
     });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ ok: code === 0, output });
+    child.on('close', (code, signal) => {
+      finish({
+        ok: code === 0,
+        output: signal ? `${output}\n测试进程被信号 ${signal} 终止。`.slice(-8000) : output,
+      });
     });
   });
 }
@@ -319,21 +354,38 @@ export function githubToolDefinitions({
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
     } catch (error) {
+      // Desensitized (3.6.1): only a bare errno-style code may
+      // surface; error messages can embed URLs or reflected
+      // content and must not bounce back into the conversation.
+      const code = String(error?.cause?.code ?? '');
       throw failure(
         502,
         'GITHUB_NETWORK_FAILED',
-        `连不上 GitHub（${error?.cause?.code ?? error?.message ?? '网络错误'}），未推送。`,
+        `连不上 GitHub${/^[A-Z][A-Z0-9_]{1,31}$/.test(code) ? `（${code}）` : ''}，未推送。检查网络后重试。`,
         { knownFailure: true },
       );
     }
     const data = await response.json().catch(() => ({}));
-    if (!response.ok)
+    if (!response.ok) {
+      // Never reflect the remote response body/message: it is
+      // untrusted content. Status + a fixed local hint only.
+      const hint =
+        response.status === 401
+          ? '凭据无效或已过期，请在「工具 → 连接器」里更新 token'
+          : response.status === 403
+            ? '权限不足或触发限流，确认 token 对目标仓库有 contents 写权限'
+            : response.status === 404
+              ? '仓库或分支不存在，确认仓库配置与 token 可见范围'
+              : response.status === 422
+                ? '请求被 GitHub 拒绝（内容或引用不合法）'
+                : '稍后重试';
       throw failure(
         response.status === 401 || response.status === 403 ? 403 : 502,
         'GITHUB_API_FAILED',
-        `GitHub 接口返回 ${response.status}：${String(data?.message ?? '未知错误').slice(0, 200)}。未完成，未假装成功。`,
+        `GitHub 接口返回 ${response.status}：${hint}。未完成，未假装成功。`,
         { knownFailure: true },
       );
+    }
     return data;
   }
 

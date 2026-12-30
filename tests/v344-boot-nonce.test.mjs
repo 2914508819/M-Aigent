@@ -120,13 +120,13 @@ test('同版本号、标识不符的旧进程不能确认新槽；标识相符�
 
   for (const health of [oldWithOtherNonce, oldWithoutNonce, fresh]) {
     assert.equal(health.service, 'm-aigent');
-    assert.equal(health.version, '3.5.7');
+    assert.equal(health.version, '3.6.2');
   }
   assert.equal(oldWithoutNonce.bootNonce, null);
   assert.equal(fresh.bootNonce, expectedNonce);
 
   const expectation = {
-    expectedVersion: '3.5.7',
+    expectedVersion: '3.6.2',
     expectedNonce,
     staleBootId: oldWithOtherNonce.bootId,
   };
@@ -137,16 +137,16 @@ test('同版本号、标识不符的旧进程不能确认新槽；标识相符�
   assert.equal(confirmMatches(fresh, expectation), true);
   // Legacy pending slot (no nonce check): the pre-start process is
   // still excluded by bootId, a fresh process confirms by version.
-  const legacy = { expectedVersion: '3.5.7', expectedNonce: null, staleBootId: oldWithoutNonce.bootId };
+  const legacy = { expectedVersion: '3.6.2', expectedNonce: null, staleBootId: oldWithoutNonce.bootId };
   assert.equal(confirmMatches(oldWithoutNonce, legacy), false);
   assert.equal(confirmMatches(fresh, legacy), true);
 });
 
-test('版本钉 3.5.7 / 357', async () => {
+test('版本钉 3.6.2 / 362', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.5.7');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 357/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.5.7"/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="357"/);
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.5.7"/);
+  assert.equal(pkg.version, '3.6.2');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 362/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.6.2"/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="362"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.6.2"/);
 });

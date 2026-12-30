@@ -157,16 +157,16 @@ test('embedded bootstrap in sync + component stamp forces redownload', async () 
   const components = await read('android/app/src/main/java/com/maigent/host/Components.kt');
   assert.match(components, /VERSION = "0\.2\.5\.6"/);
   assert.match(components, /\.component-version/);
-  assert.match(components, /APP_VERSION = "3\.6\.6"/);
+  assert.match(components, /APP_VERSION = "3\.6\.7"/);
 });
 
-test('版本单一源 3.6.6 / 365', async () => {
+test('版本单一源 3.6.7 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.6.6');
+  assert.equal(pkg.version, '3.6.7');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 366/);
-  assert.match(gradle, /versionName = "3\.6\.6"/);
+  assert.match(gradle, /versionCode = 367/);
+  assert.match(gradle, /versionName = "3\.6\.7"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode="366"/);
-  assert.match(manifest, /android:versionName="3\.6\.6"/);
+  assert.match(manifest, /android:versionCode="367"/);
+  assert.match(manifest, /android:versionName="3\.6\.7"/);
 });

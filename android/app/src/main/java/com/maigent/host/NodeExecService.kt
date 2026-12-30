@@ -3,30 +3,60 @@ package com.maigent.host
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.system.Os
+import android.system.OsConstants
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
-import kotlin.system.exitProcess
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Independent Node execution (3.4.5, stability pass 3.6.2): runs
- * one `node ...` command with the embedded Node 26 in its own
- * :nodeexec process, so tests / builds / scripts never touch the
- * service process. Node starts once per process; this process
- * exits when the command returns. Result (exit code) lands in a
- * JSON file the bridge polls; stdout/stderr are separate files.
- * Timeout is enforced by the bridge stopping this service
- * (onDestroy exits the process) — but only while a job is still
- * running: once finished, onDestroy must not exitProcess(124)
- * over the real result. No auto-restart, no host killing.
+ * Resident Node execution supervisor (3.6.7).
+ *
+ * Why resident: the previous one-job-per-process design created and
+ * destroyed the AMS-managed :nodeexec process for every job. On the
+ * device (HyperOS / Android 17) two clean EXIT_SELF exits in quick
+ * succession were enough for the next startForegroundService to be
+ * refused with "process is bad" (3.6.5/3.6.7 device reports: probes
+ * exit 0, no new crash record, third request refused before the
+ * runner even started). AOSP marks a process bad after two crashes
+ * within MIN_CRASH_INTERVAL and then refuses background launches;
+ * whatever the exact HyperOS accounting, repeatedly dying as an
+ * AMS-managed foreground-service process is the trigger we control.
+ *
+ * So this process now stays alive across jobs and never exits itself
+ * per job. Each job runs as a plain child process via libnodeshim.so
+ * (app_process + NodeExecMain, the same entry tests already spawn),
+ * which AMS does not manage and cannot mark bad. Completion proof is
+ * stronger than before: the supervisor writes result.json only after
+ * Process.waitFor() reaps the child, so the exit code is a real
+ * waitpid status, not a dying process's self-report. The bridge still
+ * verifies supervisor + child identity (pid + startTicks) and locks
+ * the gate if the supervisor itself dies mid-job.
+ *
+ * Idle: after IDLE_STOP_MS with no job the service stops itself and
+ * drops foreground state; the process is left cached (no self-exit),
+ * so the next start reuses or recreates it without a crash-like death.
  */
 class NodeExecService : Service() {
-    private val started = AtomicBoolean(false)
-    private val finished = AtomicBoolean(false)
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "maigent-nodeexec").apply { isDaemon = false }
+    }
+    private val pending = AtomicInteger(0)
+    private val currentChild = AtomicReference<Process?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val idleStop = Runnable {
+        if (pending.get() == 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -35,105 +65,166 @@ class NodeExecService : Service() {
         startForeground(ServiceNotification.ID, ServiceNotification.build(this))
     }
 
-    override fun onDestroy() {
-        // Bridge timeout path: kill the still-running job process.
-        // If the job already finished (result.json written), this
-        // destroy is just cleanup — exiting 124 here would race /
-        // mask the real exit code, so do nothing.
-        if (!finished.get()) exitProcess(124)
-        super.onDestroy()
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // One job per process: a duplicate start (bridge retry,
-        // system redelivery) must not run Node twice in-process.
-        if (started.compareAndSet(false, true)) {
-            val argvJson = intent?.getStringExtra(EXTRA_ARGV).orEmpty()
-            val cwd = intent?.getStringExtra(EXTRA_CWD).orEmpty()
-            val jobId = intent?.getStringExtra(EXTRA_JOB).orEmpty()
-            thread(name = "maigent-nodeexec", isDaemon = false) {
-                runExec(argvJson, cwd, jobId)
+        // Re-assert foreground on every job: after an idle stop the
+        // service may be recreated, and startForegroundService()
+        // requires prompt startForeground() each time.
+        startForeground(ServiceNotification.ID, ServiceNotification.build(this))
+        mainHandler.removeCallbacks(idleStop)
+        val argvJson = intent?.getStringExtra(EXTRA_ARGV).orEmpty()
+        val cwd = intent?.getStringExtra(EXTRA_CWD).orEmpty()
+        val jobId = intent?.getStringExtra(EXTRA_JOB).orEmpty()
+        val timeoutMs = intent?.getLongExtra(EXTRA_TIMEOUT_MS, 60_000L) ?: 60_000L
+        if (jobId.isNotEmpty()) {
+            pending.incrementAndGet()
+            executor.execute {
+                try {
+                    runJob(argvJson, cwd, jobId, timeoutMs)
+                } finally {
+                    if (pending.decrementAndGet() == 0) {
+                        mainHandler.postDelayed(idleStop, IDLE_STOP_MS)
+                    }
+                }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun runExec(argvJson: String, cwd: String, jobId: String) {
-        var code = 1
-        var dir: File? = null
+    override fun onDestroy() {
+        // Supervisor is going away (idle stop after jobs, or system
+        // teardown). A still-running child must not outlive us
+        // unsupervised; the bridge treats supervisor death mid-job
+        // as unverified and locks the gate.
+        currentChild.get()?.let { killTree(it) }
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun runJob(argvJson: String, cwd: String, jobId: String, timeoutMs: Long) {
+        val jobDir = jobDir(this, jobId).apply { mkdirs() }
+        var exitCode: Int? = null
+        var timedOut = false
+        var childPid = -1
+        var spawnError: String? = null
         try {
-            val jobDir = jobDir(this, jobId).apply { mkdirs() }
-            dir = jobDir
+            // Supervisor identity first, before any child exists, so
+            // the bridge can distinguish "supervisor never ran" from
+            // "job still running".
             NodeExecCompletion.publish(jobDir)
-            NodeRuntime.ensureLoaded(this)
-            fun env(name: String, value: String) = Os.setenv(name, value, true)
-            env("HOME", filesDir.absolutePath)
-            env("TMPDIR", cacheDir.absolutePath)
-            env("PATH", "/system/bin")
-            env("MAIGENT_NODE_EXEC", "1")
-            // Same shim paths as NodeService (3.6.5): tests run in
-            // this process and spawn process.execPath children.
-            val nodeShim = File(applicationInfo.nativeLibraryDir, "libnodeshim.so")
-            if (nodeShim.isFile) env("MAIGENT_NODE_SHIM", nodeShim.absolutePath)
-            env("MAIGENT_APK_PATH", applicationInfo.sourceDir)
-            env("MAIGENT_FILES_DIR", filesDir.absolutePath)
-            env("MAIGENT_NODE_DIR", Components.nodeDir(this).absolutePath)
+            val shim = File(applicationInfo.nativeLibraryDir, "libnodeshim.so")
+            check(shim.isFile) { "libnodeshim.so 缺失，无法启动独立 Node 子进程" }
             val parsed = JSONArray(argvJson)
-            // Bootstrap ships embedded in the APK (the active slot
-            // may predate it); it splits stdout/stderr and gives
-            // script/--test/-e real Node semantics in-process.
-            val bootstrap = File(jobDir, "bootstrap.mjs")
-            bootstrap.writeText(NodeExecBootstrap.SOURCE)
-            val args = Array(parsed.length() + 5) { i ->
-                when (i) {
-                    0 -> "node"
-                    1 -> bootstrap.canonicalPath
-                    2 -> jobDir.canonicalPath
-                    3 -> cwd
-                    4 -> "--"
-                    else -> parsed.optString(i - 5)
+            val command = ArrayList<String>(parsed.length() + 1)
+            command.add(shim.absolutePath)
+            for (i in 0 until parsed.length()) command.add(parsed.optString(i))
+            val builder = ProcessBuilder(command)
+                .directory(File(cwd))
+                .redirectOutput(File(jobDir, "stdout.txt"))
+                .redirectError(File(jobDir, "stderr.txt"))
+            val env = builder.environment()
+            env["HOME"] = filesDir.absolutePath
+            env["TMPDIR"] = cacheDir.absolutePath
+            env["PATH"] = "/system/bin"
+            env["MAIGENT_NODE_EXEC"] = "1"
+            env["MAIGENT_NODE_SHIM"] = shim.absolutePath
+            env["MAIGENT_APK_PATH"] = applicationInfo.sourceDir
+            env["MAIGENT_FILES_DIR"] = filesDir.absolutePath
+            env["MAIGENT_NODE_DIR"] = Components.nodeDir(this).absolutePath
+            val child = builder.start()
+            currentChild.set(child)
+            childPid = pidOf(child)
+            try {
+                NodeExecCompletion.publishChild(jobDir, childPid)
+            } catch (_: Exception) {
+                // Identity publish is evidence, not execution; the
+                // waitFor status below remains the completion proof.
+            }
+            val finished = child.waitFor(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            if (finished) {
+                exitCode = child.exitValue()
+            } else {
+                timedOut = true
+                killTree(child)
+                // Reap after kill so no zombie / lingering child is
+                // left for the next job; bounded so a stuck child
+                // cannot hang the supervisor forever.
+                if (!child.waitFor(5, TimeUnit.SECONDS)) {
+                    try {
+                        File(jobDir, "stderr.txt").appendText(
+                            "node-exec 超时后子进程未能在 5 秒内退出。\n",
+                        )
+                    } catch (_: Exception) {
+                    }
                 }
             }
-            code = NodeRuntime.nativeStart(
-                args,
-                File(jobDir, "stdout.txt").absolutePath,
-            )
         } catch (error: Throwable) {
-            code = 1
+            spawnError = "${error.javaClass.simpleName} ${error.message}"
             try {
-                dir?.let {
-                    File(it, "stderr.txt").appendText(
-                        "node-exec 失败：${error.javaClass.simpleName} ${error.message}\n",
-                    )
-                }
+                File(jobDir, "stderr.txt").appendText("node-exec 失败：$spawnError\n")
             } catch (_: Exception) {
             }
+            if (exitCode == null && !timedOut) exitCode = 127
+        } finally {
+            currentChild.set(null)
         }
-        // Always write result.json — including on exception — so
-        // the bridge never polls until timeout for a dead job.
-        // Atomic publish: temp file + rename, so a poller can
-        // never read a half-written JSON.
+        // Result is published by the supervisor AFTER waitFor reaped
+        // the child (or after spawn failure): a real waitpid status,
+        // never the child's self-report. Atomic temp + rename.
         try {
-            val jobDir = dir ?: jobDir(this, jobId).apply { mkdirs() }
+            val result = JSONObject()
+                .put("exitCode", exitCode ?: JSONObject.NULL)
+                .put("timedOut", timedOut)
+                .put("childPid", childPid)
+                .put("supervisorPid", android.os.Process.myPid())
+            if (spawnError != null) result.put("spawnError", spawnError)
             val tmp = File(jobDir, "result.json.tmp")
-            tmp.writeText(JSONObject().put("exitCode", code).toString())
+            tmp.writeText(result.toString())
             if (!tmp.renameTo(File(jobDir, "result.json"))) {
-                // Rename can fail across filesystems; same-dir here,
-                // but fall back to a direct write rather than lose it.
                 File(jobDir, "result.json").writeText(tmp.readText())
                 tmp.delete()
             }
         } catch (_: Exception) {
         }
-        finished.set(true)
-        stopSelf()
-        exitProcess(if (code == 0) 0 else code)
+    }
+
+    private fun pidOf(child: Process): Int {
+        // java.lang.Process.pid() is not in the Android SDK stub;
+        // the runtime class carries a pid field (ProcessImpl).
+        return try {
+            val field = child.javaClass.getDeclaredField("pid")
+            field.isAccessible = true
+            field.getInt(child)
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun killTree(child: Process) {
+        // The shim setsid()s before exec, so the child is a session /
+        // process-group leader and grandchildren (test fixtures, MCP
+        // servers) share its group unless they setsid themselves.
+        // Kill the group first, then the child directly as fallback.
+        val pid = pidOf(child)
+        try {
+            Os.kill(-pid, OsConstants.SIGKILL)
+        } catch (_: Exception) {
+        }
+        try {
+            child.destroyForcibly()
+        } catch (_: Exception) {
+        }
     }
 
     companion object {
         const val EXTRA_ARGV = "argv"
         const val EXTRA_CWD = "cwd"
         const val EXTRA_JOB = "job"
+        const val EXTRA_TIMEOUT_MS = "timeoutMs"
+
+        // Long enough that back-to-back jobs (probe -> full suite,
+        // connector gate) reuse one supervisor process; short enough
+        // to stay well under dataSync FGS time limits.
+        const val IDLE_STOP_MS = 10 * 60 * 1000L
 
         fun jobDir(context: Context, jobId: String) =
             File(context.filesDir, "node-exec/$jobId")

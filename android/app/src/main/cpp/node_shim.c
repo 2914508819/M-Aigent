@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/types.h>
 
 int main(int argc, char **argv) {
   const char *apk = getenv("MAIGENT_APK_PATH");
@@ -33,6 +34,10 @@ int main(int argc, char **argv) {
             "未设置，无法启动独立 Node 子进程。\n");
     return 127;
   }
+  // Own session/process group (3.6.7): the resident supervisor
+  // kills the whole group on timeout; grandchildren spawned by
+  // tests share the group unless they setsid themselves.
+  setsid();
   setenv("CLASSPATH", apk, 1);
   setenv("ANDROID_DATA", files, 1);
   setenv("ANDROID_ROOT", "/system", 1);

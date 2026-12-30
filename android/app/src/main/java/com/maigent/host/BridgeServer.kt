@@ -36,7 +36,6 @@ class BridgeServer(private val context: Context) {
     private companion object {
         val nodeExecLock = Any()
         var nodeExecBusy = false
-        var nodeExecRetiring: NodeExecCompletion.Worker? = null
         var nodeExecIdentityUnknown = false
     }
 
@@ -268,10 +267,15 @@ class BridgeServer(private val context: Context) {
 
 
     /**
-     * host.node.exec (3.4.5): one `node ...` command in the
-     * independent :nodeexec process. Serialized — Node starts once
-     * per process and parallel test runs would fight over ports /
-     * files; a second caller gets an honest busy error.
+     * host.node.exec (3.4.5, resident supervisor 3.6.7): one
+     * `node ...` command run by the resident :nodeexec supervisor
+     * as a plain shim child process. Serialized — parallel test
+     * runs would fight over ports / files; a second caller gets an
+     * honest busy error. The supervisor process stays alive across
+     * jobs (per-job AMS process death is what got :nodeexec marked
+     * "process is bad" on device); completion proof is the
+     * supervisor's waitpid status plus identity checks, and the
+     * gate still locks if the supervisor itself dies mid-job.
      */
     private fun nodeExec(args: JSONObject): JSONObject {
         val argv = args.optJSONArray("argv") ?: return fail("INVALID_ARGUMENT", "node.exec 需要 argv 数组。")
@@ -289,79 +293,102 @@ class BridgeServer(private val context: Context) {
         if (!Components.runtimeReady(context)) {
             return fail("RUNTIME_MISSING", "Node 运行时未下载，先在宿主首页下载运行组件。")
         }
-        // 3.6.6 review: ApplicationExitInfo needs API 30. Below that we
-        // refuse BEFORE launch (explicit capability refusal) instead of
-        // executing then failing verification and bricking the gate, and
-        // never silently degrade to trusting result.json.
+        // 3.6.7 review: ApplicationExitInfo needs API 30 to verify a
+        // supervisor death. Below that we refuse BEFORE launch
+        // (explicit capability refusal), never silently degrade.
         if (Build.VERSION.SDK_INT < 30) {
             return fail("NODE_EXEC_UNSUPPORTED", "此 Android 版本（API ${Build.VERSION.SDK_INT}）无法核实独立 Node 进程原生退出，已拒绝启动。")
         }
         val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 900_000) // 3.6.3: full-suite test gate on phone needs >5min
         synchronized(nodeExecLock) {
             if (nodeExecIdentityUnknown) return fail("NODE_EXEC_EXIT_UNVERIFIED", "上一任务退出未核实，已停止后续启动；需人工诊断。")
-            if (nodeExecRetiring?.let { NodeExecCompletion.alive(it) } == true) {
-                return fail("NODE_EXEC_BUSY", "上一独立 Node 进程尚未退出，未启动新任务。")
-            }
-            nodeExecRetiring = null
             if (nodeExecBusy) return fail("NODE_EXEC_BUSY", "已有独立 Node 任务在跑，等它结束再试。")
             nodeExecBusy = true
         }
         val jobId = UUID.randomUUID().toString().take(12)
         val dir = NodeExecService.jobDir(context, jobId)
-        var worker: NodeExecCompletion.Worker? = null
+        var supervisor: NodeExecCompletion.Worker? = null
         var launchAttempted = false
+        var launchRefused = false
         var exitUnverified = false
+        var completed = false
         try {
             dir.mkdirs()
             val intent = android.content.Intent(context, NodeExecService::class.java)
                 .putExtra(NodeExecService.EXTRA_ARGV, argv.toString())
                 .putExtra(NodeExecService.EXTRA_CWD, cwd.absolutePath)
                 .putExtra(NodeExecService.EXTRA_JOB, jobId)
-            // A thrown start can still leave delivery/lifecycle state uncertain.
+                .putExtra(NodeExecService.EXTRA_TIMEOUT_MS, timeoutMs)
             launchAttempted = true
-            val component = if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+            val component = try {
+                if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
                 else context.startService(intent)
-            checkNotNull(component) { "系统未接受执行服务启动" }
+            } catch (error: Exception) {
+                // A synchronous throw from startForegroundService means
+                // AMS refused the launch and the job never ran (e.g.
+                // "process is bad" after historical crashes). That is
+                // a known-not-started outcome: report it honestly, do
+                // not brick the gate, and never retry in a loop. The
+                // system bad state clears on explicit user launch of
+                // the app; we do not clear it ourselves.
+                launchRefused = true
+                val msg = error.message.orEmpty()
+                return if (msg.contains("process is bad")) {
+                    fail("NODE_EXEC_PROCESS_BAD", "系统拒绝启动独立 Node 执行进程（process is bad，历史崩溃标记未清）；任务未运行。请手动打开一次 M-Aigent 后再试，不要连续重试。")
+                } else {
+                    fail("NODE_EXEC_FAILED", "独立 Node 执行服务启动被系统拒绝，任务未运行：$msg")
+                }
+            }
+            if (component == null) {
+                launchRefused = true
+                return fail("NODE_EXEC_FAILED", "系统未接受执行服务启动，任务未运行。")
+            }
             val launchAt = android.os.SystemClock.elapsedRealtime()
-            val deadline = launchAt + timeoutMs
+            // Supervisor enforces the job timeout and reaps the child;
+            // allow grace for kill + result publish past the deadline.
+            val deadline = launchAt + timeoutMs + 30_000
             var timedOut = false
             var exitCode: Int? = null
             while (true) {
-                if (worker == null) worker = NodeExecCompletion.read(dir)
-                val current = worker
+                if (supervisor == null) supervisor = NodeExecCompletion.read(dir)
                 val result = File(dir, "result.json")
-                // Bootstrap publishes before libc exit / atexit. Keep the lock
-                // through process death AND Android's matching exit record.
-                if (current != null && !NodeExecCompletion.alive(current)) {
-                    if (!result.isFile) {
-                        exitUnverified = true
-                        return fail("NODE_EXEC_DIED", "Node 进程退出但没有结果，未判为成功。")
+                if (result.isFile) {
+                    val parsed = JSONObject(result.readText())
+                    val child = NodeExecCompletion.readChild(dir)
+                    if (child != null && NodeExecCompletion.alive(child)) {
+                        // Supervisor published after waitFor, so a live
+                        // child identity here means pid reuse or a
+                        // lingering grandchild took the pid; only trust
+                        // the result once the child identity is gone.
+                        if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                            exitUnverified = true
+                            return fail("NODE_EXEC_EXIT_UNVERIFIED", "子进程身份仍存活，结果未核实。")
+                        }
+                        Thread.sleep(50)
+                        continue
                     }
-                    val expected = JSONObject(result.readText()).getInt("exitCode")
-                    val verified = NodeExecCompletion.verify(context, current, expected)
-                    if (verified.error != null) {
-                        exitUnverified = true
-                        return fail("NODE_EXEC_EXIT_UNVERIFIED", verified.error)
-                    }
-                    exitCode = verified.code
+                    timedOut = parsed.optBoolean("timedOut", false)
+                    exitCode = if (parsed.isNull("exitCode")) null else parsed.getInt("exitCode")
+                    completed = true
                     break
                 }
-                // 3.6.6 review: worker identity is published before native
-                // load, so a missing identity long after launch means the
-                // service never ran (e.g. process is bad refusal) or died
-                // before publishing. Fail fast instead of polling to the
-                // full timeout; identity stays unknown, gate stays closed.
+                val current = supervisor
+                if (current != null && !NodeExecCompletion.alive(current)) {
+                    // Supervisor died mid-job without publishing a
+                    // result: unverified, gate locks (3.6.7 semantics).
+                    exitUnverified = true
+                    return fail("NODE_EXEC_DIED", "Node 执行监督进程退出但没有结果，未判为成功。")
+                }
                 if (current == null) {
                     val waited = android.os.SystemClock.elapsedRealtime() - launchAt
-                    if (waited > 20_000 || (result.isFile && waited > 5_000)) {
+                    if (waited > 20_000) {
                         exitUnverified = true
-                        return fail("NODE_EXEC_START_UNVERIFIED", "独立 Node 执行进程未发布身份（系统可能已拒绝启动），未判为成功；需人工诊断。")
+                        return fail("NODE_EXEC_START_UNVERIFIED", "独立 Node 执行监督进程未发布身份（系统可能已拒绝启动），未判为成功；需人工诊断。")
                     }
                 }
                 if (android.os.SystemClock.elapsedRealtime() >= deadline) {
-                    timedOut = true
-                    exitUnverified = true // timeout never authorizes another launch
-                    break
+                    exitUnverified = true
+                    return fail("NODE_EXEC_TIMEOUT_UNVERIFIED", "Node 命令超时且监督进程未发布结果，退出未核实。")
                 }
                 Thread.sleep(50)
             }
@@ -377,41 +404,31 @@ class BridgeServer(private val context: Context) {
             val (stderr, errTrunc) = tail("stderr.txt")
             val value = JSONObject()
                 .put("exitCode", exitCode ?: JSONObject.NULL)
-                .put("signal", JSONObject.NULL) // stopService/exitProcess is not a SIGTERM observation
+                .put("signal", JSONObject.NULL)
                 .put("stdout", stdout)
                 .put("stderr", stderr)
                 .put("truncated", outTrunc || errTrunc)
                 .put("timedOut", timedOut)
                 .put("nodeVersion", "26")
             return ok(
-                if (timedOut) "Node 命令超时，已请求停止；未核实原生退出" else "Node 命令退出码 $exitCode",
+                if (timedOut) "Node 命令超时，子进程已被监督进程终止并回收" else "Node 命令退出码 $exitCode",
                 value,
             )
         } catch (error: Exception) {
-            if (launchAttempted) exitUnverified = true
+            if (launchAttempted && !launchRefused && !completed) exitUnverified = true
             return fail("NODE_EXEC_FAILED", "独立 Node 执行失败：${error.message}")
         } finally {
-            // Stop on success as well as error/timeout. Never clear system bad
-            // state or retry a failed launch. Android lifecycle cleanup must
-            // complete before the one-shot worker can be safely reused.
-            if (launchAttempted) {
-                try { context.stopService(android.content.Intent(context, NodeExecService::class.java)) }
-                catch (_: Exception) { /* preserve original outcome */ }
-                if (worker == null) {
-                    try { worker = NodeExecCompletion.read(dir) } catch (_: Exception) { }
-                }
-                val cleanupDeadline = android.os.SystemClock.elapsedRealtime() + 3_000
-                try {
-                    while (worker?.let { NodeExecCompletion.alive(it) } == true &&
-                        android.os.SystemClock.elapsedRealtime() < cleanupDeadline) Thread.sleep(50)
-                } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+            // 3.6.7: never stopService here — the supervisor is
+            // resident across jobs; stopping it per job recreates
+            // the process-death cycle that got :nodeexec marked bad.
+            if (supervisor == null && launchAttempted && !launchRefused) {
+                try { supervisor = NodeExecCompletion.read(dir) } catch (_: Exception) { }
             }
-            // Snapshot under the same lock; never read shared flags after release.
             val deleteEvidence = synchronized(nodeExecLock) {
-                nodeExecIdentityUnknown = exitUnverified || (launchAttempted && worker == null)
-                nodeExecRetiring = worker?.takeIf { NodeExecCompletion.alive(it) }
+                nodeExecIdentityUnknown = exitUnverified ||
+                    (launchAttempted && !launchRefused && supervisor == null)
                 nodeExecBusy = false
-                nodeExecRetiring == null && !nodeExecIdentityUnknown
+                completed && !nodeExecIdentityUnknown
             }
             if (deleteEvidence) dir.deleteRecursively()
         }

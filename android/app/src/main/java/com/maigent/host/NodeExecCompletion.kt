@@ -11,7 +11,9 @@ import android.system.OsConstants
 import org.json.JSONObject
 import java.io.File
 
-/** A result file is only a JS outcome, never proof of process termination. */
+/** Identity + exit verification for the resident supervisor (3.6.7):
+ * result.json is published by the supervisor after waitFor reaps the
+ * child; identity files prove which supervisor/child a result belongs to. */
 internal object NodeExecCompletion {
     data class Worker(val pid: Int, val startTicks: String, val startedAt: Long)
     data class Exit(val code: Int?, val error: String?)
@@ -32,6 +34,26 @@ internal object NodeExecCompletion {
         tmp.writeText(JSONObject().put("pid", pid).put("startTicks", ticks)
             .put("startedAt", System.currentTimeMillis()).toString())
         check(tmp.renameTo(File(dir, "worker.json"))) { "无法发布执行进程身份" }
+    }
+
+    /** Child identity (3.6.7): supervisor publishes the shim child's
+     * pid + startTicks so the bridge can confirm that exact child is
+     * gone before trusting the supervisor's waitpid result. */
+    fun publishChild(dir: File, pid: Int) {
+        val ticks = checkNotNull(stat(pid)) { "无法读取子进程身份" }.second
+        val tmp = File(dir, "child.json.tmp")
+        tmp.writeText(JSONObject().put("pid", pid).put("startTicks", ticks)
+            .put("startedAt", System.currentTimeMillis()).toString())
+        check(tmp.renameTo(File(dir, "child.json"))) { "无法发布子进程身份" }
+    }
+
+    fun readChild(dir: File): Worker? {
+        val file = File(dir, "child.json")
+        if (!file.isFile) return null
+        val data = JSONObject(file.readText())
+        val pid = data.getInt("pid")
+        require(pid > 0 && pid != android.os.Process.myPid()) { "无效子进程身份" }
+        return Worker(pid, data.getString("startTicks"), data.getLong("startedAt"))
     }
 
     fun read(dir: File): Worker? {

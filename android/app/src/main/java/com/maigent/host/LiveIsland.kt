@@ -229,7 +229,7 @@ object LiveIsland {
                     JSONObject().put("type", 2).put("title", status)
                         .put("content", text)
                         // 虚拟屏入口只在虚拟屏真活动时出现
-                        // (3.6.6): the template used to carry
+                        // (3.6.7): the template used to carry
                         // 下拉看虚拟屏画面 + 看虚拟屏 on EVERY
                         // status, so a plain 已回复 lock-screen
                         // card advertised a virtual screen that
@@ -447,7 +447,7 @@ object LiveIsland {
                 // Preview action only while the virtual
                 // display is actually alive (force, host-probed
                 // in FloatingBar) — same gate as the Android
-                // action above and the focus hint (3.6.6).
+                // action above and the focus hint (3.6.7).
                 val actions = Bundle().apply {
                     if (force) putParcelable(
                         "miui.focus.action_preview",

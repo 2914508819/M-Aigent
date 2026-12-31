@@ -55,8 +55,25 @@ export async function resolve(specifier, context, nextResolve) {
     const resolved = tryFile(path.resolve(parentDir, specifier));
     if (resolved) return { url: pathToFileURL(resolved).href, shortCircuit: true };
     // Fall through: Node produces its usual honest error.
+    return nextResolve(specifier, context);
   }
-  return nextResolve(specifier, context);
+  try {
+    return await nextResolve(specifier, context);
+  } catch (error) {
+    // Bare-specifier fallback (3.7.5): the connector gate may run
+    // a tree (--root) that has no node_modules of its own while
+    // this runner's tree (the slot) has the full closure
+    // installed by pull-build. Retry resolution as if imported
+    // from the runner root so react/jsdom/etc. load from there
+    // instead of dying with ERR_MODULE_NOT_FOUND. Only on
+    // not-found; a package that exists but is broken still
+    // reports its real error.
+    if (error?.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    return nextResolve(specifier, {
+      ...context,
+      parentURL: pathToFileURL(path.join(root, 'package.json')).href,
+    });
+  }
 }
 
 let esbuildReady = null;

@@ -100,10 +100,10 @@ test('Node 工具：host_ocr/host_locate 注册，总闸语义进描述，岛上
 
 test('版本单一源 3.6.8 / versionCode 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.4');
+  assert.equal(pkg.version, '3.7.5');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 374/);
-  assert.match(gradle, /versionName = "3\.7\.4"/);
+  assert.match(gradle, /versionCode = 375/);
+  assert.match(gradle, /versionName = "3\.7\.5"/);
   const components = await host('Components.kt');
-  assert.match(components, /APP_VERSION = "3\.7\.4"/);
+  assert.match(components, /APP_VERSION = "3\.7\.5"/);
 });

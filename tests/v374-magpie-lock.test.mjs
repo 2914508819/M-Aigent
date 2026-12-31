@@ -1,4 +1,4 @@
-// 3.7.4: Magpie data lock — dead holder reclaimed automatically,
+// 3.7.5: Magpie data lock — dead holder reclaimed automatically,
 // live holder named in MAGPIE_DATA_BUSY (pid/start/command), live
 // lock never stolen by a second instance, orphan child handling
 // never signals a reused pid and never double-starts unverified.
@@ -77,7 +77,7 @@ const alive = (pid) => {
   }
 };
 
-test('3.7.4: live holder is named with pid/start/command and never stolen', async (t) => {
+test('3.7.5: live holder is named with pid/start/command and never stolen', async (t) => {
   const { runtime, root, lock } = await fixture(t);
   const holder = await sleeper(t, root, 'server.mjs');
   const ticks = await startTicks(holder.pid);
@@ -113,7 +113,7 @@ test('3.7.4: live holder is named with pid/start/command and never stolen', asyn
   await runtime.stop();
 });
 
-test('3.7.4: dead holder reclaimed automatically; new record carries startedAt/command', async (t) => {
+test('3.7.5: dead holder reclaimed automatically; new record carries startedAt/command', async (t) => {
   const { runtime, lock } = await fixture(t);
   const deadPid = await new Promise((resolve) => {
     const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
@@ -133,7 +133,7 @@ test('3.7.4: dead holder reclaimed automatically; new record carries startedAt/c
   await runtime.stop();
 });
 
-test('3.7.4: reused owner pid (ticks mismatch, live unrelated process) reclaimed, not signalled', async (t) => {
+test('3.7.5: reused owner pid (ticks mismatch, live unrelated process) reclaimed, not signalled', async (t) => {
   const { runtime, root, lock } = await fixture(t);
   const unrelated = await sleeper(t, root, 'worker.mjs');
   await writeFile(
@@ -151,7 +151,7 @@ test('3.7.4: reused owner pid (ticks mismatch, live unrelated process) reclaimed
   await runtime.stop();
 });
 
-test('3.7.4: orphan Magpie child of dead owner is killed before start', async (t) => {
+test('3.7.5: orphan Magpie child of dead owner is killed before start', async (t) => {
   const { runtime, root, lock } = await fixture(t);
   const orphan = await sleeper(t, root, 'magpie-orphan.mjs');
   const deadPid = await new Promise((resolve) => {
@@ -173,7 +173,7 @@ test('3.7.4: orphan Magpie child of dead owner is killed before start', async (t
   await runtime.stop();
 });
 
-test('3.7.4: reused child pid is never signalled and does not block start', async (t) => {
+test('3.7.5: reused child pid is never signalled and does not block start', async (t) => {
   const { runtime, root, lock } = await fixture(t);
   const unrelated = await sleeper(t, root, 'worker.mjs');
   const deadPid = await new Promise((resolve) => {
@@ -190,7 +190,7 @@ test('3.7.4: reused child pid is never signalled and does not block start', asyn
   await runtime.stop();
 });
 
-test('3.7.4: fresh corrupt lock that becomes a live holder is not stolen', async (t) => {
+test('3.7.5: fresh corrupt lock that becomes a live holder is not stolen', async (t) => {
   const { runtime, root, lock } = await fixture(t);
   const holder = await sleeper(t, root, 'server.mjs');
   await writeFile(lock, '{"pid":');
@@ -213,7 +213,7 @@ test('3.7.4: fresh corrupt lock that becomes a live holder is not stolen', async
   await runtime.stop();
 });
 
-test('3.7.4: same-process second instance is busy and names the holder pid', async (t) => {
+test('3.7.5: same-process second instance is busy and names the holder pid', async (t) => {
   const { runtime, binary, data } = await fixture(t);
   await runtime.start();
   const other = new EmbeddedMagpieRuntime({
@@ -233,7 +233,7 @@ test('3.7.4: same-process second instance is busy and names the holder pid', asy
   await runtime.stop();
 });
 
-test('3.7.4: NodeService only kills its own lock child and deletes lock after verified death', async () => {
+test('3.7.5: NodeService only kills its own lock child and deletes lock after verified death', async () => {
   const source = await readFile(
     new URL('../android/app/src/main/java/com/maigent/host/NodeService.kt', import.meta.url),
     'utf8',
@@ -246,28 +246,28 @@ test('3.7.4: NodeService only kills its own lock child and deletes lock after ve
   assert.doesNotMatch(source, /SIGTERM\)\s*\n\s*lock\.delete\(\)/);
 });
 
-test('版本单一源 3.7.4 / 374，组件不升版 0.2.5.6', async () => {
+test('版本单一源 3.7.5 / 375，组件不升版 0.2.5.6', async () => {
   const read = (name) => readFile(new URL(`../${name}`, import.meta.url), 'utf8');
   const pkg = JSON.parse(await read('package.json'));
   const lock = JSON.parse(await read('package-lock.json'));
-  assert.equal(pkg.version, '3.7.4');
-  assert.equal(lock.version, '3.7.4');
-  assert.equal(lock.packages[''].version, '3.7.4');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 374/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.4"/);
+  assert.equal(pkg.version, '3.7.5');
+  assert.equal(lock.version, '3.7.5');
+  assert.equal(lock.packages[''].version, '3.7.5');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 375/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.5"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionCode="374"/,
+    /android:versionCode=\"375\"/,
   );
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionName="3\.7\.4"/,
+    /android:versionName="3\.7\.5"/,
   );
   const components = await read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(components, /APP_VERSION = "3\.7\.4"/);
+  assert.match(components, /APP_VERSION = "3\.7\.5"/);
   assert.match(components, /VERSION = "0\.2\.5\.6"/);
-  assert.equal(JSON.parse(await read('apps/web/dist/version.json')).version, '3.7.4');
-  assert.match(await read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.4-debug\.apk/);
-  assert.match(await read('android/scripts/build-apk-manual.sh'), /manual-build-374/);
-  assert.equal(CLIENT_USER_AGENT, 'M-Aigent/3.7.4');
+  assert.equal(JSON.parse(await read('apps/web/dist/version.json')).version, '3.7.5');
+  assert.match(await read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.5-debug\.apk/);
+  assert.match(await read('android/scripts/build-apk-manual.sh'), /manual-build-375/);
+  assert.equal(CLIENT_USER_AGENT, 'M-Aigent/3.7.5');
 });

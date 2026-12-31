@@ -40,7 +40,12 @@ const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 const distIndex = path.join(root, 'apps/web/dist/index.html');
 const serverDeps = ['@modelcontextprotocol/client', 'ajv', 'ajv-formats', 'yaml'];
 const testDeps = ['esbuild-wasm', 'jsdom', '@testing-library/react', '@testing-library/user-event', '@modelcontextprotocol/server'];
-const depsPresent = [...serverDeps, ...testDeps].every((name) =>
+// react/react-dom are production deps the TSX suites import
+// directly; the skip-build check must require them too, or a
+// slot built by an older closure passes depsPresent and the
+// connector gate dies on `Cannot find package 'react'` (3.7.5).
+const gateDeps = ['react', 'react-dom'];
+const depsPresent = [...serverDeps, ...testDeps, ...gateDeps].every((name) =>
   fs.existsSync(path.join(root, 'node_modules', name, 'package.json')));
 
 // Dist version stamp (3.5.4): a version bump without a dist rebuild

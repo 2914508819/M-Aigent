@@ -117,10 +117,10 @@ test('bridge locks gate on unreaped or codeless result, surfaces spawnError', ()
 });
 
 test('version single source 3.7.0 / 370', () => {
-  assert.equal(pkg.version, '3.7.4');
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 374/);
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.4"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="374"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionName="3\.7\.4"/);
-  assert.match(read('android/app/src/main/java/com/maigent/host/Components.kt'), /APP_VERSION = "3\.7\.4"/);
+  assert.equal(pkg.version, '3.7.5');
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 375/);
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.5"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode=\"375\"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionName="3\.7\.5"/);
+  assert.match(read('android/app/src/main/java/com/maigent/host/Components.kt'), /APP_VERSION = "3\.7\.5"/);
 });

@@ -297,6 +297,18 @@ const hasTestTree = (dir) =>
   (existsSync(path.join(dir, 'tests')) ||
     existsSync(path.join(dir, 'scripts', 'run-tests.mjs')));
 
+// A tree whose package.json declares dependencies but which has no
+// node_modules cannot run its suite (device 3.7.4: the gate picked
+// a stale unpacked M-Aigent/ tree inside the project workspace —
+// old tests without the no-git skip, and routing.test.tsx died on
+// the missing react package). Such a tree is not a usable gate:
+// for a self-repair push the running slot (deps installed by
+// pull-build) is the tree under repair anyway.
+const hasInstalledDeps = (dir) => {
+  if (!existsSync(path.join(dir, 'package.json'))) return true;
+  return existsSync(path.join(dir, 'node_modules'));
+};
+
 /**
  * Find the source tree whose tests gate a push, starting from the
  * conversation's project directory (3.7.3). The project directory
@@ -319,12 +331,20 @@ export function resolveTestGateRoot(cwd, { allowOwnRootFallback = false } = {}) 
       parent = path.dirname(parent);
     }
   }
-  for (const candidate of candidates) if (hasTestTree(candidate)) return candidate;
+  let firstTree = null;
+  for (const candidate of candidates) {
+    if (!hasTestTree(candidate)) continue;
+    if (hasInstalledDeps(candidate)) return candidate;
+    firstTree ??= candidate;
+  }
   if (allowOwnRootFallback) {
     const own = ownSourceRoot();
     if (hasTestTree(own)) return own;
   }
-  return null;
+  // No fallback allowed: still name the tree found so the runner's
+  // dependency preflight can report the real problem (deps not
+  // installed) instead of a misleading "no tests found".
+  return firstTree;
 }
 
 export function defaultRunTests(

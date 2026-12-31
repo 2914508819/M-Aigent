@@ -9,7 +9,11 @@ import { createGitOps } from '../apps/server/git-ops.mjs';
 // Phone has no git binary (device 3.7.1: spawnSync git ENOENT x4).
 // Git ops are a desktop/host capability; without git there is
 // nothing to assert — skip honestly instead of failing.
-const gitMissing = spawnSync('git', ['--version']).error?.code === 'ENOENT';
+// Any spawn failure counts (ENOENT on the phone; EACCES and
+// friends under restricted PATH/env in the connector gate) —
+// git that cannot even start cannot be asserted against.
+const gitProbe = spawnSync('git', ['--version']);
+const gitMissing = Boolean(gitProbe.error) || gitProbe.status !== 0;
 const gitTest = gitMissing ? test.skip : test;
 
 function repo() {

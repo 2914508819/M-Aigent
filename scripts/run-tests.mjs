@@ -186,6 +186,25 @@ process.on('uncaughtException', (error) => {
   console.error(`[run-tests] 未捕获异常：${error?.stack ?? error}`);
 });
 
+// Dependency preflight (3.7.5): a gate tree without node_modules
+// used to die mid-suite with `Cannot find package 'react'` in
+// routing.test.tsx, which reads like a product failure. The
+// esbuild-wasm loader falls back to this runner's own
+// node_modules for bare specifiers, so accept deps from either
+// tree; if neither has them, fail up front naming the fix.
+if (tsxFiles.length) {
+  const missing = ['react', 'react-dom', 'jsdom'].filter(
+    (name) =>
+      !fs.existsSync(path.join(root, 'node_modules', name, 'package.json')) &&
+      !fs.existsSync(path.join(scriptRoot, 'node_modules', name, 'package.json')),
+  );
+  if (missing.length)
+    fail(
+      `TSX 测试缺依赖：${missing.join('、')}（${root} 与 ${scriptRoot} 都没有 node_modules）。` +
+        '桌面请先 npm ci；Android 请先拉取构建装依赖。拒绝假成功。',
+    );
+}
+
 process.chdir(root);
 const filesToRun = await prepareFiles().catch((error) => {
   fail(`测试准备失败：${error?.message ?? error}`);

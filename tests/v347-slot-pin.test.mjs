@@ -54,12 +54,12 @@ test('host UI: manual switch pins, pull pre-checks the pin', async () => {
 
 test('版本钉 3.6.8 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.2');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 372/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.7.2"/);
+  assert.equal(pkg.version, '3.7.3');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 373/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3.7.3"/);
   assert.match(
     await read('android/app/src/main/AndroidManifest.xml'),
-    /android:versionCode="372"/,
+    /android:versionCode="373"/,
   );
-  assert.match(await host('Components.kt'), /APP_VERSION = "3.7.2"/);
+  assert.match(await host('Components.kt'), /APP_VERSION = "3.7.3"/);
 });

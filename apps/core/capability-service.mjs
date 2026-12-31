@@ -1,4 +1,4 @@
-import { constants, existsSync } from 'node:fs';
+import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +24,12 @@ import {
   ownBridgeToolDefinitions,
 } from './own-bridge.mjs';
 import { subagentToolDefinitions } from './subagent-tools.mjs';
-import { ConnectorStore, githubToolDefinitions } from './connectors.mjs';
+import {
+  ConnectorStore,
+  githubToolDefinitions,
+  resolveTestGateRoot,
+  ownSourceRoot,
+} from './connectors.mjs';
 import {
   SYSTEM_BRIDGE_PROTOCOL_VERSION,
   CAPABILITY_SCHEMA_VERSION,
@@ -380,24 +385,25 @@ export async function createCapabilityService(options) {
         ? { runTests: options.connectorRunTests }
         : process.env.MAIGENT_EMBEDDED_ANDROID === '1'
           ? {
-              runTests: async (cwd, { timeoutMs = 600_000 } = {}) => {
-                // Project root may have tests/ but no
-                // scripts/run-tests.mjs (3.6.5): run the slot's
-                // formal entry against the project tree via
-                // --root. No tests/ either: honest block, never
-                // substitute the slot's own suite (recursion).
-                const slotRoot = path.resolve(
-                  path.dirname(fileURLToPath(import.meta.url)),
-                  '..',
-                  '..',
-                );
-                if (!existsSync(path.join(cwd, 'tests'))) {
+              runTests: async (
+                cwd,
+                { timeoutMs = 600_000, allowOwnRootFallback = false } = {},
+              ) => {
+                // Resolve the source tree from the project
+                // directory (3.7.3): nested M-Aigent/, an ancestor
+                // source root, or — for a self-repair push to the
+                // MAI repo — the running slot's own source root.
+                // The slot's formal entry runs against that tree
+                // via --root. No tree at all: honest block.
+                const slotRoot = ownSourceRoot();
+                const testRoot = resolveTestGateRoot(cwd, { allowOwnRootFallback });
+                if (!testRoot) {
                   return {
                     ok: false,
-                    output: '项目根没有 tests/，测试门槛无法执行。已取消推送。',
+                    output:
+                      '项目目录及其 M-Aigent 子目录/上级目录都没有 tests/，测试门槛无法执行。已取消推送（不会静默跳过）。',
                   };
                 }
-                const testRoot = cwd;
                 let envelope;
                 try {
                   envelope = await ownBridgeClient.invoke('host.node.exec', {
@@ -429,7 +435,7 @@ export async function createCapabilityService(options) {
                     ok: false,
                     output: `${output}\n测试超时（${Math.round(timeoutMs / 1000)} 秒）已被终止，已取消推送。`.slice(-8000),
                   };
-                return { ok: value.exitCode === 0, output };
+                return { ok: value.exitCode === 0, output, testRoot };
               },
             }
           : {}),

@@ -41,6 +41,11 @@ export const CONNECTOR_DECLARATIONS = Object.freeze([
     ]),
     configFields: Object.freeze([
       Object.freeze({ key: 'repo', label: '仓库（owner/name）', default: '2914508819/M-Aigent' }),
+      Object.freeze({
+        key: 'testGate',
+        label: '测试门槛（auto 必跑 / skip 用户明确跳过）',
+        default: 'auto',
+      }),
     ]),
     tools: Object.freeze([
       Object.freeze({ name: 'github_status', label: 'GitHub 仓库状态', risk: 'read' }),
@@ -184,6 +189,8 @@ export class ConnectorStore {
           throw failure(400, 'INVALID_CONNECTOR_PATCH', `config 不接受 ${key} 字段。`);
         if (typeof value !== 'string' || value.length > 256)
           throw failure(400, 'INVALID_CONNECTOR_PATCH', `config.${key} 应为字符串。`);
+        if (key === 'testGate' && value && !['auto', 'skip'].includes(value.trim()))
+          throw failure(400, 'INVALID_CONNECTOR_PATCH', '测试门槛只能是 auto 或 skip。');
         if (key === 'repo' && value && !REPO_RE.test(value.trim()))
           throw failure(400, 'INVALID_CONNECTOR_PATCH', '仓库应为 owner/name 格式。');
       }
@@ -274,36 +281,91 @@ export function scanForSecrets(files, ownSecrets = []) {
   return hits;
 }
 
-// Test gate (3.6.2): spawn the formal platform-aware entry with
-// the current Node binary — Android has no npm, and `npm test`
-// on desktop delegates to the same script. No bypass switch:
-// spawn failure, timeout and non-zero exit all block the push.
-export function defaultRunTests(cwd, { timeoutMs = 600_000 } = {}) {
+// Test gate (3.6.2, root resolution 3.7.3): spawn the formal
+// platform-aware entry with the current Node binary — Android has
+// no npm, and `npm test` on desktop delegates to the same script.
+// No bypass switch: spawn failure, timeout and non-zero exit all
+// block the push. The only skip is the user-set connector config
+// testGate=skip (settings UI only; the AI cannot set it), and a
+// skipped gate is reported as skipped, never as tests run.
+export const SELF_REPO = '2914508819/M-Aigent';
+export const ownSourceRoot = () =>
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+const hasTestTree = (dir) =>
+  Boolean(dir) &&
+  (existsSync(path.join(dir, 'tests')) ||
+    existsSync(path.join(dir, 'scripts', 'run-tests.mjs')));
+
+/**
+ * Find the source tree whose tests gate a push, starting from the
+ * conversation's project directory (3.7.3). The project directory
+ * is a workspace folder, not necessarily a source root: the MAI
+ * source may sit nested under it (project/M-Aigent, the unpack
+ * layout) or the project may be a subdirectory of the source.
+ * When the push target is MAI itself and no project tree is found,
+ * the running slot's own source root is the tree under repair, so
+ * its tests are the gate. For any other repo there is no fallback:
+ * running MAI's suite would prove nothing about that push.
+ */
+export function resolveTestGateRoot(cwd, { allowOwnRootFallback = false } = {}) {
+  const candidates = [];
+  if (typeof cwd === 'string' && cwd) {
+    const base = path.resolve(cwd);
+    candidates.push(base, path.join(base, 'M-Aigent'));
+    let parent = path.dirname(base);
+    while (parent !== path.dirname(parent)) {
+      candidates.push(parent, path.join(parent, 'M-Aigent'));
+      parent = path.dirname(parent);
+    }
+  }
+  for (const candidate of candidates) if (hasTestTree(candidate)) return candidate;
+  if (allowOwnRootFallback) {
+    const own = ownSourceRoot();
+    if (hasTestTree(own)) return own;
+  }
+  return null;
+}
+
+export function defaultRunTests(
+  cwd,
+  { timeoutMs = 600_000, allowOwnRootFallback = false } = {},
+) {
   return new Promise((resolve) => {
-    // Project tree may lack scripts/run-tests.mjs (3.6.5): fall
-    // back to this package's formal entry with --root pointing at
-    // the project, provided the project has tests/. No entry and
-    // no tests = honest block (never run this package's own suite
-    // as a substitute — that recurses when the gate itself is
-    // under test).
-    const ownRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const ownScript = path.join(ownRoot, 'scripts', 'run-tests.mjs');
-    const projectScript = path.join(cwd, 'scripts', 'run-tests.mjs');
-    const hasProjectScript = existsSync(projectScript);
-    if (!hasProjectScript && !existsSync(path.join(cwd, 'tests'))) {
+    const testRoot = resolveTestGateRoot(cwd, { allowOwnRootFallback });
+    if (!testRoot) {
       resolve({
         ok: false,
-        output: '项目根没有 scripts/run-tests.mjs，也没有 tests/，测试门槛无法执行。已取消推送。',
+        output:
+          '项目目录及其 M-Aigent 子目录/上级目录都没有 tests/ 或 scripts/run-tests.mjs，' +
+          '测试门槛无法执行。已取消推送（不会静默跳过；无测试项目请用户在「工具 → 连接器」把测试门槛设为 skip）。',
       });
       return;
     }
-    const script = hasProjectScript ? projectScript : ownScript;
-    const testRoot = cwd;
+    // Recursion guard: the gate spawning this package's own suite
+    // from inside that suite would nest forever. The marker is set
+    // on every gate spawn; a nested gate on the same root blocks
+    // honestly instead of recursing.
+    if (
+      process.env.MAIGENT_CONNECTOR_TEST_GATE === '1' &&
+      testRoot === ownSourceRoot()
+    ) {
+      resolve({
+        ok: false,
+        output: '测试门槛已在运行中，拒绝嵌套执行自身测试套件。已取消推送。',
+      });
+      return;
+    }
+    const projectScript = path.join(testRoot, 'scripts', 'run-tests.mjs');
+    const script = existsSync(projectScript)
+      ? projectScript
+      : path.join(ownSourceRoot(), 'scripts', 'run-tests.mjs');
     let child;
     try {
       child = spawn(process.execPath, [script, '--root', testRoot], {
         cwd: testRoot,
         shell: false,
+        env: { ...process.env, MAIGENT_CONNECTOR_TEST_GATE: '1' },
       });
     } catch (error) {
       resolve({
@@ -318,7 +380,7 @@ export function defaultRunTests(cwd, { timeoutMs = 600_000 } = {}) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      resolve({ ...result, testRoot });
     };
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
@@ -507,15 +569,30 @@ export function githubToolDefinitions({
             `推送已拦截，疑似密钥：${hits.map((hit) => `${hit.path}（${hit.reason}）`).join('、')}。先清掉再推。`,
             { knownFailure: true },
           );
-        // Test gate: a red suite never reaches main.
+        // Test gate: a red suite never reaches main, and an
+        // unresolvable project directory never silently skips it
+        // (3.7.3: directory empty used to bypass the gate). The
+        // only skip is the user-set testGate=skip config, reported
+        // as skipped in the result.
         const directory = await resolveProjectDirectory?.(context.projectId);
-        if (directory) {
-          const result = await runTests(directory);
-          if (!result.ok)
+        const gateSkipped = config.testGate === 'skip';
+        let gateResult = null;
+        if (!gateSkipped) {
+          if (typeof directory !== 'string' || !directory)
             throw failure(
               409,
               'GITHUB_TESTS_FAILED',
-              `测试未通过，已取消推送。测试输出尾部：\n${String(result.output ?? '').slice(-2000)}`,
+              '无法确定当前项目目录，测试门槛无法执行，已取消推送（不会静默跳过）。',
+              { knownFailure: true },
+            );
+          gateResult = await runTests(directory, {
+            allowOwnRootFallback: repo === SELF_REPO,
+          });
+          if (!gateResult.ok)
+            throw failure(
+              409,
+              'GITHUB_TESTS_FAILED',
+              `测试未通过，已取消推送。测试输出尾部：\n${String(gateResult.output ?? '').slice(-2000)}`,
               { knownFailure: true },
             );
         }
@@ -560,7 +637,9 @@ export function githubToolDefinitions({
           message: commitMessage,
           files: files.map((file) => file.path),
           deletions,
-          testsRun: Boolean(directory),
+          testsRun: !gateSkipped,
+          testGate: gateSkipped ? 'skipped-by-user-config' : 'passed',
+          ...(gateResult?.testRoot ? { testRoot: gateResult.testRoot } : {}),
         };
       },
     },

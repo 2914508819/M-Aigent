@@ -46,9 +46,9 @@ test('shim setsid so timeout can kill the whole child group', () => {
 });
 
 test('version single source 3.6.8 / 367', () => {
-  assert.equal(pkg.version, '3.7.3');
-  assert.match(gradle, /versionCode = 373/);
-  assert.match(gradle, /versionName = "3\.7\.3"/);
-  assert.match(manifest, /android:versionCode="373"/);
-  assert.match(manifest, /android:versionName="3\.7\.3"/);
+  assert.equal(pkg.version, '3.7.4');
+  assert.match(gradle, /versionCode = 374/);
+  assert.match(gradle, /versionName = "3\.7\.4"/);
+  assert.match(manifest, /android:versionCode="374"/);
+  assert.match(manifest, /android:versionName="3\.7\.4"/);
 });

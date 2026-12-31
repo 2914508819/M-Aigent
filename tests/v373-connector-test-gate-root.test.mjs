@@ -158,14 +158,14 @@ test('Android gate runner resolves the same tree (capability-service contract)',
   assert.match(connectors, /MAIGENT_CONNECTOR_TEST_GATE/);
 });
 
-test('版本单一源 3.7.3 / 373，组件不升版 0.2.5.6', () => {
+test('版本单一源 3.7.4 / 374，组件不升版 0.2.5.6', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.3');
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 373/);
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.3"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="373"/);
+  assert.equal(pkg.version, '3.7.4');
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 374/);
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.4"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode="374"/);
   assert.match(
     read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.3"/,
+    /APP_VERSION = "3\.7\.4"/,
   );
 });

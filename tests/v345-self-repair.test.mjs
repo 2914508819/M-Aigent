@@ -38,13 +38,13 @@ test('local_update tools: inspect/install/status + resume record', async () => {
     async invoke(capability, args) {
       calls.push([capability, args]);
       if (capability.endsWith('inspect'))
-        return { ok: true, value: { sha256: 'a'.repeat(64), targetVersion: '3.7.3' } };
+        return { ok: true, value: { sha256: 'a'.repeat(64), targetVersion: '3.7.4' } };
       if (capability.endsWith('install'))
         return {
           ok: true,
-          value: { state: 'installed-pending-boot', targetVersion: '3.7.3', buildId: 'b1' },
+          value: { state: 'installed-pending-boot', targetVersion: '3.7.4', buildId: 'b1' },
         };
-      return { ok: true, value: { activeVersion: '3.7.3', pendingBoot: false } };
+      return { ok: true, value: { activeVersion: '3.7.4', pendingBoot: false } };
     },
   };
   const tools = localUpdateToolDefinitions({
@@ -55,7 +55,7 @@ test('local_update tools: inspect/install/status + resume record', async () => {
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   const ctx = { conversationId: 'c1', projectId: 'p1', callId: 'x' };
   const info = await byName.local_update_inspect.execute({ path: 'update.tar.gz' }, ctx);
-  assert.equal(info.targetVersion, '3.7.3');
+  assert.equal(info.targetVersion, '3.7.4');
   assert.equal(byName.local_update_install.requiresApproval, true);
   const installed = await byName.local_update_install.execute(
     { path: 'update.tar.gz', sha256: 'A'.repeat(64), taskNote: '修完继续' },
@@ -67,7 +67,7 @@ test('local_update tools: inspect/install/status + resume record', async () => {
   assert.equal(saved.taskNote, '修完继续');
   assert.equal(saved.state, 'installed-pending-boot');
   const status = await byName.local_update_status.execute({}, ctx);
-  assert.equal(status.host.activeVersion, '3.7.3');
+  assert.equal(status.host.activeVersion, '3.7.4');
   assert.equal(status.saved.buildId, 'b1');
   await assert.rejects(
     byName.local_update_inspect.execute({ path: '../escape.tar.gz' }, ctx),
@@ -94,11 +94,11 @@ test('host: node-exec process, local update, buildId confirm', async () => {
 
 test('version pin 3.6.8 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.3');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 373/);
-  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="373"/);
+  assert.equal(pkg.version, '3.7.4');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 374/);
+  assert.match(await read('android/app/src/main/AndroidManifest.xml'), /versionCode="374"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.3"/,
+    /APP_VERSION = "3\.7\.4"/,
   );
 });

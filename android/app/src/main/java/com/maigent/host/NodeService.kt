@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import org.json.JSONObject
@@ -40,19 +41,84 @@ class NodeService : Service() {
         try {
             val lock = File(Components.dataDir(this), "magpie/.magpie-runtime.lock")
             if (!lock.isFile) return
-            val childPid = JSONObject(lock.readText()).optInt("childPid", -1)
+            val record = JSONObject(lock.readText())
+            // 3.7.4: only our own lock. A late onDestroy from the old
+            // :node process must not kill the fresh service's Magpie
+            // child or delete its lock (double instance / DATA_BUSY).
+            if (record.optInt("pid", -1) != Process.myPid()) return
+            val token = record.optString("token", "")
+            val childPid = record.optInt("childPid", -1)
             if (childPid <= 1) return
             val cmdline = try {
                 File("/proc/$childPid/cmdline").readText()
             } catch (_: Throwable) {
                 ""
             }
+            val childStartTicks = record.optLong("childStartTicks", -1L)
+            val ticksMatch = childStartTicks > 0 &&
+                procStartTicks(childPid) == childStartTicks
             // Never signal a reused pid.
-            if (!cmdline.contains("magpie") && !cmdline.contains("linker64")) return
+            if (!cmdline.contains("/magpie") && !cmdline.contains("linker64") && !ticksMatch) return
             Os.kill(childPid, OsConstants.SIGTERM)
-            lock.delete()
+            if (!waitChildDead(childPid, 1500)) {
+                try {
+                    Os.kill(childPid, OsConstants.SIGKILL)
+                } catch (_: Throwable) {
+                }
+                waitChildDead(childPid, 1000)
+            }
+            // Delete the lock only once the child is verified dead
+            // and the record is still ours. Otherwise leave it: the
+            // next start sees a dead owner and reclaims the lock and
+            // the orphan child itself. Deleting it while the child
+            // lives lets a second Magpie onto the same data dir.
+            if (isChildDead(childPid)) {
+                val current = try {
+                    JSONObject(lock.readText())
+                } catch (_: Throwable) {
+                    null
+                }
+                if (current != null &&
+                    current.optInt("pid", -1) == Process.myPid() &&
+                    current.optString("token", "") == token
+                ) {
+                    lock.delete()
+                }
+            }
         } catch (_: Throwable) {
         }
+    }
+
+    private fun procStartTicks(pid: Int): Long {
+        return try {
+            val stat = File("/proc/$pid/stat").readText()
+            // Field 22 overall; after the parenthesised comm the
+            // remaining fields start at field 3, so index 19.
+            stat.substring(stat.lastIndexOf(") ") + 2)
+                .split(" ").getOrNull(19)?.toLongOrNull() ?: -1L
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    private fun isChildDead(pid: Int): Boolean {
+        return try {
+            val stat = File("/proc/$pid/stat").readText()
+            val state = stat.substring(stat.lastIndexOf(") ") + 2)
+                .split(" ").firstOrNull()
+            state == "Z" || state == "X" || state == "x"
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun waitChildDead(pid: Int, budgetMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + budgetMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isChildDead(pid)) return true
+            Thread.sleep(100)
+        }
+        return isChildDead(pid)
     }
 
     override fun onCreate() {

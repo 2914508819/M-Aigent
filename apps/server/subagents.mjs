@@ -68,6 +68,15 @@ export class SubagentManager {
   #onError;
   #records = [];
   #live = new Map(); // id -> { controller, inbox: string[], promise }
+  // Run promises tracked until handoff + discard settle (3.7.7).
+  // #live is deleted before persist/handoff so status/concurrency
+  // free up at terminal state, but closeAll must not mistake that
+  // for "nothing in flight": on a slow phone the handoff append
+  // was still running when shutdown closed the chat store under
+  // it (CHAT_STORE_CLOSED, handoff lost, gate red on device while
+  // desktop finished fast enough to stay green).
+  #settling = new Set();
+  #closing = false;
   #queue = Promise.resolve();
   #initialized = false;
 
@@ -225,6 +234,8 @@ export class SubagentManager {
     fastMode,
     unattended,
   }) {
+    if (this.#closing)
+      throw failure(503, 'SUBAGENT_SHUTTING_DOWN', '服务正在关闭，不能再派子代理。');
     const text = typeof task === 'string' ? task.trim() : '';
     if (!text || text.length > 4000)
       throw failure(400, 'INVALID_SUBAGENT_TASK', '子代理任务说明应为 1–4000 字的自包含说明。');
@@ -275,6 +286,8 @@ export class SubagentManager {
 
   /** Append an instruction: queued into the live run, or a new turn. */
   async send(id, message) {
+    if (this.#closing)
+      throw failure(503, 'SUBAGENT_SHUTTING_DOWN', '服务正在关闭，不能再追加子会话。');
     const text = typeof message === 'string' ? message.trim() : '';
     if (!text || text.length > 4000)
       throw failure(400, 'INVALID_SUBAGENT_MESSAGE', '追加指令应为 1–4000 字。');
@@ -394,11 +407,19 @@ export class SubagentManager {
       }
     })();
     live.promise.catch(() => {});
+    this.#settling.add(live.promise);
+    void live.promise.finally(() => this.#settling.delete(live.promise));
   }
 
   async closeAll() {
+    // No new runs once closing: a spawn/send landing mid-shutdown
+    // would hand off into a chat store that is about to close.
+    this.#closing = true;
     for (const live of this.#live.values()) live.controller.abort();
-    await Promise.allSettled([...this.#live.values()].map((live) => live.promise));
+    // Wait for handoff/discard too, not just the runner: #live
+    // empties at terminal state, before onHandoff persists.
+    while (this.#settling.size)
+      await Promise.allSettled([...this.#settling]);
   }
 }
 

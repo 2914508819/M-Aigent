@@ -210,13 +210,13 @@ test('spawn tool exposes kind with ephemeral default guidance', () => {
   assert.match(spawn.description, /最多 3 个子会话同时运行/);
 });
 
-test('版本单一源 3.7.6 / 375，组件不升版 0.2.5.6', () => {
+test('版本单一源 3.7.7 / 375，组件不升版 0.2.5.6', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.6');
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 376/);
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.6"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode=\"376\"/);
+  assert.equal(pkg.version, '3.7.7');
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 377/);
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.7"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode=\"377\"/);
   const comps = read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.7\.6"/);
+  assert.match(comps, /APP_VERSION = "3\.7\.7"/);
   assert.match(comps, /VERSION = "0\.2\.5\.6"/);
 });

@@ -1,4 +1,4 @@
-// 3.7.6: connector gate on device found tests but failed —
+// 3.7.7: connector gate on device found tests but failed —
 // no git, and routing.test.tsx could not load react. Root
 // cause: resolveTestGateRoot picked a stale unpacked M-Aigent/
 // tree inside the project workspace (old tests predating the
@@ -84,14 +84,14 @@ test('android-build: deps-present requires react and react-dom', () => {
   assert.match(build, /\[\.\.\.serverDeps, \.\.\.testDeps, \.\.\.gateDeps\]/);
 });
 
-test('version pin 3.7.6', () => {
+test('version pin 3.7.7', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.6');
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3.7\.6"/);
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 376/);
+  assert.equal(pkg.version, '3.7.7');
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3.7\.7"/);
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 377/);
   assert.match(
     read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.6"/,
+    /APP_VERSION = "3\.7\.7"/,
   );
-  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.6');
+  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.7');
 });

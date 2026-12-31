@@ -53,6 +53,7 @@ export interface StreamingToolStep {
   status: 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'denied' | 'timeout';
   durationMs?: number;
   summary?: string;
+  progress?: string;
 }
 export interface PendingApproval extends ApprovalRequestEvent {
   deciding?: boolean;
@@ -850,6 +851,7 @@ export function useConversations({
                           argumentsSummary: event.argumentsSummary ?? '',
                           risk: event.risk ?? 'write',
                           status: event.status,
+                          progress: event.progress,
                         },
                       ],
                   timeline: exists

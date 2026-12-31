@@ -299,7 +299,7 @@ class BridgeServer(private val context: Context) {
         if (Build.VERSION.SDK_INT < 30) {
             return fail("NODE_EXEC_UNSUPPORTED", "此 Android 版本（API ${Build.VERSION.SDK_INT}）无法核实独立 Node 进程原生退出，已拒绝启动。")
         }
-        val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 900_000) // 3.6.3: full-suite test gate on phone needs >5min
+        val timeoutMs = args.optLong("timeoutMs", 60_000).coerceIn(1_000, 1_860_000) // 3.7.6: 1800s connector test gate + margin
         synchronized(nodeExecLock) {
             if (nodeExecIdentityUnknown) return fail("NODE_EXEC_EXIT_UNVERIFIED", "上一任务退出未核实，已停止后续启动；需人工诊断。")
             if (nodeExecBusy) return fail("NODE_EXEC_BUSY", "已有独立 Node 任务在跑，等它结束再试。")

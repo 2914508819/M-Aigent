@@ -11,7 +11,7 @@ import {
 // Server-side agent loop: model -> tool calls -> approval -> execution ->
 // tool outputs -> model, until a final text reply or the step cap.
 // SSE contract (frontend consumes these):
-//   tool_call        { callId, name, argumentsSummary, risk, status }
+//   tool_call        { callId, name, argumentsSummary, risk, status, progress? }
 //   approval_request { approvalId, callId, name, arguments, summary, risk, expiresAt }
 //   tool_result      { callId, name, status, durationMs, summary }
 //   tools_fallback   { reason }  (gateway rejected tools; plain chat reply)
@@ -761,7 +761,7 @@ export async function runAgentLoop({
     // approval segment (if any) follows it, and the next round's text
     // lands after both.
     let toolSegment = null;
-    const announceTool = (status) => {
+    const announceTool = (status, progress) => {
       if (!toolSegment) {
         toolSegment = {
           type: 'tool',
@@ -774,12 +774,14 @@ export async function runAgentLoop({
       } else {
         toolSegment.status = status;
       }
+      if (progress) toolSegment.progress = progress;
       sendEvent('tool_call', {
         callId,
         name: displayName,
         argumentsSummary: summary,
         risk,
         status,
+        ...(progress ? { progress } : {}),
       });
     };
     const finish = async (status, output, detailSummary) => {
@@ -978,7 +980,11 @@ export async function runAgentLoop({
         : tool.timeoutMs === null
           ? null
           : Number.isSafeInteger(tool.timeoutMs)
-            ? Math.min(120_000, tool.timeoutMs)
+            ? // Declared long tools (github_push test gate,
+              // local update install) keep their budget; the
+              // old 120s cap made the gate outlive the call
+              // and lose its result (3.7.6).
+              Math.min(2_100_000, tool.timeoutMs)
             : 120_000;
     const onAbort = () => {
       capabilities.runtime.cancel(callId, conversationId).catch(() => {});
@@ -992,6 +998,7 @@ export async function runAgentLoop({
         tool: tool.reference,
         arguments: args,
         timeoutMs,
+        onProgress: ({ text }) => announceTool('running', text),
       });
     } catch (error) {
       // Preflight validation / not-found errors surface as throws.
@@ -1026,6 +1033,50 @@ export async function runAgentLoop({
         ? value
         : null;
     const payload = envelope ? envelope.value : value;
+    // Late-result delivery (3.7.6): response deadline expired
+    // but dispatched work is still running (state
+    // outcome_unknown). Keep observing the original call; when
+    // it settles, persist a late tool log with the detail tail
+    // and push a tool_result update to the still-open stream.
+    // Never replay.
+    if (result.state === 'outcome_unknown') {
+      void capabilities.runtime
+        .whenSettled(callId, conversationId)
+        .then(async (late) => {
+          if (!late || late.state === 'outcome_unknown') return;
+          const lateStatus =
+            late.state === 'succeeded' ? 'succeeded' : late.state === 'cancelled' ? 'denied' : 'failed';
+          const lateSummary = redactText(
+            `晚到结果：${late.state}${late.errorCode ? ` ${late.errorCode}` : ''}`,
+            300,
+          );
+          if (toolSegment) {
+            toolSegment.status = lateStatus;
+            toolSegment.summary = lateSummary;
+            delete toolSegment.progress;
+          }
+          sendEvent('tool_result', {
+            callId,
+            name: displayName,
+            status: lateStatus,
+            durationMs: Date.now() - startedAt,
+            summary: lateSummary,
+            late: true,
+          });
+          await capabilities.recordToolLog({
+            conversationId,
+            callId,
+            tool: displayName,
+            kind: tool?.kind ?? 'builtin',
+            status: lateStatus,
+            durationMs: Date.now() - startedAt,
+            argumentsSummary: summary,
+            summary: lateSummary,
+            detail: late.detail ?? late.error?.message ?? '',
+          });
+        })
+        .catch(() => { /* journal detail remains the record */ });
+    }
     if (result.state === 'succeeded' && value?.timedOut === true) {
       return finish('timeout', toolOutputText(value), `命令超时（${value.timeoutMs ?? ''}ms）`);
     }

@@ -79,6 +79,14 @@ export function redactText(value, maxLength = 240) {
   return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
 }
 
+/** Mask likely secrets, keep line breaks (gate output tails, 3.7.6). */
+export function redactMultiline(value, maxLength = 4000) {
+  let text = String(value ?? '');
+  for (const pattern of SECRET_PATTERNS) text = text.replace(pattern, '<redacted>');
+  text = text.replace(/\r\n/g, '\n').trim();
+  return text.length > maxLength ? `…${text.slice(-maxLength)}` : text;
+}
+
 function summarizeValue(key, value) {
   if (SECRET_KEY.test(key)) return '<redacted>';
   if (typeof value === 'string') {
@@ -443,6 +451,11 @@ export class ToolSettingsStore {
       durationMs: Number.isFinite(entry.durationMs) ? Math.round(entry.durationMs) : null,
       argumentsSummary: redactText(entry.argumentsSummary ?? '', 300),
       summary: redactText(entry.summary ?? '', 300),
+      // Late/gate detail (3.7.6): bounded multiline tail so a
+      // failure that lands after the conversation moved on is
+      // still diagnosable from the persisted log.
+      ...(typeof entry.callId === 'string' ? { callId: entry.callId.slice(0, 128) } : {}),
+      ...(entry.detail ? { detail: redactMultiline(entry.detail, 4000) } : {}),
     };
     return this.#serialize(async () => {
       const logs = [...(await this.#loadLogs()), safe].slice(-MAX_TOOL_LOGS);

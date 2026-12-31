@@ -644,7 +644,10 @@ export async function createApp(options = {}) {
         const exists = live.toolSteps.some((step) => step.callId === data.callId);
         if (exists) {
           for (const step of live.toolSteps)
-            if (step.callId === data.callId) step.status = data.status;
+            if (step.callId === data.callId) {
+              step.status = data.status;
+              if (data.progress) step.progress = data.progress;
+            }
         } else {
           live.toolSteps.push({
             callId: data.callId,
@@ -652,6 +655,7 @@ export async function createApp(options = {}) {
             argumentsSummary: data.argumentsSummary ?? '',
             risk: data.risk ?? 'write',
             status: data.status,
+            ...(data.progress ? { progress: data.progress } : {}),
           });
           live.timeline.push({ kind: 'tool', callId: data.callId });
         }
@@ -661,6 +665,7 @@ export async function createApp(options = {}) {
           step.status = data.status;
           step.durationMs = data.durationMs;
           step.summary = data.summary;
+          delete step.progress;
           // Island latch (3.2.2): background-tasks keeps a finished
           // screen/vscreen step's island state for a few seconds.
           step.endedAt = Date.now();

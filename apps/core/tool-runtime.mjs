@@ -1,6 +1,14 @@
 import { AppError } from '../server/errors.mjs';
 import { compileSchema, fields, fingerprint, freeze, identifier, snapshot } from './validation.mjs';
 
+// Declared long tools (connector test gate, local update
+// install) carry their own budget up to this ceiling; the
+// default response budget stays 120s. Pre-3.7.6 every numeric
+// budget was capped at 120s in the agent loop and rejected
+// above it here, so a 600s test gate always outlived its tool
+// call and its result landed detached with the output lost.
+export const MAX_TOOL_TIMEOUT_MS = 2_100_000;
+
 function reference(value) {
   if (value?.kind === 'builtin') {
     fields(value, ['kind', 'toolId'], '自带工具引用');
@@ -95,22 +103,28 @@ export class ToolRuntime {
 
   async invoke(payload) {
     if (this.closed) throw new AppError(503, 'TOOL_RUNTIME_CLOSED', '工具运行时已关闭。');
-    fields(payload, ['callId', 'conversationId', 'tool', 'arguments', 'timeoutMs'], '工具调用');
+    fields(
+      payload,
+      ['callId', 'conversationId', 'tool', 'arguments', 'timeoutMs', 'onProgress'],
+      '工具调用',
+    );
+    if (payload.onProgress !== undefined && typeof payload.onProgress !== 'function')
+      throw new AppError(400, 'INVALID_TOOL_PROGRESS', 'onProgress 应为函数。');
     const callId = identifier(payload.callId, 'callId');
     const conversationId = identifier(payload.conversationId, 'conversationId');
     const tool = reference(payload.tool);
     const args = freeze(snapshot(payload.arguments));
-    // timeoutMs: null means uncapped (blocking tools like host ask);
-    // numbers stay within the 120s ceiling.
+    // timeoutMs: null means uncapped (blocking tools like host
+    // ask); numbers stay within the declared-long-tool ceiling.
     const timeoutMs = payload.timeoutMs === undefined ? this.timeoutMs : payload.timeoutMs;
     if (
       timeoutMs !== null &&
-      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000)
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TOOL_TIMEOUT_MS)
     )
       throw new AppError(
         400,
         'INVALID_TOOL_TIMEOUT',
-        '工具超时请填写 1–120000 毫秒，或 null 表示不设上限。',
+        `工具超时请填写 1–${MAX_TOOL_TIMEOUT_MS} 毫秒，或 null 表示不设上限。`,
       );
     const context = await this.resolveContext(conversationId);
     if (this.closed) throw new AppError(503, 'TOOL_RUNTIME_CLOSED', '工具运行时已关闭。');
@@ -150,7 +164,7 @@ export class ToolRuntime {
     const controller = new AbortController();
     const entry = { controller, promise: null, dispatched: false };
     this.active.set(callId, entry);
-    entry.promise = this._run({ callId, tool, args, timeoutMs, context, controller, entry });
+    entry.promise = this._run({ callId, tool, args, timeoutMs, context, controller, entry, onProgress: payload.onProgress });
     try {
       await entry.promise;
       return { ...this._view(callId), replayed: false };
@@ -187,7 +201,19 @@ export class ToolRuntime {
 
   async _execute(input) {
     const { callId, tool, args, context, prepared, controller, timeoutMs, entry } = input;
-    const executionContext = { ...context, callId, signal: controller.signal, timeoutMs };
+    const executionContext = {
+      ...context,
+      callId,
+      signal: controller.signal,
+      timeoutMs,
+      // Live progress for long tools (test gate heartbeat);
+      // best-effort, never throws into the tool.
+      reportProgress: (text) => {
+        try {
+          input.onProgress?.({ callId, text: String(text ?? '').slice(0, 300) });
+        } catch { /* progress is visibility only */ }
+      },
+    };
     if (controller.signal.aborted || this.closed) return this._aborted(input);
     // Recheck visibility before invoking the captured implementation.
     if (tool.kind === 'builtin' && this.builtins.get(tool.toolId) !== prepared)
@@ -338,6 +364,12 @@ export class ToolRuntime {
     this.journal.update(callId, {
       state: detached.state,
       ...(detached.error ? { errorCode } : {}),
+      // Bounded error detail persisted with the call (3.7.6):
+      // a gate failure landing after the conversation timed
+      // out keeps its output tail instead of bare error_code.
+      ...(detached.error?.message
+        ? { detail: String(detached.error.message).slice(-4000) }
+        : {}),
     });
     this.results.delete(callId);
     this.results.set(callId, detached);
@@ -358,6 +390,20 @@ export class ToolRuntime {
     const record = this.journal.get(callId);
     if (record.sessionId !== conversationId)
       throw new AppError(404, 'TOOL_CALL_NOT_FOUND', '此会话没有对应的工具调用。');
+    return this._view(callId);
+  }
+
+  /**
+   * Late-result delivery (3.7.6): resolves with the final view
+   * once the dispatched work actually settles, even if the
+   * response deadline already expired and the caller moved on.
+   * Never replays the call.
+   */
+  async whenSettled(callId, conversationId) {
+    const view = await this.getCall(callId, conversationId);
+    const pending = this.inFlight.get(callId);
+    if (!pending) return view;
+    await pending.promise.catch(() => {});
     return this._view(callId);
   }
 

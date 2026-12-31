@@ -104,14 +104,14 @@ test('3.7.2: pull staging prunes retired dsha files', async () => {
   assert.equal((sourcePull.match(/pruneRetired\(staging\)/g) ?? []).length, 2);
 });
 
-test('version pins 3.7.5 / 375', async () => {
+test('version pins 3.7.6 / 375', async () => {
   const read = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8');
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.5');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 375/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.5"/);
+  assert.equal(pkg.version, '3.7.6');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 376/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.6"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.5"/,
+    /APP_VERSION = "3\.7\.6"/,
   );
 });

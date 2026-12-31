@@ -29,6 +29,7 @@ import {
   githubToolDefinitions,
   resolveTestGateRoot,
   ownSourceRoot,
+  TEST_GATE_TIMEOUT_MS,
 } from './connectors.mjs';
 import {
   SYSTEM_BRIDGE_PROTOCOL_VERSION,
@@ -387,7 +388,12 @@ export async function createCapabilityService(options) {
           ? {
               runTests: async (
                 cwd,
-                { timeoutMs = 600_000, allowOwnRootFallback = false } = {},
+                {
+                  timeoutMs = TEST_GATE_TIMEOUT_MS,
+                  allowOwnRootFallback = false,
+                  onProgress = null,
+                  signal = null,
+                } = {},
               ) => {
                 // Resolve the source tree from the project
                 // directory (3.7.3): nested M-Aigent/, an ancestor
@@ -395,47 +401,89 @@ export async function createCapabilityService(options) {
                 // MAI repo — the running slot's own source root.
                 // The slot's formal entry runs against that tree
                 // via --root. No tree at all: honest block.
+                const startedAt = Date.now();
+                const stamp = (result) => ({
+                  ...result,
+                  durationMs: Date.now() - startedAt,
+                  startedAt: new Date(startedAt).toISOString(),
+                });
                 const slotRoot = ownSourceRoot();
                 const testRoot = resolveTestGateRoot(cwd, { allowOwnRootFallback });
                 if (!testRoot) {
-                  return {
+                  return stamp({
                     ok: false,
+                    exitCode: null,
+                    timedOut: false,
                     output:
                       '项目目录及其 M-Aigent 子目录/上级目录都没有 tests/，测试门槛无法执行。已取消推送（不会静默跳过）。',
-                  };
+                  });
                 }
+                // host.node.exec is one blocking invoke with no
+                // stdout stream, so progress is elapsed-time
+                // reporting (3.7.6) — the gate is visibly alive
+                // with its budget, not a silent multi-minute hang.
+                const progressTimer = setInterval(() => {
+                  try {
+                    onProgress?.(
+                      `已运行 ${Math.round((Date.now() - startedAt) / 1000)}s / 预算 ${Math.round(timeoutMs / 1000)}s（独立 Node 进程，输出在结束时回传）`,
+                    );
+                  } catch { /* visibility only */ }
+                }, 30_000);
+                progressTimer.unref?.();
                 let envelope;
                 try {
-                  envelope = await ownBridgeClient.invoke('host.node.exec', {
-                    argv: [
-                      path.join(slotRoot, 'scripts', 'run-tests.mjs'),
-                      '--root',
-                      testRoot,
-                    ],
-                    cwd: testRoot,
-                    timeoutMs,
-                  });
+                  envelope = await ownBridgeClient.invoke(
+                    'host.node.exec',
+                    {
+                      argv: [
+                        path.join(slotRoot, 'scripts', 'run-tests.mjs'),
+                        '--root',
+                        testRoot,
+                      ],
+                      cwd: testRoot,
+                      timeoutMs,
+                    },
+                    { signal },
+                  );
                 } catch (error) {
-                  return {
+                  return stamp({
                     ok: false,
+                    exitCode: null,
+                    timedOut: false,
+                    aborted: signal?.aborted === true,
+                    testRoot,
                     output: `测试无法启动（独立 Node 进程）：${error?.message ?? error}。已取消推送。`,
-                  };
+                  });
+                } finally {
+                  clearInterval(progressTimer);
                 }
                 if (!envelope?.ok)
-                  return {
+                  return stamp({
                     ok: false,
+                    exitCode: null,
+                    timedOut: false,
+                    testRoot,
                     output:
                       `测试无法启动（${envelope?.code ?? 'NODE_EXEC_FAILED'}）：` +
                       `${envelope?.output ?? '独立 Node 进程执行失败。'}已取消推送。`,
-                  };
+                  });
                 const value = envelope.value ?? {};
                 const output = [value.stdout, value.stderr].filter(Boolean).join('\n').slice(-8000);
                 if (value.timedOut)
-                  return {
+                  return stamp({
                     ok: false,
+                    exitCode: value.exitCode ?? null,
+                    timedOut: true,
+                    testRoot,
                     output: `${output}\n测试超时（${Math.round(timeoutMs / 1000)} 秒）已被终止，已取消推送。`.slice(-8000),
-                  };
-                return { ok: value.exitCode === 0, output, testRoot };
+                  });
+                return stamp({
+                  ok: value.exitCode === 0,
+                  exitCode: value.exitCode ?? null,
+                  timedOut: false,
+                  output,
+                  testRoot,
+                });
               },
             }
           : {}),
@@ -443,6 +491,25 @@ export async function createCapabilityService(options) {
       // desktop/no-host runs skip silently.
       notifyActivity: async (text) => {
         await ownBridgeClient.invoke('host.notify', { title: '连接器活动', text });
+      },
+      // Gate result persistence (3.7.6): root/exitCode/timedOut/
+      // duration + redacted output tail land in tool-logs.json
+      // even when the conversation already timed out — the
+      // 2026-12-31 probe failure left no output anywhere.
+      recordGateLog: async (gate) => {
+        await toolSettings.record({
+          conversationId: gate.conversationId,
+          callId: gate.callId,
+          tool: 'github_push',
+          kind: 'builtin',
+          status: gate.ok ? 'succeeded' : 'failed',
+          durationMs: gate.durationMs,
+          argumentsSummary: `testGate root=${gate.testRoot ?? '未知'}`,
+          summary:
+            `测试门槛${gate.ok ? '通过' : '未通过'} exitCode=${gate.exitCode ?? '无'} ` +
+            `timedOut=${gate.timedOut} aborted=${gate.aborted} startedAt=${gate.startedAt}`,
+          detail: gate.output,
+        });
       },
     }))
       runtime.registerBuiltin(definition);
@@ -575,10 +642,13 @@ export async function createCapabilityService(options) {
         Number.isSafeInteger(options.maxToolSteps) && options.maxToolSteps > 0
           ? options.maxToolSteps
           : null,
+      // 10min default (3.7.6): a 120s approval window expired
+      // while the user was away and ate into long-tool budgets;
+      // approval wait is before dispatch, not execution time.
       approvalTimeoutMs:
         Number.isSafeInteger(options.approvalTimeoutMs) && options.approvalTimeoutMs > 0
           ? Math.min(options.approvalTimeoutMs, 600_000)
-          : 120_000,
+          : 600_000,
     },
     toolCatalog,
     async getToolSettings() {

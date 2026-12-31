@@ -127,7 +127,7 @@ test('initialize/claim expose only the fixed public record and retain private sc
   initial.record.state = 'succeeded';
   assert.equal(j.get('call-one').state, 'queued', 'records are detached snapshots');
   inspect(f.databasePath, (db) => {
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
     assert.equal(db.prepare('PRAGMA application_id').get().application_id, APPLICATION_ID);
     assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
     assert.deepEqual(
@@ -313,6 +313,7 @@ test('only index/status persist; parameters, skills, requestState, credentials, 
     assert.deepEqual(Object.keys(row).sort(), [
       'call_id',
       'created_at',
+      'detail',
       'error_code',
       'fingerprint',
       'name',
@@ -381,7 +382,7 @@ test('existing zero-byte, corrupt, unversioned, wrong-version, foreign, and wron
       'wrong-version',
       async (f) => {
         await (await f.boot()).close();
-        inspect(f.databasePath, (db) => db.exec('PRAGMA user_version = 2;'), { readOnly: false });
+        inspect(f.databasePath, (db) => db.exec('PRAGMA user_version = 3;'), { readOnly: false });
       },
     ],
     [

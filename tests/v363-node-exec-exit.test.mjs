@@ -142,9 +142,9 @@ test('connector gate: Android routes via host.node.exec, timeouts raised', async
   assert.match(capability, /host\.node\.exec/);
   assert.match(capability, /'--root',\s*\n?\s*testRoot/);
   const bridge = await read('android/app/src/main/java/com/maigent/host/BridgeServer.kt');
-  assert.match(bridge, /coerceIn\(1_000, 900_000\)/);
+  assert.match(bridge, /coerceIn\(1_000, 1_860_000\)/);
   const ownBridge = await read('apps/core/own-bridge.mjs');
-  assert.match(ownBridge, /timeoutMs: 930_000/);
+  assert.match(ownBridge, /timeoutMs: 1_920_000/);
 });
 
 test('embedded bootstrap in sync + component stamp forces redownload', async () => {
@@ -157,16 +157,16 @@ test('embedded bootstrap in sync + component stamp forces redownload', async () 
   const components = await read('android/app/src/main/java/com/maigent/host/Components.kt');
   assert.match(components, /VERSION = "0\.2\.5\.6"/);
   assert.match(components, /\.component-version/);
-  assert.match(components, /APP_VERSION = "3\.7\.5"/);
+  assert.match(components, /APP_VERSION = "3\.7\.6"/);
 });
 
 test('版本单一源 3.6.8 / 365', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.5');
+  assert.equal(pkg.version, '3.7.6');
   const gradle = await read('android/app/build.gradle.kts');
-  assert.match(gradle, /versionCode = 375/);
-  assert.match(gradle, /versionName = "3\.7\.5"/);
+  assert.match(gradle, /versionCode = 376/);
+  assert.match(gradle, /versionName = "3\.7\.6"/);
   const manifest = await read('android/app/src/main/AndroidManifest.xml');
-  assert.match(manifest, /android:versionCode=\"375\"/);
-  assert.match(manifest, /android:versionName="3\.7\.5"/);
+  assert.match(manifest, /android:versionCode=\"376\"/);
+  assert.match(manifest, /android:versionName="3\.7\.6"/);
 });

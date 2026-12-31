@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { AppError } from '../server/errors.mjs';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const APPLICATION_ID = 0x544a4e4c; // TJNL
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const DIRECTORY = constants.O_DIRECTORY ?? 0;
@@ -36,9 +36,18 @@ const TABLE_SCHEMA = `CREATE TABLE tool_calls (
   state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'outcome_unknown', 'waiting_input')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  error_code TEXT
+  error_code TEXT,
+  detail TEXT
 ) STRICT`;
-const normalizeSchema = (value) => value.replace(/\s+/g, ' ').trim();
+// v1 (pre-3.7.6) had no detail column: a late gate failure was
+// recorded as bare state+error_code, output lost. v2 adds a
+// bounded detail tail; existing v1 databases migrate in place.
+const TABLE_SCHEMA_V1 = TABLE_SCHEMA.replace(',\n  detail TEXT', '');
+// Whitespace-insensitive around punctuation too: ALTER TABLE
+// rewrites the stored CREATE text with different spacing than
+// a fresh v2 create, and both must validate as the same schema.
+const normalizeSchema = (value) =>
+  value.replace(/\s+/g, ' ').replace(/\s*([(),])\s*/g, '$1').trim();
 const identity = (stat) => `${stat.dev}:${stat.ino}`;
 const fingerprintHash = (value) => createHash('sha256').update(value).digest('hex');
 const isText = (value) =>
@@ -80,6 +89,7 @@ function publicRecord(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     ...(row.error_code === null ? {} : { errorCode: row.error_code }),
+    ...(row.detail ? { detail: row.detail } : {}),
   };
 }
 
@@ -169,6 +179,13 @@ export class ToolJournal {
       this.db.exec(
         'PRAGMA trusted_schema = OFF; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;',
       );
+      if (before && this.db.prepare('PRAGMA user_version').get().user_version === 1) {
+        this._transaction(() => {
+          this.db.exec('ALTER TABLE tool_calls ADD COLUMN detail TEXT;');
+          this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+        });
+        this._validateDatabase();
+      }
       if (!before) {
         if (
           this.db.prepare('PRAGMA user_version').get().user_version !== 0 ||
@@ -270,18 +287,20 @@ export class ToolJournal {
 
   _validateDatabase() {
     this.db.exec('PRAGMA trusted_schema = OFF;');
+    const userVersion = this.db.prepare('PRAGMA user_version').get().user_version;
     if (
-      this.db.prepare('PRAGMA user_version').get().user_version !== SCHEMA_VERSION ||
+      ![1, SCHEMA_VERSION].includes(userVersion) ||
       this.db.prepare('PRAGMA application_id').get().application_id !== APPLICATION_ID
     )
       throw new Error('unsupported database identity or schema version');
     const schema = this.db
       .prepare("SELECT type, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
       .all();
+    const expected = userVersion === 1 ? TABLE_SCHEMA_V1 : TABLE_SCHEMA;
     if (
       schema.length !== 1 ||
       schema[0].type !== 'table' ||
-      normalizeSchema(schema[0].sql ?? '') !== normalizeSchema(TABLE_SCHEMA)
+      normalizeSchema(schema[0].sql ?? '') !== normalizeSchema(expected)
     )
       throw new Error('database schema does not match version');
     if (this.db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok')
@@ -294,7 +313,9 @@ export class ToolJournal {
         !isTimestamp(row.created_at) ||
         !isTimestamp(row.updated_at) ||
         row.updated_at < row.created_at ||
-        (row.error_code !== null && !isErrorCode(row.error_code))
+        (row.error_code !== null && !isErrorCode(row.error_code)) ||
+        (row.detail !== undefined && row.detail !== null &&
+          (typeof row.detail !== 'string' || row.detail.length > 4000))
       )
         throw new Error('invalid persisted tool call record');
     }
@@ -400,7 +421,10 @@ export class ToolJournal {
         !patch ||
         typeof patch !== 'object' ||
         !STATES.has(patch.state) ||
-        (patch.errorCode !== undefined && !isErrorCode(patch.errorCode))
+        (patch.errorCode !== undefined && !isErrorCode(patch.errorCode)) ||
+        (patch.detail !== undefined &&
+          patch.detail !== null &&
+          (typeof patch.detail !== 'string' || patch.detail.length > 4000))
       )
         throw invalidInput();
       return this._transaction(() => {
@@ -411,9 +435,9 @@ export class ToolJournal {
         ).toISOString();
         this.db
           .prepare(
-            'UPDATE tool_calls SET state = ?, updated_at = ?, error_code = ? WHERE call_id = ?',
+            'UPDATE tool_calls SET state = ?, updated_at = ?, error_code = ?, detail = ? WHERE call_id = ?',
           )
-          .run(patch.state, timestamp, patch.errorCode ?? null, callId);
+          .run(patch.state, timestamp, patch.errorCode ?? null, patch.detail ?? null, callId);
         return publicRecord(
           this.db.prepare('SELECT * FROM tool_calls WHERE call_id = ?').get(callId),
         );

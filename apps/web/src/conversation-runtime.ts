@@ -244,6 +244,7 @@ export interface LiveGenerationSnapshot {
     status: 'running' | 'awaiting_approval' | 'succeeded' | 'failed' | 'denied' | 'timeout';
     durationMs?: number;
     summary?: string;
+    progress?: string;
   }>;
   approvals: ApprovalRequestEvent[];
   timeline: Array<
@@ -516,6 +517,7 @@ export interface ToolCallEvent {
   argumentsSummary: string;
   risk: 'read' | 'write' | 'execute';
   status: 'running' | 'awaiting_approval';
+  progress?: string;
 }
 export interface ApprovalRequestEvent {
   approvalId: string;

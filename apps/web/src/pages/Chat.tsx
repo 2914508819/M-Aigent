@@ -382,6 +382,7 @@ export interface DisplayToolStep {
   summary?: string;
   argumentsSummary?: string;
   risk?: 'read' | 'write' | 'execute';
+  progress?: string;
 }
 
 function ToolStepIcon({ status }: { status: string }) {
@@ -421,7 +422,10 @@ function ToolStepsDetailsImpl({
         onClick={() => setOpen((value) => !value)}
       >
         <Wrench size={12} aria-hidden="true" />
-        {running ? '正在调用工具…' : `工具调用 · ${steps.length} 步`}
+        {running
+          ? (steps.find((step) => step.status === 'running' && step.progress)?.progress ??
+            '正在调用工具…')
+          : `工具调用 · ${steps.length} 步`}
         {failed && !running ? <span className="tool-steps-failed-note">含失败/拒绝</span> : null}
         <ChevronDown
           size={12}
@@ -456,6 +460,9 @@ function ToolStepsDetailsImpl({
                 </span>
                 {step.argumentsSummary && (
                   <span className="tool-step-args monospace">{step.argumentsSummary}</span>
+                )}
+                {step.progress && step.status === 'running' && (
+                  <span className="tool-step-result">{step.progress}</span>
                 )}
                 {step.summary && <span className="tool-step-result">{step.summary}</span>}
               </span>

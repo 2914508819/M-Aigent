@@ -312,7 +312,7 @@ export const OWN_BRIDGE_CAPABILITIES = Object.freeze([
     risk: 'execute',
     sideEffects: 'unknown',
     requiresApproval: true,
-    timeoutMs: 930_000, // 3.6.3: covers the 600s connector test gate + bridge overhead
+    timeoutMs: 1_920_000, // 3.7.6: covers the 1800s connector test gate + bridge overhead
   },
   {
     capability: 'host.local_update.inspect',

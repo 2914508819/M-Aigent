@@ -289,6 +289,19 @@ export function scanForSecrets(files, ownSecrets = []) {
 // testGate=skip (settings UI only; the AI cannot set it), and a
 // skipped gate is reported as skipped, never as tests run.
 export const SELF_REPO = '2914508819/M-Aigent';
+// Timeout alignment (3.7.6): device probe 2026-12-31 — the gate
+// budget was 600s but the tool response budget capped at 120s,
+// so the conversation timed out at ~157s (incl. approval wait)
+// while the gate ran on detached and failed at ~319s with its
+// output lost. One budget chain now: gate 30min (phone full
+// suite is far slower than desktop's ~220s; the 3.7.0 device
+// run was only ~1/3 done at 600s), tool = gate + GitHub API
+// overhead, bridge/host caps above the gate (own-bridge.mjs,
+// BridgeServer.kt). Progress is reported while the gate runs
+// and the gate result is persisted, so a late outcome is never
+// a black box again.
+export const TEST_GATE_TIMEOUT_MS = 1_800_000;
+export const GITHUB_PUSH_TIMEOUT_MS = TEST_GATE_TIMEOUT_MS + 180_000;
 export const ownSourceRoot = () =>
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -349,17 +362,30 @@ export function resolveTestGateRoot(cwd, { allowOwnRootFallback = false } = {}) 
 
 export function defaultRunTests(
   cwd,
-  { timeoutMs = 600_000, allowOwnRootFallback = false } = {},
+  {
+    timeoutMs = TEST_GATE_TIMEOUT_MS,
+    allowOwnRootFallback = false,
+    onProgress = null,
+    signal = null,
+  } = {},
 ) {
+  const startedAt = Date.now();
+  const stamp = (result) => ({
+    ...result,
+    durationMs: Date.now() - startedAt,
+    startedAt: new Date(startedAt).toISOString(),
+  });
   return new Promise((resolve) => {
     const testRoot = resolveTestGateRoot(cwd, { allowOwnRootFallback });
     if (!testRoot) {
-      resolve({
+      resolve(stamp({
         ok: false,
+        exitCode: null,
+        timedOut: false,
         output:
           '项目目录及其 M-Aigent 子目录/上级目录都没有 tests/ 或 scripts/run-tests.mjs，' +
           '测试门槛无法执行。已取消推送（不会静默跳过；无测试项目请用户在「工具 → 连接器」把测试门槛设为 skip）。',
-      });
+      }));
       return;
     }
     // Recursion guard: the gate spawning this package's own suite
@@ -370,10 +396,13 @@ export function defaultRunTests(
       process.env.MAIGENT_CONNECTOR_TEST_GATE === '1' &&
       testRoot === ownSourceRoot()
     ) {
-      resolve({
+      resolve(stamp({
         ok: false,
+        exitCode: null,
+        timedOut: false,
+        testRoot,
         output: '测试门槛已在运行中，拒绝嵌套执行自身测试套件。已取消推送。',
-      });
+      }));
       return;
     }
     const projectScript = path.join(testRoot, 'scripts', 'run-tests.mjs');
@@ -388,47 +417,76 @@ export function defaultRunTests(
         env: { ...process.env, MAIGENT_CONNECTOR_TEST_GATE: '1' },
       });
     } catch (error) {
-      resolve({
+      resolve(stamp({
         ok: false,
+        exitCode: null,
+        timedOut: false,
+        testRoot,
         output: `测试无法启动（${process.execPath} scripts/run-tests.mjs）：${error.message}。已取消推送。`,
-      });
+      }));
       return;
     }
     let output = '';
     let settled = false;
+    let timedOut = false;
     const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ...result, testRoot });
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(stamp({ timedOut, ...result, testRoot }));
     };
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill('SIGKILL');
       finish({
         ok: false,
+        exitCode: null,
         output: `${output}\n测试超时（${Math.round(timeoutMs / 1000)} 秒）已被终止，已取消推送。`.slice(
           -8000,
         ),
       });
     }, timeoutMs);
-    child.stdout.on('data', (chunk) => {
-      output = (output + chunk).slice(-8000);
-    });
-    child.stderr.on('data', (chunk) => {
-      output = (output + chunk).slice(-8000);
-    });
+    // User stop / tool abort kills the gate child instead of
+    // leaving it detached to finish (and potentially push) late
+    // behind a conversation that already reported timeout.
+    const onAbort = () => {
+      child.kill('SIGKILL');
+      finish({
+        ok: false,
+        exitCode: null,
+        aborted: true,
+        output: `${output}\n测试门槛已被停止，已取消推送。`.slice(-8000),
+      });
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener?.('abort', onAbort, { once: true });
+    const onChunk = (chunk) => {
+      const text = String(chunk);
+      output = (output + text).slice(-8000);
+      // Runner heartbeat (3.7.1) names pass/fail + current file;
+      // forward the latest one as live gate progress (3.7.6).
+      const lines = text.split('\n').filter((line) => line.includes('[run-tests] 进度'));
+      if (lines.length) {
+        try { onProgress?.(lines[lines.length - 1].trim().slice(0, 300)); } catch { /* progress never breaks the gate */ }
+      }
+    };
+    child.stdout.on('data', onChunk);
+    child.stderr.on('data', onChunk);
     child.on('error', (error) => {
       finish({
         ok: false,
+        exitCode: null,
         output:
           `测试无法启动（${process.execPath} scripts/run-tests.mjs）：${error.message}。` +
           `已取消推送。${output ? `\n${output}` : ''}`,
       });
     });
-    child.on('close', (code, signal) => {
+    child.on('close', (code, childSignal) => {
       finish({
         ok: code === 0,
-        output: signal ? `${output}\n测试进程被信号 ${signal} 终止。`.slice(-8000) : output,
+        exitCode: code,
+        output: childSignal ? `${output}\n测试进程被信号 ${childSignal} 终止。`.slice(-8000) : output,
       });
     });
   });
@@ -442,6 +500,7 @@ export function githubToolDefinitions({
   fetchImpl = fetch,
   runTests = defaultRunTests,
   notifyActivity = null,
+  recordGateLog = null,
   apiBase = 'https://api.github.com',
 } = {}) {
   async function api(token, method, pathname, body) {
@@ -541,6 +600,10 @@ export function githubToolDefinitions({
       connector: 'github',
       sideEffects: 'unknown',
       risk: 'write',
+      // Gate (30min) + API overhead; without this the tool
+      // response budget capped at 120s and the gate outlived
+      // the conversation (3.7.6 device diagnosis).
+      timeoutMs: GITHUB_PUSH_TIMEOUT_MS,
       description:
         '把文件变更直推 GitHub 仓库 main（自修复更新）。推送前自动跑项目测试，挂了不推；' +
         '推送前扫疑似密钥并拦截。连接器开关关或未填 token 时如实报错，AI 不能自己打开开关。',
@@ -605,16 +668,62 @@ export function githubToolDefinitions({
               '无法确定当前项目目录，测试门槛无法执行，已取消推送（不会静默跳过）。',
               { knownFailure: true },
             );
+          // Visible from the first second (3.7.6): the gate is
+          // the long leg (phone full suite, minutes to tens of
+          // minutes), not the GitHub API. Progress rides the
+          // tool segment + island; the result is persisted with
+          // root/exitCode/timedOut/output tail so a late or
+          // failed gate is diagnosable after the fact.
+          const gateStartedAt = Date.now();
+          const report = (text) => {
+            try { context.reportProgress?.(text); } catch { /* progress is best-effort */ }
+          };
+          report(`测试门槛运行中（全量，预算 ${Math.round(TEST_GATE_TIMEOUT_MS / 60000)} 分钟）…`);
+          await announce('GitHub 连接器：测试门槛运行中（全量）');
+          let lastAnnounce = Date.now();
           gateResult = await runTests(directory, {
             allowOwnRootFallback: repo === SELF_REPO,
+            timeoutMs: TEST_GATE_TIMEOUT_MS,
+            signal: context.signal,
+            onProgress: (line) => {
+              report(`测试门槛 ${line.replace(/^\[run-tests\] 进度\s*/, '')}`);
+              if (Date.now() - lastAnnounce > 120_000) {
+                lastAnnounce = Date.now();
+                void announce(
+                  `GitHub 连接器：测试门槛已运行 ${Math.round((Date.now() - gateStartedAt) / 60000)} 分钟`,
+                );
+              }
+            },
           });
+          try {
+            await recordGateLog?.({
+              callId: context.callId ?? null,
+              conversationId: context.conversationId ?? null,
+              ok: gateResult.ok === true,
+              testRoot: gateResult.testRoot ?? null,
+              exitCode: gateResult.exitCode ?? null,
+              timedOut: gateResult.timedOut === true,
+              aborted: gateResult.aborted === true,
+              startedAt: gateResult.startedAt ?? new Date(gateStartedAt).toISOString(),
+              durationMs: gateResult.durationMs ?? Date.now() - gateStartedAt,
+              output: String(gateResult.output ?? '').slice(-4000),
+            });
+          } catch { /* persistence must not flip the gate verdict */ }
+          if (context.signal?.aborted)
+            throw failure(
+              409,
+              'GITHUB_PUSH_ABORTED',
+              '推送已被停止，测试门槛结果已记录，未访问 GitHub，未推送。',
+              { knownFailure: true },
+            );
           if (!gateResult.ok)
             throw failure(
               409,
               'GITHUB_TESTS_FAILED',
-              `测试未通过，已取消推送。测试输出尾部：\n${String(gateResult.output ?? '').slice(-2000)}`,
+              `测试未通过，已取消推送（exitCode=${gateResult.exitCode ?? '无'} timedOut=${gateResult.timedOut === true} testRoot=${gateResult.testRoot ?? '未知'}）。测试输出尾部：\n${String(gateResult.output ?? '').slice(-2000)}`,
               { knownFailure: true },
             );
+          report('测试门槛通过，正在推送…');
         }
         await announce(`GitHub 连接器：正在推送 ${files.length} 个文件到 ${repo} main`);
         const ref = await api(credentials.token, 'GET', `/repos/${repo}/git/ref/heads/main`);
@@ -644,6 +753,13 @@ export function githubToolDefinitions({
           tree: newTree.sha,
           parents: [baseSha],
         });
+        if (context.signal?.aborted)
+          throw failure(
+            409,
+            'GITHUB_PUSH_ABORTED',
+            '推送已被停止，未更新 main 引用，未推送（已创建的 blob/tree/commit 对象不影响分支）。',
+            { knownFailure: true },
+          );
         await api(credentials.token, 'PATCH', `/repos/${repo}/git/refs/heads/main`, {
           sha: commit.sha,
           force: false,
@@ -660,6 +776,12 @@ export function githubToolDefinitions({
           testsRun: !gateSkipped,
           testGate: gateSkipped ? 'skipped-by-user-config' : 'passed',
           ...(gateResult?.testRoot ? { testRoot: gateResult.testRoot } : {}),
+          ...(gateResult
+            ? {
+                gateExitCode: gateResult.exitCode ?? null,
+                gateDurationMs: gateResult.durationMs ?? null,
+              }
+            : {}),
         };
       },
     },

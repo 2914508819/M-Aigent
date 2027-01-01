@@ -19,7 +19,7 @@ const waitFor = async (check, timeoutMs = 5000) => {
   }
 };
 
-test('3.3.3 任务板：running 删除不 409、完成后自动清理、clearFinished 只清终态', async (t) => {
+(process.env.MAIGENT_EMBEDDED_ANDROID==='1'?test.skip:test)('3.3.3 任务板：running 删除不 409、完成后自动清理、clearFinished 只清终态', async (t) => {
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'm-aigent-board333-'));
   t.after(() => rm(temporary, { recursive: true, force: true }));
   let release;

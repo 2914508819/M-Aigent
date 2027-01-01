@@ -31,7 +31,7 @@ const rootArgIndex = process.argv.indexOf('--root');
 const root = rootArgIndex >= 0 && process.argv[rootArgIndex + 1]
   ? path.resolve(process.argv[rootArgIndex + 1])
   : scriptRoot;
-// --log-file <path> (3.7.8): tee the complete runner output to a
+// --log-file <path> (3.7.9): tee the complete runner output to a
 // file. The connector gate only ever sees a tail (bridge 64K,
 // gate 8K, persisted detail 4K), so a device failure list was
 // truncated away and undiagnosable (3.7.7 probe). The log file
@@ -371,7 +371,7 @@ try {
 }
 
 clearInterval(heartbeat);
-// Failure list at the very end (3.7.8): callers keep only an
+// Failure list at the very end (3.7.9): callers keep only an
 // output tail, so the complete failed-case names must live in
 // that tail, not scattered through the full output.
 if (failedNames.length) {

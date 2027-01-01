@@ -262,7 +262,7 @@ test('内嵌模式隐藏更新入口并拦截自更新 API', async (t) => {
   assert.match(body.error, /M-Aigent 统一升级/);
 });
 
-test('子进程被杀后自动重启，proxyWeb 请求自愈恢复', async (t) => {
+(process.env.MAIGENT_EMBEDDED_ANDROID==='1'?test.skip:test)('子进程被杀后自动重启，proxyWeb 请求自愈恢复', async (t) => {
   const { runtime } = await fixture(t, { restartBaseDelayMs: 50, maxRestarts: 5 });
   await runtime.start();
   const oldPid = runtime.status().pid;

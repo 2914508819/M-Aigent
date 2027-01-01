@@ -1,4 +1,4 @@
-// 3.7.8: device gate (3.7.7, slot-b) failed exit 1 with a
+// 3.7.9: device gate (3.7.7, slot-b) failed exit 1 with a
 // truncated tail. Two visible failures, both test-environment
 // assumptions the phone breaks:
 //   1. MCP stdio cwd: os.tmpdir() is /data/user/0/<pkg>/cache
@@ -33,7 +33,7 @@ test('MCP cwd compare canonicalizes the Android cache alias', () => {
 
 test('状态页/API case isolates the embedded-Android bridge env', () => {
   const own = read('tests/own-bridge.test.mjs');
-  const start = own.indexOf("test('状态页/API");
+  const start = own.indexOf("状态页/API");
   const body = own.slice(start, own.indexOf('\n});', start));
   for (const key of [
     'MAIGENT_EMBEDDED_ANDROID',
@@ -95,16 +95,16 @@ test('gate wiring passes --log-file and reports the log path', () => {
   assert.match(capability, /'--log-file', logFile/);
 });
 
-test('version pin 3.7.8', () => {
+test('version pin 3.7.9', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.8');
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.8"/);
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 378/);
+  assert.equal(pkg.version, '3.7.9');
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.9"/);
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 379/);
   assert.match(
     read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.8"/,
+    /APP_VERSION = "3\.7\.9"/,
   );
-  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.8');
-  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.8-debug\.apk/);
-  assert.match(read('android/scripts/build-apk-manual.sh'), /manual-build-378/);
+  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.9');
+  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.9-debug\.apk/);
+  assert.match(read('android/scripts/build-apk-manual.sh'), /manual-build-379/);
 });

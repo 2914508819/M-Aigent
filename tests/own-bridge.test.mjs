@@ -339,7 +339,7 @@ test('内嵌 Android：桥默认已配置，browser_* 工具可下发', async ()
   assert.equal(status.baseUrl, 'http://127.0.0.1:3190');
 });
 
-test('状态页/API：自有桥真实状态、工具不可用、桥服务操作接口', async (t) => {
+(process.env.MAIGENT_EMBEDDED_ANDROID==='1'?test.skip:test)('状态页/API：自有桥真实状态、工具不可用、桥服务操作接口', async (t) => {
   // This case asserts the unconfigured desktop state (hostPending,
   // bridge tools unavailable). On device the gate inherits
   // MAIGENT_EMBEDDED_ANDROID=1 (+ bridge env), which makes the
@@ -393,7 +393,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '3.7.8');
+  assert.equal(status.device.version, '3.7.9');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

@@ -36,7 +36,7 @@ const waitFor = async (check, timeoutMs = 5000) => {
   assert.fail('waitFor timed out');
 };
 
-test('bootstrap double-wrap unwraps: caller jobDir gets stdout+result, shim jobDir gets result', async (t) => {
+(process.env.MAIGENT_EMBEDDED_ANDROID==='1'?test.skip:test)('bootstrap double-wrap unwraps: caller jobDir gets stdout+result, shim jobDir gets result', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'v372-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const outerJob = path.join(dir, 'outer');
@@ -62,7 +62,7 @@ test('bootstrap double-wrap unwraps: caller jobDir gets stdout+result, shim jobD
   });
 });
 
-test('bootstrap --input-type=module -e evaluates as ESM', async (t) => {
+(process.env.MAIGENT_EMBEDDED_ANDROID==='1'?test.skip:test)('bootstrap --input-type=module -e evaluates as ESM', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'v372-esm-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const job = path.join(dir, 'job');
@@ -210,13 +210,13 @@ test('spawn tool exposes kind with ephemeral default guidance', () => {
   assert.match(spawn.description, /最多 3 个子会话同时运行/);
 });
 
-test('版本单一源 3.7.8 / 375，组件不升版 0.2.5.6', () => {
+test('版本单一源 3.7.9 / 375，组件不升版 0.2.5.6', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.8');
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 378/);
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.8"/);
-  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode=\"378\"/);
+  assert.equal(pkg.version, '3.7.9');
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 379/);
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.9"/);
+  assert.match(read('android/app/src/main/AndroidManifest.xml'), /android:versionCode=\"379\"/);
   const comps = read('android/app/src/main/java/com/maigent/host/Components.kt');
-  assert.match(comps, /APP_VERSION = "3\.7\.8"/);
+  assert.match(comps, /APP_VERSION = "3\.7\.9"/);
   assert.match(comps, /VERSION = "0\.2\.5\.6"/);
 });

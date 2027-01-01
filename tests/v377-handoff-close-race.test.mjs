@@ -1,4 +1,4 @@
-// 3.7.8: device gate (3.7.6, slot-a) failed exit 1 with output
+// 3.7.9: device gate (3.7.6, slot-a) failed exit 1 with output
 // tail CHAT_STORE_CLOSED — subagent handoff writing while the
 // chat store was closing. Root cause: SubagentManager deleted
 // #live at terminal state, BEFORE persist + onHandoff, and
@@ -111,16 +111,16 @@ test('spawn/send refuse once closing, ephemeral discard also settles', async (t)
   assert.deepEqual(order, ['handoff', 'discard']);
 });
 
-test('version pin 3.7.8', () => {
+test('version pin 3.7.9', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.8');
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.8"/);
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 378/);
+  assert.equal(pkg.version, '3.7.9');
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.9"/);
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 379/);
   assert.match(
     read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.8"/,
+    /APP_VERSION = "3\.7\.9"/,
   );
-  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.8');
-  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.8-debug\.apk/);
-  assert.match(read('android/scripts/build-apk-manual.sh'), /manual-build-378/);
+  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.9');
+  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.9-debug\.apk/);
+  assert.match(read('android/scripts/build-apk-manual.sh'), /manual-build-379/);
 });

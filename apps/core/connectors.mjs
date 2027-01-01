@@ -687,7 +687,7 @@ export function githubToolDefinitions({
           report(`测试门槛运行中（全量，预算 ${Math.round(TEST_GATE_TIMEOUT_MS / 60000)} 分钟）…`);
           await announce('GitHub 连接器：测试门槛运行中（全量）');
           let lastAnnounce = Date.now();
-          // Complete gate log on disk (3.7.8): the returned
+          // Complete gate log on disk (3.7.9): the returned
           // output is only a tail at every layer, which cut the
           // 3.7.7 device failure list away. The runner tees
           // everything to this file; its path rides the result,

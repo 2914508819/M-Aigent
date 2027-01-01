@@ -393,6 +393,7 @@ export async function createCapabilityService(options) {
                   allowOwnRootFallback = false,
                   onProgress = null,
                   signal = null,
+                  logFile = null,
                 } = {},
               ) => {
                 // Resolve the source tree from the project
@@ -404,6 +405,7 @@ export async function createCapabilityService(options) {
                 const startedAt = Date.now();
                 const stamp = (result) => ({
                   ...result,
+                  logFile,
                   durationMs: Date.now() - startedAt,
                   startedAt: new Date(startedAt).toISOString(),
                 });
@@ -439,6 +441,7 @@ export async function createCapabilityService(options) {
                         path.join(slotRoot, 'scripts', 'run-tests.mjs'),
                         '--root',
                         testRoot,
+                        ...(logFile ? ['--log-file', logFile] : []),
                       ],
                       cwd: testRoot,
                       timeoutMs,
@@ -496,6 +499,9 @@ export async function createCapabilityService(options) {
       // duration + redacted output tail land in tool-logs.json
       // even when the conversation already timed out — the
       // 2026-12-31 probe failure left no output anywhere.
+      gateLogDirectory: dataDirectory
+        ? path.join(dataDirectory, 'test-gate-logs')
+        : null,
       recordGateLog: async (gate) => {
         await toolSettings.record({
           conversationId: gate.conversationId,
@@ -508,7 +514,9 @@ export async function createCapabilityService(options) {
           summary:
             `测试门槛${gate.ok ? '通过' : '未通过'} exitCode=${gate.exitCode ?? '无'} ` +
             `timedOut=${gate.timedOut} aborted=${gate.aborted} startedAt=${gate.startedAt}`,
-          detail: gate.output,
+          detail: gate.logFile
+            ? `完整测试日志：${gate.logFile}\n${gate.output ?? ''}`
+            : gate.output,
         });
       },
     }))

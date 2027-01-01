@@ -1,4 +1,4 @@
-// 3.7.7: device probe push timed out in conversation at ~157s
+// 3.7.8: device probe push timed out in conversation at ~157s
 // while the 600s test gate ran detached and failed at ~319s,
 // output lost (inside-assistant diagnosis 2026-12-31). Chain
 // was misaligned at every layer: tool response cap 120s < gate
@@ -278,15 +278,15 @@ test('journal v1 database migrates to v2 detail column', async () => {
   await again.close();
 });
 
-test('version pin 3.7.7', () => {
+test('version pin 3.7.8', () => {
   const pkg = JSON.parse(read('package.json'));
-  assert.equal(pkg.version, '3.7.7');
-  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.7"/);
-  assert.match(read('android/app/build.gradle.kts'), /versionCode = 377/);
+  assert.equal(pkg.version, '3.7.8');
+  assert.match(read('android/app/build.gradle.kts'), /versionName = "3\.7\.8"/);
+  assert.match(read('android/app/build.gradle.kts'), /versionCode = 378/);
   assert.match(
     read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.7"/,
+    /APP_VERSION = "3\.7\.8"/,
   );
-  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.7');
-  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.7-debug\.apk/);
+  assert.equal(JSON.parse(read('apps/web/dist/version.json')).version, '3.7.8');
+  assert.match(read('android/scripts/build-apk-manual.sh'), /M-Aigent-host-3\.7\.8-debug\.apk/);
 });

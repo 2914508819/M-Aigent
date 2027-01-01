@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import {
@@ -836,7 +836,14 @@ test('MCP: actual stdio connection inherits no arbitrary parent env and fully re
   const result = await manager.callTool({ connectionId: 'stdio', name: 'environment' });
   assert.equal(result.structuredContent.parentOnlyPresent, false);
   assert.equal(result.structuredContent.explicitPresent, true);
-  assert.equal(result.structuredContent.cwd, temporary);
+  // Android aliases the app cache dir: os.tmpdir() here is
+  // /data/user/0/<pkg>/cache while the child's getcwd() resolves
+  // the symlink to /data/data/<pkg>/cache (3.7.7 gate failure).
+  // Same directory, two names — compare canonical paths.
+  assert.equal(
+    await realpath(result.structuredContent.cwd),
+    await realpath(temporary),
+  );
   const pid = result.structuredContent.pid;
   assert.ok(Number.isInteger(pid));
   await manager.disconnect('stdio');

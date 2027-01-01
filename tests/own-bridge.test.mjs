@@ -340,6 +340,28 @@ test('内嵌 Android：桥默认已配置，browser_* 工具可下发', async ()
 });
 
 test('状态页/API：自有桥真实状态、工具不可用、桥服务操作接口', async (t) => {
+  // This case asserts the unconfigured desktop state (hostPending,
+  // bridge tools unavailable). On device the gate inherits
+  // MAIGENT_EMBEDDED_ANDROID=1 (+ bridge env), which makes the
+  // bridge configured-by-construction and its tools enabled —
+  // the 3.7.7 gate failure (enabled 34 !== 0). Isolate the env
+  // for the whole case and restore it afterwards.
+  const isolatedEnvKeys = [
+    'MAIGENT_EMBEDDED_ANDROID',
+    'MAIGENT_BRIDGE_URL',
+    'MAIGENT_BRIDGE_TOKEN',
+    'MAIGENT_BRIDGE_TOKEN_FILE',
+  ];
+  const previousEnv = Object.fromEntries(
+    isolatedEnvKeys.map((key) => [key, process.env[key]]),
+  );
+  for (const key of isolatedEnvKeys) delete process.env[key];
+  t.after(() => {
+    for (const key of isolatedEnvKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  });
   const temporary = await mkdtemp(path.join(os.tmpdir(), 'maigent-bridge-app-'));
   const rootDirectory = path.join(temporary, 'root');
   const dataDirectory = path.join(temporary, 'data');
@@ -371,7 +393,7 @@ test('状态页/API：自有桥真实状态、工具不可用、桥服务操作�
   const url = `http://127.0.0.1:${app.address().port}`;
 
   const status = await (await fetch(`${url}/api/status`)).json();
-  assert.equal(status.device.version, '3.7.7');
+  assert.equal(status.device.version, '3.7.8');
   assert.equal(status.device.ownBridge.hostPending, true);
   assert.equal(status.device.ownBridge.reachable, false);
   assert.equal(status.device.service.running, false);

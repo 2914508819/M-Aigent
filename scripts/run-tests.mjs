@@ -31,10 +31,39 @@ const rootArgIndex = process.argv.indexOf('--root');
 const root = rootArgIndex >= 0 && process.argv[rootArgIndex + 1]
   ? path.resolve(process.argv[rootArgIndex + 1])
   : scriptRoot;
+// --log-file <path> (3.7.8): tee the complete runner output to a
+// file. The connector gate only ever sees a tail (bridge 64K,
+// gate 8K, persisted detail 4K), so a device failure list was
+// truncated away and undiagnosable (3.7.7 probe). The log file
+// keeps everything; the gate reports its path.
+const logArgIndex = process.argv.indexOf('--log-file');
+const logFile = logArgIndex >= 0 && process.argv[logArgIndex + 1]
+  ? path.resolve(process.argv[logArgIndex + 1])
+  : null;
+if (logFile) {
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, `[run-tests] 日志开始 ${new Date().toISOString()} 根=${root}\n`);
+    const tee = (original) => (...args) => {
+      try {
+        fs.appendFileSync(
+          logFile,
+          `${args.map((arg) => (typeof arg === 'string' ? arg : String(arg?.stack ?? arg))).join(' ')}\n`,
+        );
+      } catch { /* logging never breaks the suite */ }
+      return original(...args);
+    };
+    console.log = tee(console.log.bind(console));
+    console.error = tee(console.error.bind(console));
+  } catch { /* unwritable log path: suite still runs, tail still returned */ }
+}
 const testsDir = path.join(root, 'tests');
 const TEST_FILE_RE = /^[^.].*\.test\.(mjs|tsx)$/;
 
 function fail(message) {
+  if (logFile) {
+    try { fs.appendFileSync(logFile, `[run-tests] 错误：${message}\n`); } catch { /* tail still returned */ }
+  }
   // Synchronous fd write: process.exit right after an async pipe
   // write can truncate the message (3.6.3).
   try { fs.writeSync(2, `[run-tests] 错误：${message}\n`); } catch { console.error(message); }
@@ -67,7 +96,8 @@ if (process.platform === 'android' && process.env.MAIGENT_NODE_SHIM
 }
 
 const args = process.argv.slice(2).filter((arg, index, all) =>
-  arg !== '--root' && all[index - 1] !== '--root');
+  arg !== '--root' && all[index - 1] !== '--root'
+  && arg !== '--log-file' && all[index - 1] !== '--log-file');
 if (args.includes('--help') || args.includes('-h')) {
   console.log(
     '用法：node scripts/run-tests.mjs [测试文件...]\n' +
@@ -258,6 +288,7 @@ heartbeat.unref?.();
 for (const file of selected) console.log(`[run-tests] 文件 ${path.relative(root, file)}`);
 
 const counts = { pass: 0, fail: 0, skip: 0, todo: 0 };
+const failedNames = [];
 // Phased execution: with isolation 'none' every file is imported
 // into this process before any test runs, so the .tsx suites'
 // jsdom globals (window/document/matchMedia) would overwrite each
@@ -324,6 +355,7 @@ function handleEvent(event) {
       else counts.pass += 1;
     } else if (event.type === 'test:fail') {
       counts.fail += 1;
+      if (data.name) failedNames.push(data.name);
       console.error(`✖ ${data.name}`);
       const error = data.details?.error;
       if (error) console.error(String(error.stack ?? error));
@@ -339,6 +371,14 @@ try {
 }
 
 clearInterval(heartbeat);
+// Failure list at the very end (3.7.8): callers keep only an
+// output tail, so the complete failed-case names must live in
+// that tail, not scattered through the full output.
+if (failedNames.length) {
+  console.error(`[run-tests] 失败用例 ${failedNames.length}：`);
+  for (const name of failedNames) console.error(`[run-tests] 失败 ${name}`);
+}
+if (logFile) console.log(`[run-tests] 完整日志 ${logFile}`);
 console.log(
   `[run-tests] 结果 发现=${discovered.length} 执行文件=${selected.length} ` +
     `耗时=${Math.round((Date.now() - startedAt) / 1000)}s ` +

@@ -367,6 +367,7 @@ export function defaultRunTests(
     allowOwnRootFallback = false,
     onProgress = null,
     signal = null,
+    logFile = null,
   } = {},
 ) {
   const startedAt = Date.now();
@@ -411,11 +412,15 @@ export function defaultRunTests(
       : path.join(ownSourceRoot(), 'scripts', 'run-tests.mjs');
     let child;
     try {
-      child = spawn(process.execPath, [script, '--root', testRoot], {
-        cwd: testRoot,
-        shell: false,
-        env: { ...process.env, MAIGENT_CONNECTOR_TEST_GATE: '1' },
-      });
+      child = spawn(
+        process.execPath,
+        [script, '--root', testRoot, ...(logFile ? ['--log-file', logFile] : [])],
+        {
+          cwd: testRoot,
+          shell: false,
+          env: { ...process.env, MAIGENT_CONNECTOR_TEST_GATE: '1' },
+        },
+      );
     } catch (error) {
       resolve(stamp({
         ok: false,
@@ -434,7 +439,7 @@ export function defaultRunTests(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener?.('abort', onAbort);
-      resolve(stamp({ timedOut, ...result, testRoot }));
+      resolve(stamp({ timedOut, ...result, testRoot, logFile }));
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -501,6 +506,7 @@ export function githubToolDefinitions({
   runTests = defaultRunTests,
   notifyActivity = null,
   recordGateLog = null,
+  gateLogDirectory = null,
   apiBase = 'https://api.github.com',
 } = {}) {
   async function api(token, method, pathname, body) {
@@ -681,10 +687,22 @@ export function githubToolDefinitions({
           report(`测试门槛运行中（全量，预算 ${Math.round(TEST_GATE_TIMEOUT_MS / 60000)} 分钟）…`);
           await announce('GitHub 连接器：测试门槛运行中（全量）');
           let lastAnnounce = Date.now();
+          // Complete gate log on disk (3.7.8): the returned
+          // output is only a tail at every layer, which cut the
+          // 3.7.7 device failure list away. The runner tees
+          // everything to this file; its path rides the result,
+          // the persisted gate log and the failure message.
+          const gateLogFile = gateLogDirectory
+            ? path.join(
+                gateLogDirectory,
+                `gate-${new Date(gateStartedAt).toISOString().replace(/[:.]/g, '-')}.log`,
+              )
+            : null;
           gateResult = await runTests(directory, {
             allowOwnRootFallback: repo === SELF_REPO,
             timeoutMs: TEST_GATE_TIMEOUT_MS,
             signal: context.signal,
+            logFile: gateLogFile,
             onProgress: (line) => {
               report(`测试门槛 ${line.replace(/^\[run-tests\] 进度\s*/, '')}`);
               if (Date.now() - lastAnnounce > 120_000) {
@@ -706,6 +724,7 @@ export function githubToolDefinitions({
               aborted: gateResult.aborted === true,
               startedAt: gateResult.startedAt ?? new Date(gateStartedAt).toISOString(),
               durationMs: gateResult.durationMs ?? Date.now() - gateStartedAt,
+              logFile: gateResult.logFile ?? gateLogFile,
               output: String(gateResult.output ?? '').slice(-4000),
             });
           } catch { /* persistence must not flip the gate verdict */ }
@@ -720,7 +739,8 @@ export function githubToolDefinitions({
             throw failure(
               409,
               'GITHUB_TESTS_FAILED',
-              `测试未通过，已取消推送（exitCode=${gateResult.exitCode ?? '无'} timedOut=${gateResult.timedOut === true} testRoot=${gateResult.testRoot ?? '未知'}）。测试输出尾部：\n${String(gateResult.output ?? '').slice(-2000)}`,
+              `测试未通过，已取消推送（exitCode=${gateResult.exitCode ?? '无'} timedOut=${gateResult.timedOut === true} testRoot=${gateResult.testRoot ?? '未知'}）。` +
+                `${(gateResult.logFile ?? gateLogFile) ? `完整测试日志：${gateResult.logFile ?? gateLogFile}。` : ''}测试输出尾部：\n${String(gateResult.output ?? '').slice(-2000)}`,
               { knownFailure: true },
             );
           report('测试门槛通过，正在推送…');

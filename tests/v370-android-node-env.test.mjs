@@ -89,13 +89,13 @@ test('NodeExecMain honors shim job dir so bootstrap result lands where shim chec
   assert.match(main, /node-exec-cli\/\$\{Os\.getpid\(\)\}/);
 });
 
-test('version pins 3.7.7 / 377', async () => {
+test('version pins 3.7.8 / 378', async () => {
   const pkg = JSON.parse(await read('package.json'));
-  assert.equal(pkg.version, '3.7.7');
-  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 377/);
-  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.7"/);
+  assert.equal(pkg.version, '3.7.8');
+  assert.match(await read('android/app/build.gradle.kts'), /versionCode = 378/);
+  assert.match(await read('android/app/build.gradle.kts'), /versionName = "3\.7\.8"/);
   assert.match(
     await read('android/app/src/main/java/com/maigent/host/Components.kt'),
-    /APP_VERSION = "3\.7\.7"/,
+    /APP_VERSION = "3\.7\.8"/,
   );
 });
